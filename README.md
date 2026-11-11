@@ -4,273 +4,247 @@
 
 # Parakeet Dictation
 
-Native macOS / Apple Silicon dictation menu-bar app. Press a global
-hotkey, speak, transcript inserts at your cursor. Recognition is fully
-local — no API keys, telemetry, or network traffic after the model download
-completes. An optional rewrite step hands the transcript to an OpenCode
-service you already run.
+A native menu-bar app for English dictation on Apple Silicon Macs running
+macOS 14 or later. Press a global shortcut, speak, and Parakeet inserts the
+transcript at your cursor with a synthetic Unicode keystroke.
 
-The Cargo package and Rust library crate are `parakeet-dictation` and
-`parakeet_dictation`. The user-facing app remains **Parakeet**, and its existing
-`parakeet-rs` executable target is retained for bundle and permission stability.
+Recognition runs locally with Parakeet Unified EN 0.6B int8 and Silero VAD
+through native Core ML workers. No API key or telemetry is required. Model
+setup downloads verified artifacts. An optional OpenCode rewrite can send
+transcripts to your configured model provider. See [privacy](PRIVACY.md).
 
-- **ASR**: Parakeet Unified EN 0.6B int8 via a resident native Core ML worker
-  with native contextual vocabulary
-- **Rewrite (optional)**: the OpenCode service already running on the Mac
-- **Shell**: AppKit Rust app + resident Swift helper (no Tauri / Electron)
-- **Text injection**: `CGEventKeyboardSetUnicodeString` keystroke
+The app is **Parakeet**. The Cargo package is `parakeet-dictation`, the library
+is `parakeet_dictation`, and the app executable is `parakeet-rs`.
 
-## Install from source
+## Build and install
 
-No prebuilt releases — build it yourself. Apple Silicon Mac, macOS 14+.
+Install Xcode Command Line Tools, a Swift 6 toolchain, Rust with Cargo, and
+`cargo-bundle`. The package declares Rust 1.77 as its minimum. Use a current
+stable toolchain for the locked dependency set. Python-based verification
+scripts require `uv` and declare their dependencies with PEP 723.
 
-1. **Install prerequisites** (skip what you already have):
-   ```bash
-   xcode-select --install                                            # codesign, cc, install_name_tool
-   curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh    # Rust 1.77+
-   ```
-2. **Clone, build, install**:
-   ```bash
-   git clone https://github.com/moorbrook/parakeet-rs && cd parakeet-rs
-   scripts/make-app.sh                                               # ~60 s cold
-   cp -R target/release/bundle/osx/Parakeet.app /Applications/
-   open /Applications/Parakeet.app
-   ```
-3. **Gatekeeper bypass**: macOS may refuse the first launch with "Apple
-   cannot verify this app is free of malware" because the bundle is signed
-   with a local certificate instead of a Developer ID. Right-click the app
-   in Finder → Open → Open Anyway. One-time confirmation.
-
-For stable TCC permissions across rebuilds (so macOS doesn't treat each
-build as a new app and lose your Microphone / Accessibility / Input
-Monitoring grants), create a one-time self-signed "Code Signing"
-certificate named `Parakeet Local Dev` in Keychain Access (Certificate
-Assistant → Create Certificate…; Identity Type: Self Signed Root,
-Certificate Type: Code Signing). `scripts/make-app.sh` then signs with it
-automatically whenever it exists; without it the script falls back to an
-ad-hoc signature and warns that permission grants will not survive
-rebuilds. Details in
-[ADR-0035](docs/ADR.md#0035--self-signed-local-identity-so-tcc-grants-survive-rebuilds).
-
-## First launch
-
-1. Parakeet explains **Input Monitoring**, the permission needed for its
-   global hotkey. It stays running in the menu bar if you defer it, and does
-   not trigger a macOS permission prompt until you choose **Grant**. If
-   macOS suppresses that prompt (TCC already decided, or a rebuild changed
-   the app's signature), **Grant** opens System Settings → Privacy &
-   Security → Input Monitoring and logs what happened instead of failing
-   silently.
-2. The int8 Core ML model (~595 MB) and Silero Core ML VAD (~1 MB)
-   download on first launch. They live under
-   `~/Library/Application Support/com.parakeet.rs/models/`. All model downloads,
-   including every file in the Core ML bundle, are pinned to immutable
-   revisions and SHA-256 verified before use. Existing verified files are
-   reused, and unchanged files use a local metadata cache on later launches.
-   Menu bar status text shows setup progress.
-3. Press `⌘⇧Space` (default hotkey), or choose **Start Dictation** from the
-   menu. On the first attempt Parakeet explains and requests **Microphone** and
-   **Accessibility**; neither is requested merely because the app launched.
-   **Tap mode** waits through natural
-   clause and sentence pauses before auto-stopping. **Tap Fast** uses a 90 ms stop
-   window for short commands where latency matters more than pause
-   tolerance. **Hold mode** stops on release.
-
-While listening, a large-display HUD shows an animated pastel-iridescent
-waveform on a 70%-alpha glass panel. macOS 26 and later use
-`NSGlassEffectView`; older supported releases fall back to
-`NSVisualEffectView`.
-
-For HUD-only development, launch a debug build with the preview hook:
+Clone `https://github.com/moorbrook/parakeet-rs` and run from its root:
 
 ```bash
-PARAKEET_HUD_PREVIEW=1 cargo run
+scripts/make-app.sh
 ```
 
-The app opens directly into the Listening HUD without starting a dictation
-session.
+This builds the resident Swift worker from the revision-pinned
+[moorbrook FluidAudio fork](native/ParakeetCoreMLWorker/Package.swift), builds
+the Rust app, bundles notices, signs the app, and verifies its signature.
+The output is `target/release/bundle/osx/Parakeet.app`. Models download
+separately. The bundle contains no inference-runtime dylibs.
 
-### Optional rewrite
+Before local builds, create a self-signed Code Signing certificate named
+`Parakeet Local Dev` in Keychain Access. Use Certificate Assistant, Create
+Certificate, Self Signed Root, and Code Signing. The build script selects
+this identity automatically so privacy grants survive rebuilds. Without it,
+the script falls back to ad hoc signing and warns that grants will not
+survive. See [ADR-0035](docs/ADR.md#0035--self-signed-local-identity-so-tcc-grants-survive-rebuilds).
 
-Set Rewrite to On in Settings to have the OpenCode service that is already
-running on this Mac (`opencode serve`) strip fillers, fix punctuation, and
-honour inline commands ("new paragraph", "scratch that") before the text is
-pasted. Parakeet never starts OpenCode and never reads or stores a provider
-key: it reads OpenCode's owner-only loopback registration
-(`~/.local/state/opencode/service.json`), checks that the registered process
-answers, and posts one stateless generation. Enter the model as
-`provider/model` with an optional variant; a reasoning model needs its `low`
-variant to answer within the 5 s deadline. When OpenCode is not running, is
-slower than 5 s, or answers with an error, the local transcript is pasted
-unchanged. The transcript then leaves the Mac through whatever provider
-OpenCode is configured for; see [`PRIVACY.md`](PRIVACY.md#the-opencode-rewrite).
+Copy the app into Applications with Finder, then launch it there. macOS may
+require approval in Privacy & Security because a local certificate is not a
+notarized Developer ID signature. Installation, Gatekeeper approval, and
+permission prompts require an interactive desktop and are not covered by
+headless build checks. See [distribution](docs/notarized-distribution.md).
 
-### Custom vocabulary
+## Start dictation
 
-Settings → **Edit Vocabulary…** opens a plain text file in your editor.
-One term or phrase per line, spelled the way you want it transcribed:
+On first launch, Parakeet explains **Input Monitoring** for the global
+shortcut. You can defer it and use **Start Dictation** from the menu.
+**Microphone** and **Accessibility** are requested when you first try to
+dictate. **Check Permissions…** shows their current state and recovery
+steps. Granting Input Monitoring after the event tap was created requires
+one quit and reopen. See [permission setup and recovery](docs/macos-permissions.md).
 
-```
+The stock ASR pack is about 595 MB. Silero uses a separate Core ML bundle.
+Downloads are pinned to immutable revisions and verified by length and
+SHA-256. Verified files are reused. Setup progress appears in the menu bar.
+
+The default shortcut is `⌘⇧Space`. Settings offers these modes:
+
+- **Tap** waits for a 750 ms silence confirmation window before stopping.
+  Speculative ASR starts during the pause and is discarded if speech resumes.
+- **Tap Fast** uses a 90 ms confirmation window for short commands. It is
+  more likely to stop at a pause inside a sentence.
+- **Hold** records until release. It decodes overlapping windows during
+  recording, decodes the remaining tail on release, and merges the words.
+  The default window is 6 seconds. VAD helps cut windows but never stops a
+  Hold recording. If VAD or window decoding fails, Parakeet decodes the full
+  recording instead. VAD process cleanup stays off the release-to-text path.
+
+Silero processes 512-sample frames at 16 kHz in dedicated workers, separate
+from the resident ASR worker. In Tap modes, the confirming detector owns the
+stop decision. A candidate detector can start recognition but cannot stop
+capture.
+
+Settings applies shortcut, trigger, and rewrite changes without restarting.
+Caps Lock uses tap-to-start and tap-to-finish semantics and locks the trigger
+selector. The listening HUD shows a waveform over glass, using
+`NSGlassEffectView` on macOS 26 or later and `NSVisualEffectView` on older
+supported systems.
+
+Normal insertion preserves your clipboard. If Parakeet detects a delivery
+failure, it copies the transcript to the clipboard and reports that in the
+menu bar. macOS provides no keystroke delivery receipt, so an app that
+silently discards synthetic input cannot trigger this rescue. Password
+fields and apps that filter synthetic input may reject insertion. See
+[clipboard behavior](PRIVACY.md#clipboard).
+
+## Add custom vocabulary
+
+In Settings, choose **Edit Vocabulary…**. Put one term or phrase per line in
+the text file, save it in your editor, then click **Save** in Settings:
+
+```text
 Kubernetes
 Ghostty
 New York
 ```
 
-Those words get boosted during recognition, which is the fix for names,
-jargon, and product names Parakeet mishears. Click Save in Settings
-afterwards — the recogniser rebuilds in the background (or as soon as
-the current dictation finishes).
+The recognizer reloads in the background when idle, or after the current
+dictation. It keeps the previous recognizer if the reload fails. The worker
+splits terms with the model's piece inventory and boosts matching decoder
+paths. Rejected terms appear in the log. Acceptance does not guarantee that
+a term's segmentation matches what the model emits.
 
-The native worker tokenizes terms with the model's piece inventory and boosts
-matching paths in its greedy decoder. It reports rejected terms in the log.
-An empty list adds no biasing. The boost is `hotword_score` in settings,
-default 2.0. Recheck the gold corpus before changing it. See
+An empty vocabulary adds no biasing. `hotword_score` in `settings.json`
+defaults to 2.0. Check transcript quality before changing it. See
 [domain adaptation](docs/asr/DOMAIN_ADAPTATION.md).
 
-### Apple Silicon runtime tuning
+## Configure optional rewrite
 
-The shipped model is generic; an explicit tuner can benchmark its bounded Core
-ML execution plans against this Mac and the checked-in human-speech quality
-gate. It saves an inspectable hardware/OS/model-keyed profile that the app uses
-only while all identities and recomputed evidence still match:
+Rewrite is off by default. Enable it in Settings to use an OpenCode service
+already running on the Mac. Parakeet does not start it or read provider API
+keys. It reads the owner-only loopback registration at
+`~/.local/state/opencode/service.json`,
+checks the registered process, and sends one stateless generation request
+with the transcript and vocabulary. Choose a `provider/model` and optional
+variant. A reasoning model may need a low-reasoning variant to meet the
+five-second deadline.
+
+If the service is unavailable, times out, or returns an error, Parakeet
+inserts the local transcript unchanged. OpenCode can send that request to
+its configured provider. See [rewrite privacy](PRIVACY.md#the-opencode-rewrite).
+
+## Encoder buckets and runtime tuning
+
+The stock encoder has a 15-second window. Parakeet provisions verified 2-,
+5-, and 8-second encoders in the background and routes each request to the
+smallest loaded encoder that fits, falling back to the stock encoder.
+Dictation remains available on the 15-second encoder while buckets download
+and prewarm. Failed downloads or warmup leave the stock path usable.
+Provisioning and removal share a process lock to protect concurrent launches.
+
+Without a valid tuning profile, Parakeet uses CPU+ANE, all hosted buckets
+that are available, and 6-second Hold windows. The explicit `tune_asr` tool
+can select compute units, a bucket subset within a disk budget, and a Hold
+window using measured costs and the checked-in gold quality gate. The app
+reads that profile once at launch and applies the choices together. It
+removes unchosen buckets and uses the tuned window only with the complete
+selected bucket set. Otherwise Hold uses 6 seconds.
+
+Profiles bind hardware, macOS, model identities, and recomputed evidence.
+Window choices also bind the VAD manifest. Missing or stale evidence uses
+the safe defaults. See [runtime tuning](docs/asr/AUTOTUNING.md) for the full
+procedure. Inspect the current profile without running a benchmark:
 
 ```bash
-scripts/build-coreml-worker.sh
-cargo run --release --locked --bin tune_asr -- \
-  --repetitions 10 --load-repetitions 3
 cargo run --release --locked --bin tune_asr -- --show-profile
 ```
 
-Missing or stale profiles use the safe CPU+ANE baseline. Set
-`PARAKEET_ASR_TUNING=off` to bypass a valid profile without deleting it. See
-[`docs/asr/AUTOTUNING.md`](docs/asr/AUTOTUNING.md) for the selection gates,
-profile removal, and current M5 Pro evidence.
+Settings, vocabulary, models, and `asr-tuning-profile.json` live under
+`~/Library/Application Support/com.parakeet.rs/`. See [files on disk](PRIVACY.md#files-on-disk)
+for privacy details.
 
-### Settings and developer overrides
-
-Settings lets you record a new global shortcut, select Tap, Tap Fast, or Hold,
-turn the OpenCode rewrite on or off, and open the vocabulary file. Changes apply without restarting.
-Caps Lock is also supported as a shortcut; because it emits toggle events
-rather than a press/release pair, Parakeet gives it tap-to-start,
-tap-to-finish semantics and locks the trigger selector accordingly.
-
-Runtime and diagnostic overrides are intentionally narrow:
+Development overrides include:
 
 | Variable | Effect |
 |---|---|
-| `PARAKEET_ASR_TUNING=off` | Ignore a valid per-chip tuning profile without deleting it. |
-| `PARAKEET_COREML_WORKER=/path/to/worker` | Use a specific native worker in development or benchmarks. |
-| `PARAKEET_COREML_MODEL_DIR=/path/to/model` | Use an existing Core ML model directory. |
-| `PARAKEET_HUD_PREVIEW=1` | Open the Listening HUD without recording. |
-| `PARAKEET_PERMISSIONS_PREVIEW=startup\|dictation\|all` | Open a permission-dashboard scope using real permission state. |
+| `PARAKEET_ASR_TUNING=off` | Bypass a valid tuning profile. |
+| `PARAKEET_COREML_WORKER` | Path to a development worker. |
+| `PARAKEET_COREML_MODEL_DIR` | Model directory for headless worker discovery. The app uses its managed model directory. |
+| `PARAKEET_HUD_PREVIEW=1` | Show the listening HUD at launch. |
+| `PARAKEET_PERMISSIONS_PREVIEW=startup\|dictation\|all` | Show a permission-dashboard scope using real permission state. |
 
-Persistent settings, vocabulary, tuning evidence, and model paths are under
-`~/Library/Application Support/com.parakeet.rs/`. See
-[`PRIVACY.md`](PRIVACY.md#files-on-disk) for the exact disk inventory.
+GUI previews require a desktop session. Launch the app through LaunchServices
+for privacy checks so macOS attributes permissions to Parakeet.
 
-## Caveats
+## Source layout
 
-- **Apple Silicon only.** No plans for a universal binary
-  ([ADR-0002](docs/ADR.md#0002--macos-only)).
-- **ASR requires macOS 14+.** Worker or model load failures produce a clear
-  setup error. Recognition uses the native Core ML worker for all vocabulary
-  settings.
-- **Text injection** works in terminals (Ghostty, iTerm2, Terminal.app),
-  browsers, native Cocoa, Electron (Slack/VS Code/etc.), JetBrains,
-  Xcode. Doesn't reach password fields or apps with aggressive input
-  filtering. When injection fails *observably*, the transcript goes to
-  the clipboard and the menu bar says so. `CGEventPost` gives no
-  delivery receipt, so an app that accepts the keystroke and discards it
-  still looks like success — see [`PRIVACY.md`](PRIVACY.md#clipboard).
-- **Bundle contents**: Rust executable, native worker, and notices. Model
-  weights download separately. No inference-runtime dylibs are bundled.
+| Path | Responsibility |
+|---|---|
+| `src/app.rs`, `src/dictation_fsm.rs` | Session orchestration, state transitions, model setup, and recovery. |
+| `src/audio.rs`, `src/resample.rs`, `native/resample/` | Capture and the statically linked Kaldi resampler. |
+| `src/streamer.rs`, `src/endpointing.rs`, `src/vad.rs`, `src/windows.rs` | Tap endpointing, Core ML VAD, Hold window decoding, and word merging. |
+| `src/asr.rs`, `src/coreml_worker.rs` | Recognition facade and framed worker IPC. |
+| `src/model_fetch.rs`, `src/asr_tuning.rs`, `src/vocabulary.rs` | Verified artifacts, runtime profiles, and vocabulary. |
+| `src/rewrite.rs`, `src/paste.rs`, `src/ax_paste.rs`, `src/clipboard.rs` | Optional rewrite, keystroke insertion, and clipboard rescue. |
+| `src/hotkey.rs`, `src/permissions.rs`, `src/hud.rs`, `src/menubar.rs`, `src/settings_ui.rs` | Native macOS interface and permissions. |
+| `native/ParakeetCoreMLWorker/` | Swift Core ML worker, native RNNT decoder, diagnostics, and Swift tests. |
+| `src/bin/` | `bench_asr`, `bench_e2e`, `asr_diff`, `tune_asr`, and `provision_models`. |
 
-## Layout
+[Architectural decisions](docs/ADR.md) explain the design.
+[Benchmark instructions and evidence](bench/README.md) describe latency and
+quality checks. Historical measurements are not current latency guarantees.
 
-App state lives behind a small state machine so session races stay
-localised:
+## Verify changes
 
-`hotkey/menu → capture → VAD + speculative ASR → optional OpenCode rewrite →
-synthetic Unicode keystroke`. Silero remains the sole
-endpoint authority; speculative recognition is discarded if speech resumes.
-
-- `src/app.rs` — orchestration, supervised worker spawns, panic recovery
-- `src/dictation_fsm.rs` — atomic (state, session, pending_terminate)
-- `src/rewrite.rs` — OpenCode discovery and the bounded rewrite request
-- `src/paste.rs` — `TextSink` trait + one-shot delivery
-- `src/ax_paste.rs` — `CGEvent` keystroke implementation
-- `src/streamer.rs` — per-session VAD/manual capture
-- `src/vocabulary.rs` — `vocabulary.txt` parsing for native contextual biasing
-- `src/coreml_worker.rs` — framed IPC, native model loading, and inference metrics
-- `native/ParakeetCoreMLWorker/` — pinned FluidAudio/Core ML deployment worker
-- `src/clipboard.rs` — rescue copy when keystroke delivery fails
-- `src/{audio,asr,vad,hud,hotkey,menubar,settings,settings_ui,…}.rs`
-
-Four headless tools live under `src/bin/`: `bench_asr` measures the
-recognition stage; `bench_e2e` replays production capture,
-endpointing, and recognition; `asr_diff` gates transcript quality; and
-`tune_asr` selects an evidence-backed runtime plan.
-
-Privacy behaviour — what each permission does, what touches the network,
-what lands on disk — is documented in [`PRIVACY.md`](PRIVACY.md). Permission
-state, recovery behavior, and the clean/revoked QA matrix are in
-[`docs/macos-permissions.md`](docs/macos-permissions.md).
-
-Architectural rationale lives in [`docs/ADR.md`](docs/ADR.md) (decisions
-0001-0040). Reproducible latency and quality evidence lives in
-[`bench/README.md`](bench/README.md); the original, now-archived optimization
-plan is [`docs/latency-plan.md`](docs/latency-plan.md). The deferred
-Developer-ID/notarization shipping procedure is captured in
-[`docs/notarized-distribution.md`](docs/notarized-distribution.md).
-
-## Verification
+Run from the repository root on an Apple Silicon Mac:
 
 ```bash
 scripts/make-app.sh
-cargo run --release --locked --bin bench_asr -- --help
+scripts/test-coreml-worker.sh
 cargo test --locked
 cargo clippy --locked --all-targets --no-deps
+cargo run --release --locked --bin bench_asr -- --help
 ```
 
-With the `BlackHole 2ch` loopback available, verify endpointing against recorded
-human speech. The Hold failure check uses the three-second fixture generated
-by `scripts/bench-latency.sh` and asserts every spoken word survives a VAD crash:
+For changes that can affect recognized text, generate synthetic fixtures,
+build the diff tool, record a baseline **before** the change, and compare
+**after** it. These commands require downloaded models and the native worker,
+but no microphone or Accessibility permission:
 
 ```bash
+scripts/bench-latency.sh
+cargo build --release --locked --bin asr_diff
+./target/release/asr_diff --record
+./target/release/asr_diff
+```
+
+A comparison exits nonzero on transcript drift. Do not overwrite the baseline
+after a change to make it pass. Encoder or feature changes also require the
+human-speech gold gate. Point it at the freshly built worker:
+
+```bash
+COREML_WORKER="$PWD/target/release/parakeet-coreml-worker" \
+  REPETITIONS=10 scripts/bench-gold.sh
+```
+
+The gold manifest owns the WER and CER limits. Lexical scoring ignores case
+and punctuation, while the report tracks exact formatting separately.
+The script's exit status gates the shipping configuration. Vocabulary and
+optional TDT-v3 evaluation runs write separate reports but do not determine
+that exit status. Inspect those reports before relying on either result.
+
+Endpoint and Hold fault checks require **BlackHole 2ch**, microphone
+permission for the launching process, and exclusive use of the audio device.
+The Hold fault check also needs the three-second synthetic fixture from
+`scripts/bench-latency.sh`. Build the replay tool before either check:
+
+```bash
+cargo build --release --locked --bin bench_e2e
 scripts/bench-endpoint-policy.sh
 scripts/check-vad-failure.sh
 ```
 
-Anything that could change what the recogniser *says* — model weights,
-execution provider, vocabulary, hotword score — should also be checked
-against recorded transcripts, not just latency:
-
-```bash
-scripts/bench-latency.sh                 # generates bench/audio/ fixtures
-BACKEND=coreml-unified OUT_CSV=bench/coreml.csv \
-  scripts/bench-latency.sh               # matched native-backend run
-./target/release/asr_diff --record       # baseline (machine-local)
-# ...make the change...
-./target/release/asr_diff                # exits 1 on any transcript drift
-```
-
-Before comparing a new model or backend, use human-authored references rather
-than treating the current model's output as truth:
-
-```bash
-REPETITIONS=10 scripts/bench-gold.sh
-# Human summaries on stdout; machine reports under bench/ (gitignored).
-```
-
-The gold manifest owns the WER/CER limits. Lexical scoring lowercases and
-removes punctuation while the report tracks exact formatting separately, so a
-punctuation-only regression remains visible without inflating WER.
+Run only one ASR benchmark at a time. Check other machine load before
+measuring and record fixture, commit, and load conditions with any published
+numbers. Rebuild the worker and benchmark binaries before measuring.
 
 ## License
 
-Dual-licensed under [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE)
-at your option (Rust ecosystem convention).
-
-Runtime-downloaded models ship under their own licenses: Parakeet Unified EN 0.6B Core ML and its 2/5/8 s
-encoder buckets (NVIDIA Open Model License), Silero VAD (MIT). See
-[`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md).
+Dual-licensed under [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE), at your
+option. Downloaded models have separate licenses. See
+[third-party notices](THIRD_PARTY_NOTICES.md) for FluidAudio, Parakeet,
+encoder buckets, Silero, and the resampler.
