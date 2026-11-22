@@ -233,7 +233,6 @@ fn run_metadata(
             hotword_score: None,
             vocabulary_terms_requested: 0,
             vocabulary_sha256: None,
-            generated_hotwords_sha256: None,
         },
         operating_system,
         architecture: std::env::consts::ARCH.to_string(),
