@@ -20,8 +20,11 @@ use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, bail, Context, Result};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
-use cpal::{FromSample, Sample, SampleFormat, SizedSample};
+use cpal::SampleFormat;
 use parakeet_dictation::asr::Asr;
+use parakeet_dictation::bench_support::{
+    start_playback, trim_trailing_silence, wait_for_acoustic_end,
+};
 use parakeet_dictation::endpointing::EndpointPolicy;
 use parakeet_dictation::performance::{self, PhaseTimer, PhaseTimerMode};
 use parakeet_dictation::resample::Resampler;
@@ -33,9 +36,6 @@ use parakeet_dictation::windows::HoldWindowConfig;
 
 use crate::engine::{HexEngine, HexOfflineBackend, SAMPLE_RATE};
 use crate::gold::DecodePath;
-
-/// `bench_e2e`'s threshold for the fixture's last audible sample.
-const SILENCE_AMPLITUDE: f32 = 0.0001;
 
 pub struct HoldArgs {
     pub model: PathBuf,
@@ -57,11 +57,7 @@ pub fn run(args: &HoldArgs) -> Result<()> {
     }
 
     let (samples, sample_rate) = read_wav_mono(&args.wav)?;
-    let last = samples
-        .iter()
-        .rposition(|sample| sample.abs() >= SILENCE_AMPLITUDE)
-        .ok_or_else(|| anyhow!("fixture contains no audible samples"))?;
-    let replay: Arc<[f32]> = Arc::from(&samples[..=last]);
+    let replay: Arc<[f32]> = Arc::from(trim_trailing_silence(&samples)?);
     log::info!(
         "loaded {} ({:.3}s mono @ {sample_rate} Hz); loopback={}; path={}",
         args.wav.display(),
@@ -246,15 +242,10 @@ fn drive_stream(
     }
 }
 
-fn find_device(input: bool, name: &str) -> Result<cpal::Device> {
-    let host = cpal::default_host();
-    let mut devices = if input {
-        host.input_devices().context("enumerating input devices")?
-    } else {
-        host.output_devices()
-            .context("enumerating output devices")?
-    };
-    devices
+fn find_input_device(name: &str) -> Result<cpal::Device> {
+    cpal::default_host()
+        .input_devices()
+        .context("enumerating input devices")?
         .find(|device| device.name().is_ok_and(|candidate| candidate == name))
         .ok_or_else(|| anyhow!("device not found: {name}"))
 }
@@ -266,7 +257,7 @@ fn start_capture(
     captured: Arc<AtomicUsize>,
     tx: Sender<Feed>,
 ) -> Result<cpal::Stream> {
-    let device = find_device(true, device_name)?;
+    let device = find_input_device(device_name)?;
     let supported = device.default_input_config()?;
     if supported.sample_rate().0 != sample_rate {
         bail!(
@@ -306,101 +297,4 @@ fn start_capture(
     )?;
     stream.play().context("starting loopback capture")?;
     Ok(stream)
-}
-
-// The playback half is `bench_e2e`'s, unchanged.
-
-fn wait_for_acoustic_end(playback: &Playback, timeout: Duration) -> Result<Instant> {
-    const POLL: Duration = Duration::from_millis(2);
-    let deadline = Instant::now() + timeout;
-    while Instant::now() < deadline {
-        if let Some(end) = playback.marker()? {
-            return Ok(end);
-        }
-        std::thread::sleep(POLL);
-    }
-    bail!("playback never reported an acoustic-end marker")
-}
-
-struct Playback {
-    _stream: cpal::Stream,
-    acoustic_end: Arc<Mutex<Option<Instant>>>,
-}
-
-impl Playback {
-    fn marker(&self) -> Result<Option<Instant>> {
-        Ok(*self
-            .acoustic_end
-            .lock()
-            .map_err(|_| anyhow!("acoustic-end marker mutex poisoned"))?)
-    }
-}
-
-fn start_playback(device_name: &str, samples: Arc<[f32]>, sample_rate: u32) -> Result<Playback> {
-    let device = find_device(false, device_name)?;
-    let supported = device.default_output_config()?;
-    if supported.sample_rate().0 != sample_rate {
-        bail!(
-            "{device_name} output is {} Hz but WAV is {sample_rate} Hz",
-            supported.sample_rate().0
-        );
-    }
-    let format = supported.sample_format();
-    let config = supported.config();
-    let acoustic_end = Arc::new(Mutex::new(None));
-    let stream = match format {
-        SampleFormat::F32 => output_stream::<f32>(&device, &config, samples, acoustic_end.clone())?,
-        SampleFormat::I16 => output_stream::<i16>(&device, &config, samples, acoustic_end.clone())?,
-        SampleFormat::U16 => output_stream::<u16>(&device, &config, samples, acoustic_end.clone())?,
-        other => bail!("unsupported output sample format: {other:?}"),
-    };
-    stream.play().context("starting loopback playback")?;
-    Ok(Playback {
-        _stream: stream,
-        acoustic_end,
-    })
-}
-
-fn output_stream<T>(
-    device: &cpal::Device,
-    config: &cpal::StreamConfig,
-    samples: Arc<[f32]>,
-    acoustic_end: Arc<Mutex<Option<Instant>>>,
-) -> Result<cpal::Stream>
-where
-    T: SizedSample + Sample + FromSample<f32>,
-{
-    let channels = usize::from(config.channels);
-    let rate = f64::from(config.sample_rate.0);
-    let mut cursor = 0_usize;
-    device
-        .build_output_stream(
-            config,
-            move |output: &mut [T], info| {
-                let callback_started = Instant::now();
-                let timestamp = info.timestamp();
-                let playback_delay = timestamp
-                    .playback
-                    .duration_since(&timestamp.callback)
-                    .unwrap_or_default();
-                let start_cursor = cursor;
-                for frame in output.chunks_mut(channels) {
-                    let value = T::from_sample(samples.get(cursor).copied().unwrap_or(0.0));
-                    cursor = cursor.saturating_add(1);
-                    for sample in frame {
-                        *sample = value;
-                    }
-                }
-                if start_cursor < samples.len() && cursor >= samples.len() {
-                    let frames_to_end = samples.len().saturating_sub(start_cursor);
-                    let within = Duration::from_secs_f64(frames_to_end as f64 / rate);
-                    if let Ok(mut marker) = acoustic_end.lock() {
-                        *marker = callback_started.checked_add(playback_delay + within);
-                    }
-                }
-            },
-            |error| log::error!("loopback output error: {error}"),
-            None,
-        )
-        .context("building loopback output stream")
 }

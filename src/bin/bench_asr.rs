@@ -20,6 +20,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use parakeet_dictation::asr::{Asr, StageReport};
+use parakeet_dictation::bench_support::Arm;
 use parakeet_dictation::coreml_worker::{
     load_coreml_worker, CoreMlComputeUnits, CoreMlModelVariant, CoreMlRnntEngine,
     CoreMlWorkerConfig,
@@ -55,47 +56,6 @@ struct Args {
     /// fixture", which is what a real utterance of this length costs.
     record_gap_ms: Option<u64>,
     keepalive_ms: u64,
-}
-
-/// Which idle/keep-warm treatment a repetition gets before its measured decode.
-///
-/// Every arm except `Warm` pays `--idle-gap-ms` of silence first, then the
-/// simulated recording interval, so the arms differ only in what happens
-/// during that interval.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum Arm {
-    /// Back-to-back decodes: no idle gap at all. The engine never gates off,
-    /// so this is the floor every other arm is measured against.
-    Warm,
-    /// Idle gap, then nothing. What a user gets today after a pause.
-    Cold,
-    /// Idle gap, one prime dispatch at the simulated hotkey-down edge, then
-    /// the recording interval, then the decode.
-    Prime,
-    /// Idle gap, then a keep-alive dispatch every `--keepalive-ms` through the
-    /// recording interval. Joined before the measured decode starts.
-    Cadence,
-}
-
-impl Arm {
-    fn parse(value: &str) -> anyhow::Result<Self> {
-        match value {
-            "warm" => Ok(Self::Warm),
-            "cold" => Ok(Self::Cold),
-            "prime" => Ok(Self::Prime),
-            "cadence" => Ok(Self::Cadence),
-            _ => anyhow::bail!("unknown arm {value:?}; expected warm, cold, prime, or cadence"),
-        }
-    }
-
-    fn as_str(self) -> &'static str {
-        match self {
-            Self::Warm => "warm",
-            Self::Cold => "cold",
-            Self::Prime => "prime",
-            Self::Cadence => "cadence",
-        }
-    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

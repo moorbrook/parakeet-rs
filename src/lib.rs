@@ -13,6 +13,7 @@ pub mod app_delegate;
 pub mod asr;
 pub mod asr_eval;
 pub mod asr_tuning;
+pub mod bench_support;
 pub mod coreml_worker;
 pub mod dictation_fsm;
 pub mod endpointing;

@@ -8,14 +8,15 @@
 
 use std::path::PathBuf;
 use std::process::ExitCode;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, bail, Context};
-use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
-use cpal::{FromSample, Sample, SampleFormat, SizedSample};
 use parakeet_dictation::asr::Asr;
 use parakeet_dictation::asr_eval::normalize_lexical;
+use parakeet_dictation::bench_support::{
+    start_playback, trim_trailing_silence, wait_for_acoustic_end, Arm,
+};
 use parakeet_dictation::coreml_worker::{load_coreml_worker, CoreMlWorkerConfig};
 use parakeet_dictation::endpointing::EndpointPolicy;
 use parakeet_dictation::settings::SettingsStore;
@@ -27,7 +28,6 @@ use parakeet_dictation::windows::HoldWindowConfig;
 const DEFAULT_REPS: usize = 30;
 const DEFAULT_WARMUP_REPS: usize = 2;
 const DEFAULT_DEVICE: &str = "BlackHole 2ch";
-const SILENCE_AMPLITUDE: f32 = 0.0001;
 
 struct Args {
     wav: PathBuf,
@@ -61,46 +61,6 @@ enum BenchMode {
     /// Hold: the hotkey release owns the endpoint. The harness releases at the
     /// fixture's measured acoustic end, which is the earliest a user could.
     Hold,
-}
-
-/// Idle/keep-warm treatment applied before each repetition.
-///
-/// Unlike the `bench_asr` variant, the recording interval here is real: the
-/// fixture plays through the loopback in the time it actually takes. So the
-/// arms differ only in the idle gap before the press and in what runs between
-/// the press and the release.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum Arm {
-    /// Repetitions back to back, as the existing Hold baseline runs them.
-    Warm,
-    /// `--idle-gap-ms` of silence before the press, and nothing after it.
-    Cold,
-    /// Idle gap, then one prime dispatch at the press edge.
-    Prime,
-    /// Idle gap, then a keep-alive dispatch every `--keepalive-ms` from the
-    /// press until just before the release.
-    Cadence,
-}
-
-impl Arm {
-    fn parse(value: &str) -> anyhow::Result<Self> {
-        match value {
-            "warm" => Ok(Self::Warm),
-            "cold" => Ok(Self::Cold),
-            "prime" => Ok(Self::Prime),
-            "cadence" => Ok(Self::Cadence),
-            _ => bail!("unknown arm {value:?}; expected warm, cold, prime, or cadence"),
-        }
-    }
-
-    fn as_str(self) -> &'static str {
-        match self {
-            Self::Warm => "warm",
-            Self::Cold => "cold",
-            Self::Prime => "prime",
-            Self::Cadence => "cadence",
-        }
-    }
 }
 
 fn parse_mode(value: &str) -> anyhow::Result<BenchMode> {
@@ -386,11 +346,7 @@ fn run(args: &Args) -> anyhow::Result<()> {
     warmup::dummy_decode(asr.as_ref())?;
 
     let (samples, sample_rate) = read_wav_mono(&args.wav)?;
-    let last_non_silent = samples
-        .iter()
-        .rposition(|sample| sample.abs() >= SILENCE_AMPLITUDE)
-        .ok_or_else(|| anyhow!("fixture contains no audible samples"))?;
-    let replay_samples: Arc<[f32]> = Arc::from(&samples[..=last_non_silent]);
+    let replay_samples: Arc<[f32]> = Arc::from(trim_trailing_silence(&samples)?);
     let trimmed_samples = samples.len().saturating_sub(replay_samples.len());
     let trimmed_ms = trimmed_samples as f32 / sample_rate as f32 * 1_000.0;
     let audio_s = samples.len() as f32 / sample_rate as f32;
@@ -641,136 +597,4 @@ fn run_one(
         false_cut: false,
         mismatch,
     })
-}
-
-/// Block until the output stream reports the predicted instant of the
-/// fixture's last audible sample. Polled rather than signalled because the
-/// marker is written from the Core Audio render callback.
-fn wait_for_acoustic_end(playback: &Playback, timeout: Duration) -> anyhow::Result<Instant> {
-    const POLL: Duration = Duration::from_millis(2);
-    let deadline = Instant::now() + timeout;
-    while Instant::now() < deadline {
-        if let Ok(end) = playback.acoustic_end() {
-            return Ok(end);
-        }
-        std::thread::sleep(POLL);
-    }
-    bail!("playback never reported an acoustic-end marker")
-}
-
-struct Playback {
-    _stream: cpal::Stream,
-    acoustic_end: Arc<Mutex<Option<Instant>>>,
-}
-
-impl Playback {
-    /// `None` means playback has not yet rendered the fixture's last audible
-    /// sample. An `Err` is a harness fault, never a statement about the
-    /// recording — keeping the two apart is what stops a poisoned mutex from
-    /// being counted as a false cut.
-    fn acoustic_end_marker(&self) -> anyhow::Result<Option<Instant>> {
-        Ok(self
-            .acoustic_end
-            .lock()
-            .map_err(|_| anyhow!("acoustic-end marker mutex poisoned"))?
-            .as_ref()
-            .copied())
-    }
-
-    fn acoustic_end(&self) -> anyhow::Result<Instant> {
-        self.acoustic_end_marker()?
-            .ok_or_else(|| anyhow!("playback ended before emitting the acoustic-end marker"))
-    }
-}
-
-fn start_playback(
-    device_name: &str,
-    samples: Arc<[f32]>,
-    sample_rate: u32,
-) -> anyhow::Result<Playback> {
-    let host = cpal::default_host();
-    let device = host
-        .output_devices()
-        .context("enumerating output devices")?
-        .find(|device| {
-            device
-                .name()
-                .is_ok_and(|candidate| candidate == device_name)
-        })
-        .ok_or_else(|| anyhow!("output device not found: {device_name}"))?;
-    let supported = device
-        .default_output_config()
-        .with_context(|| format!("default output config for {device_name}"))?;
-    if supported.sample_rate().0 != sample_rate {
-        bail!(
-            "{device_name} output is {} Hz but WAV is {sample_rate} Hz",
-            supported.sample_rate().0
-        );
-    }
-    let format = supported.sample_format();
-    let config = supported.config();
-    let acoustic_end = Arc::new(Mutex::new(None));
-    let stream = match format {
-        SampleFormat::F32 => {
-            build_output_stream::<f32>(&device, &config, samples, acoustic_end.clone())?
-        }
-        SampleFormat::I16 => {
-            build_output_stream::<i16>(&device, &config, samples, acoustic_end.clone())?
-        }
-        SampleFormat::U16 => {
-            build_output_stream::<u16>(&device, &config, samples, acoustic_end.clone())?
-        }
-        other => bail!("unsupported output sample format: {other:?}"),
-    };
-    stream.play().context("starting loopback playback")?;
-    Ok(Playback {
-        _stream: stream,
-        acoustic_end,
-    })
-}
-
-fn build_output_stream<T>(
-    device: &cpal::Device,
-    config: &cpal::StreamConfig,
-    samples: Arc<[f32]>,
-    acoustic_end: Arc<Mutex<Option<Instant>>>,
-) -> anyhow::Result<cpal::Stream>
-where
-    T: SizedSample + Sample + FromSample<f32>,
-{
-    let channels = usize::from(config.channels);
-    let sample_rate = f64::from(config.sample_rate.0);
-    let mut cursor = 0_usize;
-    let error_callback = |error| log::error!("loopback output error: {error}");
-    device
-        .build_output_stream(
-            config,
-            move |output: &mut [T], info| {
-                let callback_started = Instant::now();
-                let timestamp = info.timestamp();
-                let playback_delay = timestamp
-                    .playback
-                    .duration_since(&timestamp.callback)
-                    .unwrap_or_default();
-                let start_cursor = cursor;
-                for frame in output.chunks_mut(channels) {
-                    let value = samples.get(cursor).copied().unwrap_or(0.0);
-                    cursor = cursor.saturating_add(1);
-                    let value = T::from_sample(value);
-                    for sample in frame {
-                        *sample = value;
-                    }
-                }
-                if start_cursor < samples.len() && cursor >= samples.len() {
-                    let frames_to_end = samples.len().saturating_sub(start_cursor);
-                    let within_buffer = Duration::from_secs_f64(frames_to_end as f64 / sample_rate);
-                    if let Ok(mut marker) = acoustic_end.lock() {
-                        *marker = callback_started.checked_add(playback_delay + within_buffer);
-                    }
-                }
-            },
-            error_callback,
-            None,
-        )
-        .context("building loopback output stream")
 }
