@@ -892,3 +892,36 @@ fn finish(capture: AudioCapture, outcome: Outcome) -> Outcome {
     let _ = capture.stop();
     outcome
 }
+
+#[cfg(test)]
+pub(crate) enum TestSessionSignal {
+    Cancel,
+    Finalize,
+}
+
+#[cfg(test)]
+impl Session {
+    /// Construct an in-memory stub session without touching CoreAudio or worker threads.
+    pub(crate) fn test_stub() -> (Self, Receiver<TestSessionSignal>) {
+        let (signal_tx, signal_rx) = channel::<Signal>();
+        let (test_tx, test_rx) = channel::<TestSessionSignal>();
+        std::thread::spawn(move || {
+            while let Ok(sig) = signal_rx.recv() {
+                let mapped = match sig {
+                    Signal::Cancel => TestSessionSignal::Cancel,
+                    Signal::Finalize => TestSessionSignal::Finalize,
+                };
+                if test_tx.send(mapped).is_err() {
+                    break;
+                }
+            }
+        });
+        (
+            Self {
+                signal_tx,
+                join: None,
+            },
+            test_rx,
+        )
+    }
+}

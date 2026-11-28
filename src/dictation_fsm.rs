@@ -133,6 +133,17 @@ pub enum HoldReleaseOutcome {
     Ignored,
 }
 
+/// Outcome of [`DictationFsm::install_session`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InstallOutcome {
+    /// Session was installed into the FSM's `Listening` slot. Carries any
+    /// cold-start terminate edge drained atomically at install time.
+    Installed(Option<TerminateKind>),
+    /// FSM had left `Listening` (or already held a live session) before the
+    /// starter finished; the supplied session was cancelled and dropped.
+    Rejected(DictationState),
+}
+
 pub struct DictationFsm {
     inner: Mutex<Inner>,
 }
@@ -281,12 +292,17 @@ impl DictationFsm {
     /// straight through the freshly-installed session under the same
     /// lock. No window opens between install and drain.
     ///
-    /// Returns which (if any) edge was drained, for observability /
-    /// tests.
-    pub fn install_session(&self, session: Session) -> Option<TerminateKind> {
+    /// Rejects (and cancels) the session if the FSM left `Listening` or
+    /// already holds a live session before the starter finished.
+    pub fn install_session(&self, session: Session) -> InstallOutcome {
         let mut inner = self.inner.lock();
-        let prev = inner.session.replace(session);
-        debug_assert!(prev.is_none(), "session slot was not cleared");
+        if inner.state != DictationState::Listening || inner.session.is_some() {
+            let state = inner.state;
+            drop(inner);
+            session.cancel();
+            return InstallOutcome::Rejected(state);
+        }
+        inner.session = Some(session);
         let drained = inner.pending_terminate.take();
         if let (Some(kind), Some(s)) = (drained, inner.session.as_ref()) {
             match kind {
@@ -294,7 +310,7 @@ impl DictationFsm {
                 TerminateKind::Finalize => s.finalize(),
             }
         }
-        drained
+        InstallOutcome::Installed(drained)
     }
 
     /// The starter worker failed before it could install the session
@@ -551,5 +567,54 @@ mod tests {
         let fsm = DictationFsm::new();
         fsm.set_state(DictationState::Idle);
         assert!(fsm.on_press_hold().primes_engine());
+    }
+
+    #[test]
+    fn install_session_rejects_and_cancels_when_state_is_not_listening() {
+        let fsm = DictationFsm::new();
+        fsm.set_state(DictationState::Idle);
+        let (session, signals) = Session::test_stub();
+        let outcome = fsm.install_session(session);
+
+        assert_eq!(outcome, InstallOutcome::Rejected(DictationState::Idle));
+        assert!(
+            !fsm.has_live_session(),
+            "session installed while Idle violates state-session invariant"
+        );
+        assert!(matches!(
+            signals.recv_timeout(std::time::Duration::from_secs(1)),
+            Ok(crate::streamer::TestSessionSignal::Cancel)
+        ));
+    }
+
+    #[test]
+    fn install_session_rejects_and_cancels_when_session_slot_already_occupied() {
+        let fsm = DictationFsm::new();
+        fsm.set_state(DictationState::Idle);
+        assert!(matches!(
+            fsm.on_press_tap(),
+            TapPressOutcome::ClaimedListening
+        ));
+
+        let (session1, signals1) = Session::test_stub();
+        assert_eq!(
+            fsm.install_session(session1),
+            InstallOutcome::Installed(None)
+        );
+
+        let (session2, signals2) = Session::test_stub();
+        assert_eq!(
+            fsm.install_session(session2),
+            InstallOutcome::Rejected(DictationState::Listening)
+        );
+        assert!(fsm.has_live_session());
+        assert!(matches!(
+            signals2.recv_timeout(std::time::Duration::from_secs(1)),
+            Ok(crate::streamer::TestSessionSignal::Cancel)
+        ));
+        assert!(
+            signals1.try_recv().is_err(),
+            "rejecting duplicate session2 must not cancel live session1"
+        );
     }
 }

@@ -15,7 +15,7 @@ use parking_lot::Mutex;
 use crate::asr::Asr;
 use crate::asr_tuning::{TuningProfile, WindowPlan};
 use crate::coreml_worker::{load_coreml_worker, CoreMlWorkerConfig};
-use crate::dictation_fsm::{DictationFsm, HoldPressOutcome, TapPressOutcome};
+use crate::dictation_fsm::{DictationFsm, HoldPressOutcome, InstallOutcome, TapPressOutcome};
 use crate::hotkey::HotkeyHandle;
 use crate::hud;
 use crate::menubar;
@@ -110,6 +110,16 @@ impl BuildInputs {
     fn same_vocabulary(&self, other: &Self) -> bool {
         self.vocab == other.vocab && self.score == other.score
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WorkerPanicPolicy {
+    /// Pipeline worker owning an active dictation or model reload transition:
+    /// resetting the FSM to a resting state unblocks future hotkeys.
+    ResetDictationFsm,
+    /// Auxiliary background worker (e.g. encoder bucket prewarm): log the
+    /// panic without disturbing an active dictation session or FSM state.
+    BackgroundOnly,
 }
 
 impl App {
@@ -280,9 +290,13 @@ impl App {
             self.loaded_encoder_buckets.lock().as_deref(),
             self.settings.load().hold_windows_enabled,
         );
-        self.spawn_supervised("session-starter", move |app| {
-            app.start_session_blocking(mode, endpoint_policy, vad_path, hold_windows);
-        });
+        self.spawn_supervised(
+            "session-starter",
+            WorkerPanicPolicy::ResetDictationFsm,
+            move |app| {
+                app.start_session_blocking(mode, endpoint_policy, vad_path, hold_windows);
+            },
+        );
     }
 
     /// Synchronous body of `start_session`. Runs on the
@@ -321,51 +335,61 @@ impl App {
         // one lock so the drain can't slip past the install; the
         // drained edge is delivered through the freshly-installed
         // session under that same lock.
-        let _drained = self.fsm.install_session(session);
-
-        self.spawn_supervised("session-watcher", move |app| {
-            let OutcomeRx(rx) = outcome_rx;
-            let outcome = rx.recv().ok();
-
-            // FSM atomically transitions state out of Listening AND
-            // clears the session slot. This closes two opposite TOCTOU
-            // windows:
-            //
-            //   (a) `state=Listening` AND `session=None` (queue writes
-            //       leak to next session).
-            //   (b) `state=Idle/Transcribing` AND `session=Some`
-            //       (hotkey claims a slot the old watcher is about to
-            //       clear; the old watcher's drop then cancels the new
-            //       session).
-            let target_state = match &outcome {
-                Some(Outcome::Speech { .. }) => DictationState::Transcribing,
-                _ => app.resting_state(),
-            };
-            app.fsm.finish_session(target_state);
-            // Menu + HUD refresh outside the FSM lock (AppKit calls
-            // can be slow / re-entrant; never hold a Mutex across
-            // them).
-            app.announce_state(target_state);
-
-            match outcome {
-                Some(Outcome::Speech {
-                    samples,
-                    sample_rate,
-                    early_transcript,
-                    timer,
-                }) => {
-                    app.transcribe_and_paste(samples, sample_rate, early_transcript, timer);
-                }
-                Some(Outcome::Cancelled) => {}
-                Some(Outcome::NoSpeech) => {
-                    log::info!("VAD heard nothing; aborting session");
-                }
-                Some(Outcome::Error(e)) => {
-                    log::error!("session error: {e:#}");
-                }
-                None => {}
+        match self.fsm.install_session(session) {
+            InstallOutcome::Installed(_) => {}
+            InstallOutcome::Rejected(state) => {
+                log::warn!("dropping stale dictation session: FSM is {state:?}, not Listening");
+                return;
             }
-        });
+        }
+
+        self.spawn_supervised(
+            "session-watcher",
+            WorkerPanicPolicy::ResetDictationFsm,
+            move |app| {
+                let OutcomeRx(rx) = outcome_rx;
+                let outcome = rx.recv().ok();
+
+                // FSM atomically transitions state out of Listening AND
+                // clears the session slot. This closes two opposite TOCTOU
+                // windows:
+                //
+                //   (a) `state=Listening` AND `session=None` (queue writes
+                //       leak to next session).
+                //   (b) `state=Idle/Transcribing` AND `session=Some`
+                //       (hotkey claims a slot the old watcher is about to
+                //       clear; the old watcher's drop then cancels the new
+                //       session).
+                let target_state = match &outcome {
+                    Some(Outcome::Speech { .. }) => DictationState::Transcribing,
+                    _ => app.resting_state(),
+                };
+                app.fsm.finish_session(target_state);
+                // Menu + HUD refresh outside the FSM lock (AppKit calls
+                // can be slow / re-entrant; never hold a Mutex across
+                // them).
+                app.announce_state(target_state);
+
+                match outcome {
+                    Some(Outcome::Speech {
+                        samples,
+                        sample_rate,
+                        early_transcript,
+                        timer,
+                    }) => {
+                        app.transcribe_and_paste(samples, sample_rate, early_transcript, timer);
+                    }
+                    Some(Outcome::Cancelled) => {}
+                    Some(Outcome::NoSpeech) => {
+                        log::info!("VAD heard nothing; aborting session");
+                    }
+                    Some(Outcome::Error(e)) => {
+                        log::error!("session error: {e:#}");
+                    }
+                    None => {}
+                }
+            },
+        );
     }
 
     fn transcribe_and_paste(
@@ -375,44 +399,48 @@ impl App {
         early_transcript: Option<String>,
         mut timer: PhaseTimer,
     ) {
-        self.spawn_supervised("transcribe", move |app| {
-            let raw = match early_transcript {
-                Some(text) => text,
-                None => {
-                    let Some(asr) = app.asr.lock().clone() else {
-                        log::error!("transcribe: model gone");
-                        app.on_session_finished();
-                        return;
-                    };
-                    timer.mark_asr_start();
-                    let text = match asr.recognize(&samples, sample_rate) {
-                        Ok(text) => text,
-                        Err(e) => {
-                            log::error!("recognise failed: {e:#}");
+        self.spawn_supervised(
+            "transcribe",
+            WorkerPanicPolicy::ResetDictationFsm,
+            move |app| {
+                let raw = match early_transcript {
+                    Some(text) => text,
+                    None => {
+                        let Some(asr) = app.asr.lock().clone() else {
+                            log::error!("transcribe: model gone");
                             app.on_session_finished();
                             return;
-                        }
-                    };
-                    timer.mark_asr_done();
-                    text
-                }
-            };
+                        };
+                        timer.mark_asr_start();
+                        let text = match asr.recognize(&samples, sample_rate) {
+                            Ok(text) => text,
+                            Err(e) => {
+                                log::error!("recognise failed: {e:#}");
+                                app.on_session_finished();
+                                return;
+                            }
+                        };
+                        timer.mark_asr_done();
+                        text
+                    }
+                };
 
-            let settings = app.settings.load();
-            let text = if settings.rewrite_enabled {
-                app.set_state(DictationState::Rewriting);
-                rewrite_transcript(&raw, &settings, &app.settings)
-            } else {
-                raw
-            };
-            let result = paste::deliver(&text).map_err(|e| DeliveryFailure::unsent(e, &text));
-            timer.mark_paste_done();
-            timer.emit();
-            if let Err(failure) = result {
-                rescue_to_clipboard(&failure, "Paste blocked — transcript on clipboard (⌘V)");
-            }
-            app.on_session_finished();
-        });
+                let settings = app.settings.load();
+                let text = if settings.rewrite_enabled {
+                    app.set_state(DictationState::Rewriting);
+                    rewrite_transcript(&raw, &settings, &app.settings)
+                } else {
+                    raw
+                };
+                let result = paste::deliver(&text).map_err(|e| DeliveryFailure::unsent(e, &text));
+                timer.mark_paste_done();
+                timer.emit();
+                if let Err(failure) = result {
+                    rescue_to_clipboard(&failure, "Paste blocked — transcript on clipboard (⌘V)");
+                }
+                app.on_session_finished();
+            },
+        );
     }
 
     fn on_session_finished(self: &Arc<Self>) {
@@ -481,11 +509,16 @@ impl App {
     }
 
     /// Spawn a named worker thread whose body runs inside a
-    /// `catch_unwind` boundary. On panic, `recover_from_panic(name, …)`
-    /// is invoked so the dictation pipeline can return to Idle instead
-    /// of soft-bricking. The body receives `Arc<App>` so it doesn't
-    /// need to clone twice manually.
-    fn spawn_supervised<F>(self: &Arc<Self>, name: &'static str, body: F)
+    /// `catch_unwind` boundary. Depending on `policy`, panicking either
+    /// resets the dictation FSM via `recover_from_panic(name, …)` so the
+    /// hotkey pipeline unblocks, or logs without disturbing an active
+    /// dictation session.
+    fn spawn_supervised<F>(
+        self: &Arc<Self>,
+        name: &'static str,
+        policy: WorkerPanicPolicy,
+        body: F,
+    ) -> std::thread::JoinHandle<()>
     where
         F: FnOnce(Arc<App>) + Send + 'static,
     {
@@ -498,10 +531,20 @@ impl App {
                     body(app);
                 }));
                 if let Err(payload) = result {
-                    app_for_panic.recover_from_panic(name, &panic_message(&*payload));
+                    let msg = panic_message(&*payload);
+                    match policy {
+                        WorkerPanicPolicy::ResetDictationFsm => {
+                            app_for_panic.recover_from_panic(name, &msg);
+                        }
+                        WorkerPanicPolicy::BackgroundOnly => {
+                            log::error!(
+                                "background worker {name} panicked (dictation FSM unaffected): {msg}"
+                            );
+                        }
+                    }
                 }
             })
-            .unwrap_or_else(|e| panic!("spawn {name} thread: {e}"));
+            .unwrap_or_else(|e| panic!("spawn {name} thread: {e}"))
     }
 
     pub fn refresh_menu(&self) {
@@ -603,45 +646,49 @@ impl App {
             return;
         }
         self.announce_state(DictationState::ModelLoading);
-        self.spawn_supervised("asr-reload", move |app| {
-            // `warm = false`: the CoreML graph was compiled by the boot
-            // load and is cached per-process, so the dummy decode would
-            // cost ~400 ms for nothing here.
-            let inputs = app.current_build_inputs();
-            match load_asr_blocking(&app.settings, &app.tuning, inputs) {
-                Ok((asr, inputs, buckets)) => {
-                    // Take the old recognizer out under the guard and drop it
-                    // after the guard is released. Dropping in place would run
-                    // `WorkerProcess::drop` — kill() plus wait() on the Core ML
-                    // child — while still holding `asr`, and a hotkey press
-                    // taking that same lock on the main thread would block the
-                    // AppKit run loop on a child reap.
-                    let previous = app.asr.lock().replace(asr);
-                    drop(previous);
-                    *app.loaded_encoder_buckets.lock() = buckets;
-                    // Record what this build actually read, sampled
-                    // before it started. An edit that landed mid-build
-                    // therefore still compares unequal and gets picked
-                    // up by the staleness re-check below.
-                    *app.loaded_inputs.lock() = Some(inputs);
-                    log::info!("recogniser reloaded: {}", reason.applied());
-                    menubar::set_status_text(reason.applied());
+        self.spawn_supervised(
+            "asr-reload",
+            WorkerPanicPolicy::ResetDictationFsm,
+            move |app| {
+                // `warm = false`: the CoreML graph was compiled by the boot
+                // load and is cached per-process, so the dummy decode would
+                // cost ~400 ms for nothing here.
+                let inputs = app.current_build_inputs();
+                match load_asr_blocking(&app.settings, &app.tuning, inputs) {
+                    Ok((asr, inputs, buckets)) => {
+                        // Take the old recognizer out under the guard and drop it
+                        // after the guard is released. Dropping in place would run
+                        // `WorkerProcess::drop` — kill() plus wait() on the Core ML
+                        // child — while still holding `asr`, and a hotkey press
+                        // taking that same lock on the main thread would block the
+                        // AppKit run loop on a child reap.
+                        let previous = app.asr.lock().replace(asr);
+                        drop(previous);
+                        *app.loaded_encoder_buckets.lock() = buckets;
+                        // Record what this build actually read, sampled
+                        // before it started. An edit that landed mid-build
+                        // therefore still compares unequal and gets picked
+                        // up by the staleness re-check below.
+                        *app.loaded_inputs.lock() = Some(inputs);
+                        log::info!("recogniser reloaded: {}", reason.applied());
+                        menubar::set_status_text(reason.applied());
+                    }
+                    Err(e) => {
+                        // The previous recogniser is still in `app.asr` and
+                        // still works — we only ever replace it on success,
+                        // so a bad vocabulary can't leave the user unable
+                        // to dictate. `loaded_inputs` is deliberately NOT
+                        // updated, so the retry path still sees a mismatch.
+                        log::error!("recogniser reload failed, keeping the previous one: {e:#}");
+                        menubar::set_status_text(reason.failed());
+                    }
                 }
-                Err(e) => {
-                    // The previous recogniser is still in `app.asr` and
-                    // still works — we only ever replace it on success,
-                    // so a bad vocabulary can't leave the user unable
-                    // to dictate. `loaded_inputs` is deliberately NOT
-                    // updated, so the retry path still sees a mismatch.
-                    log::error!("recogniser reload failed, keeping the previous one: {e:#}");
-                    menubar::set_status_text(reason.failed());
-                }
-            }
-            app.set_state(app.resting_state());
-            // The vocabulary may have changed again while we were
-            // building. Re-check rather than assuming we're current.
-            app.reload_asr_if_stale();
-        });
+                app.set_state(app.resting_state());
+                // The vocabulary may have changed again while we were
+                // building. Re-check rather than assuming we're current.
+                app.reload_asr_if_stale();
+            },
+        );
     }
 
     /// After every boot: verify the encoder buckets and fetch missing ones,
@@ -652,54 +699,61 @@ impl App {
     /// the cold compile, off the dictation path. Dictation runs on the 15 s encoder throughout; a bucket that
     /// cannot be fetched only means it keeps doing so.
     fn spawn_encoder_bucket_upgrade(self: &Arc<Self>) {
-        self.spawn_supervised("encoder-buckets", |app| {
-            let directory = app.settings.coreml_model_dir();
-            let runtime = match tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-            {
-                Ok(runtime) => runtime,
-                Err(error) => {
-                    log::warn!("cannot start the encoder-bucket fetch: {error}");
+        self.spawn_supervised(
+            "encoder-buckets",
+            WorkerPanicPolicy::BackgroundOnly,
+            |app| {
+                let directory = app.settings.coreml_model_dir();
+                let runtime = match tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                {
+                    Ok(runtime) => runtime,
+                    Err(error) => {
+                        log::warn!("cannot start the encoder-bucket fetch: {error}");
+                        return;
+                    }
+                };
+                // Within the profile's disk budget: a bucket it did not choose is
+                // never loaded, so its bundle is removed rather than kept.
+                let wanted = &app.tuning.window_plan.encoder_buckets;
+                runtime.block_on(model_fetch::remove_encoder_buckets_except(
+                    &directory, wanted,
+                ));
+                let approved = app.approved_encoder_buckets.lock().clone();
+                if approved == *wanted {
                     return;
                 }
-            };
-            // Within the profile's disk budget: a bucket it did not choose is
-            // never loaded, so its bundle is removed rather than kept.
-            let wanted = &app.tuning.window_plan.encoder_buckets;
-            runtime.block_on(model_fetch::remove_encoder_buckets_except(
-                &directory, wanted,
-            ));
-            let approved = app.approved_encoder_buckets.lock().clone();
-            if approved == *wanted {
-                return;
-            }
-            let installed = runtime.block_on(model_fetch::ensure_encoder_buckets(
-                &directory,
-                wanted,
-                model_fetch::BucketFetch::Download,
-                Arc::new(fetch_progress_to_menubar),
-            ));
-            let installed = app.tuning.window_plan.usable_buckets(&installed);
-            if installed == approved {
-                if installed.is_empty() {
-                    menubar::set_status_text(
-                        "Short-utterance encoders unavailable — using 15 s encoder",
-                    );
+                let installed = runtime.block_on(model_fetch::ensure_encoder_buckets(
+                    &directory,
+                    wanted,
+                    model_fetch::BucketFetch::Download,
+                    Arc::new(fetch_progress_to_menubar),
+                ));
+                let installed = app.tuning.window_plan.usable_buckets(&installed);
+                if installed == approved {
+                    if installed.is_empty() {
+                        menubar::set_status_text(
+                            "Short-utterance encoders unavailable — using 15 s encoder",
+                        );
+                    }
+                    return;
                 }
-                return;
-            }
-            menubar::set_status_text("Preparing short-utterance encoders…");
-            if let Err(error) = prewarm_encoder_buckets(&app.settings, &app.tuning, &installed) {
-                log::warn!("encoder-bucket pre-warm failed; keeping the 15 s encoder: {error:#}");
-                menubar::set_status_text(
-                    "Short-utterance encoders failed to load — using 15 s encoder",
-                );
-                return;
-            }
-            *app.approved_encoder_buckets.lock() = installed;
-            app.reload_asr_if_stale();
-        });
+                menubar::set_status_text("Preparing short-utterance encoders…");
+                if let Err(error) = prewarm_encoder_buckets(&app.settings, &app.tuning, &installed)
+                {
+                    log::warn!(
+                        "encoder-bucket pre-warm failed; keeping the 15 s encoder: {error:#}"
+                    );
+                    menubar::set_status_text(
+                        "Short-utterance encoders failed to load — using 15 s encoder",
+                    );
+                    return;
+                }
+                *app.approved_encoder_buckets.lock() = installed;
+                app.reload_asr_if_stale();
+            },
+        );
     }
 
     /// Run the first-run model download, recogniser load, and
@@ -1537,6 +1591,65 @@ mod tests {
         assert!(
             !app.fsm.take_deferred_reload(),
             "deferred reload stranded at Idle"
+        );
+    }
+
+    #[test]
+    fn background_worker_panic_does_not_reset_active_dictation_fsm() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = Arc::new(App::new(SettingsStore::with_data_root(dir.path()).unwrap()));
+        app.fsm.set_state(DictationState::Listening);
+        assert!(matches!(
+            app.fsm.on_press_tap(),
+            TapPressOutcome::QueuedCancel
+        ));
+
+        app.spawn_supervised("encoder-buckets", WorkerPanicPolicy::BackgroundOnly, |_| {
+            panic!("synthetic encoder-bucket panic");
+        })
+        .join()
+        .expect("supervised thread catches panic");
+
+        assert_eq!(
+            app.fsm.state(),
+            DictationState::Listening,
+            "background encoder-buckets panic must not reset an active Listening FSM"
+        );
+        let (session, signals) = crate::streamer::Session::test_stub();
+        assert_eq!(
+            app.fsm.install_session(session),
+            InstallOutcome::Installed(Some(crate::dictation_fsm::TerminateKind::Cancel))
+        );
+        assert!(matches!(
+            signals.recv_timeout(std::time::Duration::from_secs(1)),
+            Ok(crate::streamer::TestSessionSignal::Cancel)
+        ));
+    }
+
+    #[test]
+    fn dictation_worker_panic_resets_active_dictation_fsm() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = Arc::new(App::new(SettingsStore::with_data_root(dir.path()).unwrap()));
+        app.fsm.set_state(DictationState::Listening);
+        assert!(matches!(
+            app.fsm.on_press_tap(),
+            TapPressOutcome::QueuedCancel
+        ));
+
+        app.spawn_supervised(
+            "session-starter",
+            WorkerPanicPolicy::ResetDictationFsm,
+            |_| {
+                panic!("synthetic session-starter panic");
+            },
+        )
+        .join()
+        .expect("supervised thread catches panic");
+
+        assert_eq!(
+            app.fsm.state(),
+            DictationState::ModelLoading,
+            "pipeline worker panic must recover the dictation FSM back to resting state"
         );
     }
 }
