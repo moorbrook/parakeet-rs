@@ -1,0 +1,1652 @@
+use std::collections::HashMap;
+use std::io::Write as _;
+use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::path::Path;
+use std::process::Command;
+use std::sync::{mpsc::Receiver, Arc, Mutex};
+use std::time::Duration;
+
+use hegel::generators as gs;
+use hegel::{Database, Hegel, Settings, TestCase};
+use serde_json::json;
+
+use crate::dictation_fsm::{
+    DictationFsm, DictationState, HoldPressOutcome, HoldReleaseOutcome, InstallOutcome,
+    TapPressOutcome, TerminateKind,
+};
+use crate::permissions::{
+    primary_action_for, run_permission_event, DashboardScope, Permission, PermissionAction,
+    PermissionEffect, PermissionEvent, PermissionMachine, PermissionState, PermissionStatus,
+    PlatformPermissions,
+};
+use crate::streamer::{Session, TestSessionSignal};
+
+// ---------------------------------------------------------------------------
+// 1. Permission state machine model + Hegel stateful PBT
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct RecheckRequest {
+    permission: Permission,
+    scope: DashboardScope,
+    generation: u64,
+}
+
+struct FakePlatformPermissions {
+    tcc_by_identity: HashMap<u32, PermissionState>,
+    suppressed_input_prompt_by_identity: HashMap<u32, bool>,
+    current_identity: u32,
+    app_active: bool,
+    consent_prompt_showing: Option<Permission>,
+    open_settings_succeeds: bool,
+    pending_rechecks: Vec<RecheckRequest>,
+    pending_mic_callbacks: Vec<DashboardScope>,
+    settings_opened_while_prompt_showing: bool,
+    open_settings_count: usize,
+    last_request_permission: Option<Permission>,
+    // Enables the 0bb3 marker-file bug in negative verification tests.
+    simulate_sticky_requested_marker: bool,
+    sticky_input_requested: bool,
+}
+
+impl FakePlatformPermissions {
+    fn new() -> Self {
+        let mut tcc_by_identity = HashMap::new();
+        tcc_by_identity.insert(
+            1,
+            PermissionState {
+                input_monitoring: PermissionStatus::NotGranted,
+                microphone: PermissionStatus::NotDetermined,
+                accessibility: PermissionStatus::NotGranted,
+            },
+        );
+        Self {
+            tcc_by_identity,
+            suppressed_input_prompt_by_identity: HashMap::new(),
+            current_identity: 1,
+            app_active: true,
+            consent_prompt_showing: None,
+            open_settings_succeeds: true,
+            pending_rechecks: Vec::new(),
+            pending_mic_callbacks: Vec::new(),
+            settings_opened_while_prompt_showing: false,
+            open_settings_count: 0,
+            last_request_permission: None,
+            simulate_sticky_requested_marker: false,
+            sticky_input_requested: false,
+        }
+    }
+
+    fn current_mut(&mut self) -> &mut PermissionState {
+        self.tcc_by_identity
+            .entry(self.current_identity)
+            .or_insert(PermissionState {
+                input_monitoring: PermissionStatus::NotGranted,
+                microphone: PermissionStatus::NotDetermined,
+                accessibility: PermissionStatus::NotGranted,
+            })
+    }
+
+    fn set_permission_status(&mut self, permission: Permission, status: PermissionStatus) {
+        let state = self.current_mut();
+        match permission {
+            Permission::InputMonitoring => state.input_monitoring = status,
+            Permission::Microphone => state.microphone = status,
+            Permission::Accessibility => state.accessibility = status,
+        }
+    }
+
+    fn effective_primary_action(
+        &self,
+        permission: Permission,
+        status: PermissionStatus,
+    ) -> PermissionAction {
+        if self.simulate_sticky_requested_marker
+            && permission == Permission::InputMonitoring
+            && self.sticky_input_requested
+        {
+            return PermissionAction::OpenSettings;
+        }
+        primary_action_for(permission, status)
+    }
+}
+
+impl PlatformPermissions for FakePlatformPermissions {
+    fn current_state(&self) -> PermissionState {
+        self.tcc_by_identity
+            .get(&self.current_identity)
+            .copied()
+            .unwrap_or(PermissionState {
+                input_monitoring: PermissionStatus::NotGranted,
+                microphone: PermissionStatus::NotDetermined,
+                accessibility: PermissionStatus::NotGranted,
+            })
+    }
+
+    fn request_input_monitoring(&mut self) -> bool {
+        self.last_request_permission = Some(Permission::InputMonitoring);
+        self.sticky_input_requested = true;
+        let granted = self.current_state().input_monitoring.is_granted();
+        if granted {
+            return true;
+        }
+        let suppressed = self
+            .suppressed_input_prompt_by_identity
+            .get(&self.current_identity)
+            .copied()
+            .unwrap_or(false);
+        if !suppressed {
+            self.consent_prompt_showing = Some(Permission::InputMonitoring);
+            self.app_active = false;
+        }
+        false
+    }
+
+    fn request_microphone(&mut self, scope: DashboardScope) {
+        self.last_request_permission = Some(Permission::Microphone);
+        let status = self.current_state().microphone;
+        if status == PermissionStatus::NotDetermined {
+            self.consent_prompt_showing = Some(Permission::Microphone);
+            self.app_active = false;
+        }
+        self.pending_mic_callbacks.push(scope);
+    }
+
+    fn request_accessibility(&mut self) -> bool {
+        self.last_request_permission = Some(Permission::Accessibility);
+        let granted = self.current_state().accessibility.is_granted();
+        if !granted {
+            self.consent_prompt_showing = Some(Permission::Accessibility);
+            self.app_active = false;
+        }
+        granted
+    }
+
+    fn open_settings(&mut self, _permission: Permission) -> bool {
+        if self.consent_prompt_showing.is_some() {
+            self.settings_opened_while_prompt_showing = true;
+        }
+        self.open_settings_count += 1;
+        if self.open_settings_succeeds {
+            self.app_active = false;
+        }
+        self.open_settings_succeeds
+    }
+
+    fn is_app_active(&self) -> bool {
+        self.app_active
+    }
+}
+
+struct PermissionModel {
+    machine: PermissionMachine,
+    platform: FakePlatformPermissions,
+    installed: bool,
+    active_scope: DashboardScope,
+    next_identity: u32,
+    tcc_reset_since_last_grant_click: bool,
+    stale_recheck_opened_settings: bool,
+    dashboard_stayed_wedged: bool,
+    click_was_silent: bool,
+}
+
+impl PermissionModel {
+    fn new(simulate_sticky_marker: bool) -> Self {
+        let mut platform = FakePlatformPermissions::new();
+        platform.simulate_sticky_requested_marker = simulate_sticky_marker;
+        Self {
+            machine: PermissionMachine::new(),
+            platform,
+            installed: false,
+            active_scope: DashboardScope::All,
+            next_identity: 2,
+            tcc_reset_since_last_grant_click: false,
+            stale_recheck_opened_settings: false,
+            dashboard_stayed_wedged: false,
+            click_was_silent: false,
+        }
+    }
+
+    fn dispatch(&mut self, event: PermissionEvent) -> Vec<PermissionEffect> {
+        let effects = run_permission_event(&mut self.machine, &mut self.platform, event);
+        for effect in &effects {
+            match *effect {
+                PermissionEffect::PresentDashboard(scope)
+                | PermissionEffect::ScheduleDashboard(scope) => {
+                    self.active_scope = scope;
+                }
+                PermissionEffect::ScheduleInputRecheck {
+                    permission,
+                    scope,
+                    generation,
+                } => {
+                    self.platform.pending_rechecks.push(RecheckRequest {
+                        permission,
+                        scope,
+                        generation,
+                    });
+                }
+                PermissionEffect::OpenSettings { .. }
+                | PermissionEffect::RequestMicrophone(_)
+                | PermissionEffect::RequestAccessibility { .. }
+                | PermissionEffect::RequestInputMonitoring { .. } => {}
+            }
+        }
+        effects
+    }
+
+    fn install_app(&mut self) {
+        if self.installed {
+            return;
+        }
+        self.installed = true;
+        let state = self.platform.current_state();
+        self.dispatch(PermissionEvent::Install {
+            state,
+            preview_scope: None,
+        });
+    }
+
+    fn draw_permission(tc: &TestCase) -> Permission {
+        match tc.draw(gs::integers::<u8>().min_value(0).max_value(2)) {
+            0 => Permission::InputMonitoring,
+            1 => Permission::Microphone,
+            _ => Permission::Accessibility,
+        }
+    }
+}
+
+#[hegel::state_machine]
+impl PermissionModel {
+    #[rule]
+    fn install(&mut self, tc: TestCase) {
+        tc.assume(!self.installed);
+        tc.note("install");
+        self.install_app();
+    }
+
+    #[rule]
+    fn show_dashboard(&mut self, tc: TestCase) {
+        tc.assume(
+            self.installed
+                && !self.machine.dialog_visible()
+                && self.platform.consent_prompt_showing.is_none(),
+        );
+        tc.note("show_dashboard");
+        self.dispatch(PermissionEvent::ShowDashboard);
+        if !self.machine.dialog_visible() {
+            self.dashboard_stayed_wedged = true;
+        }
+    }
+
+    #[rule]
+    fn dismiss_dashboard(&mut self, tc: TestCase) {
+        tc.assume(self.installed && self.machine.dialog_visible());
+        tc.note("dismiss_dashboard");
+        let state = self.platform.current_state();
+        self.dispatch(PermissionEvent::DashboardDismissed { state });
+    }
+
+    #[rule(weight = 3)]
+    fn click_grant(&mut self, tc: TestCase) {
+        tc.assume(
+            self.installed
+                && self.machine.dialog_visible()
+                && self.platform.consent_prompt_showing.is_none(),
+        );
+        let permission = Self::draw_permission(&tc);
+        let state = self.platform.current_state();
+        let status = state.status(permission);
+        tc.note(&format!("click_grant({permission:?}, {status:?})"));
+
+        let model = self.machine.dashboard_model(self.active_scope, state);
+        if !model.permissions.contains(&permission) {
+            self.active_scope = DashboardScope::All;
+        }
+
+        let was_reset = self.tcc_reset_since_last_grant_click;
+        self.tcc_reset_since_last_grant_click = false;
+
+        let action = self.platform.effective_primary_action(permission, status);
+        let effective_status = match (action, permission) {
+            (PermissionAction::OpenSettings, Permission::InputMonitoring)
+                if self.platform.simulate_sticky_requested_marker =>
+            {
+                PermissionStatus::Granted
+            }
+            _ => match (
+                self.machine.primary_action(permission, status),
+                permission,
+                status,
+            ) {
+                (
+                    PermissionAction::OpenSettings,
+                    Permission::InputMonitoring,
+                    PermissionStatus::NotGranted,
+                ) => {
+                    // Product PermissionMachine itself refused Request after NotGranted.
+                    PermissionStatus::Granted
+                }
+                _ => status,
+            },
+        };
+
+        self.dispatch(PermissionEvent::DashboardDismissed { state });
+        let settings_before = self.platform.open_settings_count;
+        self.platform.last_request_permission = None;
+        let effects = self.dispatch(PermissionEvent::DashboardActionClicked {
+            permission,
+            status: effective_status,
+            scope: self.active_scope,
+        });
+
+        let requested = self.platform.last_request_permission == Some(permission);
+        let opened_settings = self.platform.open_settings_count > settings_before;
+        let refreshed = effects.iter().any(|effect| {
+            matches!(
+                effect,
+                PermissionEffect::PresentDashboard(_) | PermissionEffect::ScheduleDashboard(_)
+            )
+        });
+        if !requested && !opened_settings && !refreshed {
+            self.click_was_silent = true;
+        }
+
+        if was_reset && permission == Permission::InputMonitoring && !status.is_granted() {
+            assert!(
+                requested,
+                "after tccutil reset, clicking Input Monitoring must issue a fresh request rather than treating a stale marker as Denied; effects={effects:?}"
+            );
+        }
+    }
+
+    #[rule]
+    fn click_open_settings(&mut self, tc: TestCase) {
+        tc.assume(
+            self.installed
+                && self.machine.dialog_visible()
+                && self.platform.consent_prompt_showing.is_none(),
+        );
+        let permission = Self::draw_permission(&tc);
+        let settings_can_fail = tc.draw(gs::booleans());
+        tc.note(&format!(
+            "click_open_settings({permission:?}, settings_ok={})",
+            !settings_can_fail
+        ));
+        self.platform.open_settings_succeeds = !settings_can_fail;
+        let state = self.platform.current_state();
+        let granted_status = match permission {
+            Permission::InputMonitoring | Permission::Accessibility => PermissionStatus::Granted,
+            Permission::Microphone => PermissionStatus::Denied,
+        };
+        self.dispatch(PermissionEvent::DashboardDismissed { state });
+        let before_settings = self.platform.open_settings_count;
+        let effects = self.dispatch(PermissionEvent::DashboardActionClicked {
+            permission,
+            status: granted_status,
+            scope: self.active_scope,
+        });
+        self.platform.open_settings_succeeds = true;
+        let opened = self.platform.open_settings_count > before_settings;
+        let refreshed = effects.iter().any(|effect| {
+            matches!(
+                effect,
+                PermissionEffect::PresentDashboard(_) | PermissionEffect::ScheduleDashboard(_)
+            )
+        });
+        if !opened && !refreshed {
+            self.click_was_silent = true;
+        }
+    }
+
+    #[rule]
+    fn user_grants_in_settings(&mut self, tc: TestCase) {
+        tc.assume(self.installed && self.platform.consent_prompt_showing.is_none());
+        let permission = Self::draw_permission(&tc);
+        tc.note(&format!("user_grants_in_settings({permission:?})"));
+        self.platform
+            .set_permission_status(permission, PermissionStatus::Granted);
+        if permission == Permission::InputMonitoring {
+            self.platform
+                .suppressed_input_prompt_by_identity
+                .insert(self.platform.current_identity, false);
+        }
+    }
+
+    #[rule]
+    fn user_denies(&mut self, tc: TestCase) {
+        tc.assume(self.installed);
+        if let Some(prompt_perm) = self.platform.consent_prompt_showing.take() {
+            tc.note(&format!("user_denies_prompt({prompt_perm:?})"));
+            match prompt_perm {
+                Permission::Microphone => {
+                    self.platform
+                        .set_permission_status(Permission::Microphone, PermissionStatus::Denied);
+                }
+                Permission::InputMonitoring => {
+                    self.platform
+                        .set_permission_status(prompt_perm, PermissionStatus::NotGranted);
+                    self.platform
+                        .suppressed_input_prompt_by_identity
+                        .insert(self.platform.current_identity, true);
+                }
+                Permission::Accessibility => {
+                    self.platform
+                        .set_permission_status(prompt_perm, PermissionStatus::NotGranted);
+                }
+            }
+        } else {
+            let permission = Self::draw_permission(&tc);
+            tc.note(&format!("user_denies_in_settings({permission:?})"));
+            let denied = match permission {
+                Permission::Microphone => PermissionStatus::Denied,
+                Permission::InputMonitoring | Permission::Accessibility => {
+                    PermissionStatus::NotGranted
+                }
+            };
+            self.platform.set_permission_status(permission, denied);
+            if permission == Permission::InputMonitoring {
+                self.platform
+                    .suppressed_input_prompt_by_identity
+                    .insert(self.platform.current_identity, true);
+            }
+        }
+    }
+
+    #[rule]
+    fn user_grants_active_prompt(&mut self, tc: TestCase) {
+        tc.assume(self.platform.consent_prompt_showing.is_some());
+        let prompt_perm = self.platform.consent_prompt_showing.take().unwrap();
+        tc.note(&format!("user_grants_active_prompt({prompt_perm:?})"));
+        self.platform
+            .set_permission_status(prompt_perm, PermissionStatus::Granted);
+        if prompt_perm == Permission::InputMonitoring {
+            self.platform
+                .suppressed_input_prompt_by_identity
+                .insert(self.platform.current_identity, false);
+        }
+    }
+
+    #[rule(weight = 2)]
+    fn tccutil_reset(&mut self, tc: TestCase) {
+        tc.assume(self.installed && self.platform.consent_prompt_showing.is_none());
+        tc.note("tccutil_reset");
+        let id = self.platform.current_identity;
+        self.platform.tcc_by_identity.insert(
+            id,
+            PermissionState {
+                input_monitoring: PermissionStatus::NotGranted,
+                microphone: PermissionStatus::NotDetermined,
+                accessibility: PermissionStatus::NotGranted,
+            },
+        );
+        self.platform
+            .suppressed_input_prompt_by_identity
+            .insert(id, false);
+        self.tcc_reset_since_last_grant_click = true;
+    }
+
+    #[rule]
+    fn rebuild_new_identity(&mut self, tc: TestCase) {
+        tc.assume(self.installed && self.platform.consent_prompt_showing.is_none());
+        let next = self.next_identity;
+        self.next_identity += 1;
+        tc.note(&format!("rebuild_new_identity({next})"));
+        self.platform.current_identity = next;
+    }
+
+    #[rule]
+    fn rebuild_same_identity(&mut self, tc: TestCase) {
+        tc.assume(self.installed && self.platform.consent_prompt_showing.is_none());
+        tc.note(&format!(
+            "rebuild_same_identity({})",
+            self.platform.current_identity
+        ));
+    }
+
+    #[rule]
+    fn app_deactivates(&mut self, tc: TestCase) {
+        tc.assume(
+            self.installed
+                && self.platform.app_active
+                && self.platform.consent_prompt_showing.is_none(),
+        );
+        tc.note("app_deactivates");
+        self.platform.app_active = false;
+    }
+
+    #[rule(weight = 2)]
+    fn app_reactivates(&mut self, tc: TestCase) {
+        tc.assume(
+            self.installed
+                && !self.platform.app_active
+                && self.platform.consent_prompt_showing.is_none(),
+        );
+        tc.note("app_reactivates");
+        self.platform.app_active = true;
+        let state = self.platform.current_state();
+        self.dispatch(PermissionEvent::AppDidBecomeActive { state });
+    }
+
+    #[rule]
+    fn fire_input_recheck(&mut self, tc: TestCase) {
+        tc.assume(!self.platform.pending_rechecks.is_empty());
+        let idx = tc.draw(
+            gs::integers::<usize>()
+                .min_value(0)
+                .max_value(self.platform.pending_rechecks.len() - 1),
+        );
+        let req = self.platform.pending_rechecks.remove(idx);
+        let stale = req.generation != self.machine.input_request_generation();
+        tc.note(&format!(
+            "fire_input_recheck(gen={}, current={}, stale={stale})",
+            req.generation,
+            self.machine.input_request_generation()
+        ));
+        let granted = self.platform.current_state().input_monitoring.is_granted();
+        let app_active = self.platform.app_active;
+        let before_settings = self.platform.open_settings_count;
+        let effects = self.dispatch(PermissionEvent::InputMonitoringRecheckFired {
+            permission: req.permission,
+            scope: req.scope,
+            generation: req.generation,
+            granted,
+            app_active,
+        });
+        if stale && (!effects.is_empty() || self.platform.open_settings_count > before_settings) {
+            self.stale_recheck_opened_settings = true;
+        }
+    }
+
+    #[rule]
+    fn complete_microphone_prompt(&mut self, tc: TestCase) {
+        tc.assume(
+            !self.platform.pending_mic_callbacks.is_empty()
+                && self.platform.consent_prompt_showing != Some(Permission::Microphone),
+        );
+        let scope = self.platform.pending_mic_callbacks.remove(0);
+        tc.note(&format!("complete_microphone_prompt({scope:?})"));
+        self.dispatch(PermissionEvent::MicrophoneRequestCompleted { scope });
+    }
+
+    #[rule]
+    fn ensure_dictation_ready(&mut self, tc: TestCase) {
+        tc.assume(self.installed && self.platform.consent_prompt_showing.is_none());
+        let state = self.platform.current_state();
+        tc.note("ensure_dictation_ready");
+        self.dispatch(PermissionEvent::EnsureDictationReady { state });
+    }
+
+    #[invariant(always_run)]
+    fn check_permission_invariants(&mut self, _tc: TestCase) {
+        assert!(
+            !self.platform.settings_opened_while_prompt_showing,
+            "opened System Settings while an OS consent prompt was showing"
+        );
+        assert!(
+            !self.click_was_silent,
+            "dashboard button click produced neither a permission request, Settings open, nor dashboard refresh"
+        );
+        assert!(
+            !self.stale_recheck_opened_settings,
+            "superseded Input Monitoring recheck generation acted instead of being ignored"
+        );
+        assert!(
+            !self.dashboard_stayed_wedged,
+            "dashboard could not be presented after being dismissed"
+        );
+        if self.platform.consent_prompt_showing.is_some() {
+            assert!(
+                !self.platform.app_active,
+                "consent prompt showing implies app lost focus"
+            );
+        }
+    }
+}
+
+#[hegel::test(test_cases = 256)]
+fn permission_state_machine_pbt(tc: TestCase) {
+    let model = PermissionModel::new(false);
+    hegel::stateful::machine(model).steps(28).run(tc);
+}
+
+// ---------------------------------------------------------------------------
+// 2. Dictation FSM model + Hegel stateful PBT
+// ---------------------------------------------------------------------------
+
+struct LiveSessionRecord {
+    id: usize,
+    signals: Receiver<TestSessionSignal>,
+    cancelled_or_finalized: bool,
+}
+
+struct DictationModel {
+    fsm: DictationFsm,
+    next_id: usize,
+    in_flight_starter: Option<usize>,
+    active_session: Option<LiveSessionRecord>,
+    retired_sessions: Vec<LiveSessionRecord>,
+    asr_ready: bool,
+    hold_pressed: bool,
+    deferred_reload_expected: bool,
+    double_session_observed: bool,
+    primes_invariant_violated: bool,
+    ignored_mutated_state: bool,
+}
+
+impl DictationModel {
+    fn new() -> Self {
+        Self {
+            fsm: DictationFsm::new(),
+            next_id: 1,
+            in_flight_starter: None,
+            active_session: None,
+            retired_sessions: Vec::new(),
+            asr_ready: false,
+            hold_pressed: false,
+            deferred_reload_expected: false,
+            double_session_observed: false,
+            primes_invariant_violated: false,
+            ignored_mutated_state: false,
+        }
+    }
+
+    fn expect_signal(rec: &mut LiveSessionRecord) -> Option<TestSessionSignal> {
+        match rec.signals.recv_timeout(Duration::from_millis(250)) {
+            Ok(sig) => {
+                rec.cancelled_or_finalized = true;
+                Some(sig)
+            }
+            Err(_) => None,
+        }
+    }
+
+    fn drain_signal(rec: &mut LiveSessionRecord) -> Option<TestSessionSignal> {
+        let mut last = None;
+        while let Ok(sig) = rec.signals.try_recv() {
+            rec.cancelled_or_finalized = true;
+            last = Some(sig);
+        }
+        last
+    }
+
+    fn signal_name(sig: Option<TestSessionSignal>) -> &'static str {
+        match sig {
+            Some(TestSessionSignal::Cancel) => "Cancel",
+            Some(TestSessionSignal::Finalize) => "Finalize",
+            None => "None",
+        }
+    }
+}
+
+#[hegel::state_machine]
+impl DictationModel {
+    #[rule(weight = 2)]
+    fn boot_ready(&mut self, tc: TestCase) {
+        tc.assume(self.fsm.state() == DictationState::ModelLoading);
+        tc.note("boot_ready(Idle)");
+        self.asr_ready = true;
+        self.fsm.set_state(DictationState::Idle);
+    }
+
+    #[rule(weight = 3)]
+    fn press_tap(&mut self, tc: TestCase) {
+        let before_state = self.fsm.state();
+        let before_live = self.fsm.has_live_session();
+        let outcome = self.fsm.on_press_tap();
+        tc.note(&format!("press_tap from {before_state:?} -> {outcome:?}"));
+        match outcome {
+            TapPressOutcome::ClaimedListening => {
+                if !outcome.primes_engine() {
+                    self.primes_invariant_violated = true;
+                }
+                assert_eq!(before_state, DictationState::Idle);
+                assert_eq!(self.fsm.state(), DictationState::Listening);
+                if self.in_flight_starter.is_some() || self.active_session.is_some() {
+                    self.double_session_observed = true;
+                }
+                let id = self.next_id;
+                self.next_id += 1;
+                self.in_flight_starter = Some(id);
+            }
+            TapPressOutcome::CancelledLive => {
+                if !outcome.primes_engine() {
+                    self.primes_invariant_violated = true;
+                }
+                assert_eq!(before_state, DictationState::Listening);
+                assert!(before_live);
+                let rec = self
+                    .active_session
+                    .as_mut()
+                    .expect("CancelledLive requires live session");
+                let sig = Self::expect_signal(rec);
+                assert!(
+                    matches!(sig, Some(TestSessionSignal::Cancel)),
+                    "CancelledLive must emit TestSessionSignal::Cancel, got {}",
+                    Self::signal_name(sig)
+                );
+            }
+            TapPressOutcome::QueuedCancel => {
+                if !outcome.primes_engine() {
+                    self.primes_invariant_violated = true;
+                }
+                assert_eq!(before_state, DictationState::Listening);
+                assert!(!before_live);
+            }
+            TapPressOutcome::Ignored(observed) => {
+                if outcome.primes_engine() {
+                    self.primes_invariant_violated = true;
+                }
+                if observed != before_state
+                    || self.fsm.state() != before_state
+                    || self.fsm.has_live_session() != before_live
+                {
+                    self.ignored_mutated_state = true;
+                }
+            }
+        }
+    }
+
+    #[rule(weight = 2)]
+    fn press_hold(&mut self, tc: TestCase) {
+        let before_state = self.fsm.state();
+        let before_live = self.fsm.has_live_session();
+        let outcome = self.fsm.on_press_hold();
+        tc.note(&format!("press_hold from {before_state:?} -> {outcome:?}"));
+        match outcome {
+            HoldPressOutcome::ClaimedListening => {
+                if !outcome.primes_engine() {
+                    self.primes_invariant_violated = true;
+                }
+                assert_eq!(before_state, DictationState::Idle);
+                assert_eq!(self.fsm.state(), DictationState::Listening);
+                if self.in_flight_starter.is_some() || self.active_session.is_some() {
+                    self.double_session_observed = true;
+                }
+                let id = self.next_id;
+                self.next_id += 1;
+                self.in_flight_starter = Some(id);
+                self.hold_pressed = true;
+            }
+            HoldPressOutcome::Ignored(observed) => {
+                if outcome.primes_engine() {
+                    self.primes_invariant_violated = true;
+                }
+                if observed != before_state
+                    || self.fsm.state() != before_state
+                    || self.fsm.has_live_session() != before_live
+                {
+                    self.ignored_mutated_state = true;
+                }
+            }
+        }
+    }
+
+    #[rule(weight = 2)]
+    fn release_hold(&mut self, tc: TestCase) {
+        let before_state = self.fsm.state();
+        let before_live = self.fsm.has_live_session();
+        let outcome = self.fsm.on_release_hold();
+        tc.note(&format!(
+            "release_hold from {before_state:?} -> {outcome:?}"
+        ));
+        self.hold_pressed = false;
+        match outcome {
+            HoldReleaseOutcome::Finalised => {
+                assert!(before_live);
+                let rec = self
+                    .active_session
+                    .as_mut()
+                    .expect("Finalised requires active session");
+                let sig = Self::expect_signal(rec);
+                assert!(
+                    matches!(sig, Some(TestSessionSignal::Finalize)),
+                    "Finalised must emit TestSessionSignal::Finalize, got {}",
+                    Self::signal_name(sig)
+                );
+            }
+            HoldReleaseOutcome::QueuedFinalize => {
+                assert_eq!(before_state, DictationState::Listening);
+                assert!(!before_live);
+            }
+            HoldReleaseOutcome::Ignored => {
+                if self.fsm.state() != before_state || self.fsm.has_live_session() != before_live {
+                    self.ignored_mutated_state = true;
+                }
+            }
+        }
+    }
+
+    #[rule(weight = 3)]
+    fn starter_install(&mut self, tc: TestCase) {
+        tc.assume(self.in_flight_starter.is_some());
+        let id = self.in_flight_starter.take().unwrap();
+        let (session, signals) = Session::test_stub();
+        let outcome = self.fsm.install_session(session);
+        tc.note(&format!("starter_install(id={id}) -> {outcome:?}"));
+        let mut rec = LiveSessionRecord {
+            id,
+            signals,
+            cancelled_or_finalized: false,
+        };
+        match outcome {
+            InstallOutcome::Installed(drained) => {
+                if self.active_session.is_some() {
+                    self.double_session_observed = true;
+                }
+                if let Some(kind) = drained {
+                    let sig = Self::expect_signal(&mut rec);
+                    let matched = matches!(
+                        (kind, sig.as_ref()),
+                        (TerminateKind::Cancel, Some(TestSessionSignal::Cancel))
+                            | (TerminateKind::Finalize, Some(TestSessionSignal::Finalize))
+                    );
+                    assert!(
+                        matched,
+                        "drained {kind:?} must emit matching signal, got {}",
+                        Self::signal_name(sig)
+                    );
+                }
+                self.active_session = Some(rec);
+            }
+            InstallOutcome::Rejected(_) => {
+                let sig = Self::expect_signal(&mut rec);
+                assert!(
+                    matches!(sig, Some(TestSessionSignal::Cancel)),
+                    "rejected session must immediately receive Cancel, got {}",
+                    Self::signal_name(sig)
+                );
+                self.retired_sessions.push(rec);
+            }
+        }
+    }
+
+    #[rule]
+    fn duplicate_late_install_is_rejected(&mut self, tc: TestCase) {
+        tc.assume(self.fsm.has_live_session() || self.fsm.state() != DictationState::Listening);
+        let (session, signals) = Session::test_stub();
+        let outcome = self.fsm.install_session(session);
+        tc.note(&format!("duplicate_late_install -> {outcome:?}"));
+        assert!(
+            matches!(outcome, InstallOutcome::Rejected(_)),
+            "install outside Listening or with occupied slot must reject: {outcome:?}"
+        );
+        let mut rejected = LiveSessionRecord {
+            id: self.next_id,
+            signals,
+            cancelled_or_finalized: false,
+        };
+        self.next_id += 1;
+        let rej_sig = Self::expect_signal(&mut rejected);
+        assert!(
+            matches!(rej_sig, Some(TestSessionSignal::Cancel)),
+            "rejected duplicate must receive Cancel, got {}",
+            Self::signal_name(rej_sig)
+        );
+        if let Some(live) = self.active_session.as_mut() {
+            let extra = Self::drain_signal(live);
+            assert!(
+                extra.is_none(),
+                "rejecting a duplicate install must not signal live session {}: {}",
+                live.id,
+                Self::signal_name(extra)
+            );
+        }
+        self.retired_sessions.push(rejected);
+    }
+
+    #[rule]
+    fn starter_abort(&mut self, tc: TestCase) {
+        tc.assume(self.in_flight_starter.is_some() && self.active_session.is_none());
+        let id = self.in_flight_starter.take().unwrap();
+        let next = if self.asr_ready {
+            DictationState::Idle
+        } else {
+            DictationState::ModelLoading
+        };
+        tc.note(&format!("starter_abort(id={id}) -> {next:?}"));
+        self.fsm.abort_starter(next);
+    }
+
+    #[rule(weight = 3)]
+    fn watcher_finish_session(&mut self, tc: TestCase) {
+        tc.assume(self.fsm.has_live_session() && self.active_session.is_some());
+        let go_to_transcribing = tc.draw(gs::booleans());
+        let with_rewrite = tc.draw(gs::booleans());
+        let baseline = if self.asr_ready {
+            DictationState::Idle
+        } else {
+            DictationState::ModelLoading
+        };
+        let mut rec = self.active_session.take().unwrap();
+        let _ = Self::drain_signal(&mut rec);
+        rec.cancelled_or_finalized = true;
+        self.retired_sessions.push(rec);
+
+        if go_to_transcribing {
+            tc.note(&format!(
+                "watcher_finish_speech(transcribing=true, rewrite={with_rewrite})"
+            ));
+            self.fsm.finish_session(DictationState::Transcribing);
+            assert!(!self.fsm.has_live_session());
+            if with_rewrite {
+                self.fsm.set_state(DictationState::Rewriting);
+                assert_eq!(self.fsm.state(), DictationState::Rewriting);
+            }
+            self.fsm.set_state(baseline);
+        } else {
+            tc.note(&format!("watcher_finish_cancel(next={baseline:?})"));
+            self.fsm.finish_session(baseline);
+        }
+    }
+
+    #[rule]
+    fn worker_panic_recover(&mut self, tc: TestCase) {
+        tc.assume(
+            self.fsm.state() != DictationState::Idle
+                || self.in_flight_starter.is_some()
+                || self.active_session.is_some(),
+        );
+        let next = if self.asr_ready {
+            DictationState::Idle
+        } else {
+            DictationState::ModelLoading
+        };
+        tc.note(&format!("worker_panic_recover({next:?})"));
+        self.in_flight_starter = None;
+        if let Some(mut rec) = self.active_session.take() {
+            rec.cancelled_or_finalized = true;
+            self.retired_sessions.push(rec);
+        }
+        self.fsm.recover(next);
+    }
+
+    #[rule]
+    fn claim_model_reload_or_defer(&mut self, tc: TestCase) {
+        tc.assume(self.in_flight_starter.is_none() && self.active_session.is_none());
+        let was_idle = self.fsm.state() == DictationState::Idle;
+        let claimed = self.fsm.claim_model_reload_or_defer();
+        tc.note(&format!(
+            "claim_model_reload_or_defer(was_idle={was_idle}) -> {claimed}"
+        ));
+        if was_idle {
+            assert!(claimed);
+            assert_eq!(self.fsm.state(), DictationState::ModelLoading);
+            self.asr_ready = false;
+            self.deferred_reload_expected = false;
+        } else {
+            assert!(!claimed);
+            self.deferred_reload_expected = true;
+        }
+    }
+
+    #[rule]
+    fn take_deferred_reload(&mut self, tc: TestCase) {
+        let is_idle = self.fsm.state() == DictationState::Idle;
+        let taken = self.fsm.take_deferred_reload();
+        tc.note(&format!("take_deferred_reload(idle={is_idle}) -> {taken}"));
+        if is_idle {
+            assert_eq!(taken, self.deferred_reload_expected);
+            self.deferred_reload_expected = false;
+            assert!(!self.fsm.take_deferred_reload());
+        } else {
+            assert!(!taken);
+        }
+    }
+
+    #[invariant(always_run)]
+    fn check_dictation_invariants(&mut self, _tc: TestCase) {
+        assert!(
+            !self.double_session_observed,
+            "FSM permitted overlapping dictation sessions"
+        );
+        assert!(
+            !self.primes_invariant_violated,
+            "primes_engine() disagreed with outcome contract"
+        );
+        assert!(
+            !self.ignored_mutated_state,
+            "Ignored hotkey edge mutated FSM state or session slot"
+        );
+        if self.fsm.has_live_session() {
+            assert_eq!(
+                self.fsm.state(),
+                DictationState::Listening,
+                "live session cannot exist outside Listening state"
+            );
+        }
+        for rec in &self.retired_sessions {
+            assert!(
+                rec.cancelled_or_finalized,
+                "retired session {} ended without finalize or cancel",
+                rec.id
+            );
+        }
+    }
+}
+
+#[hegel::test(test_cases = 256)]
+fn dictation_state_machine_pbt(tc: TestCase) {
+    let model = DictationModel::new();
+    hegel::stateful::machine(model).steps(32).run(tc);
+}
+
+// ---------------------------------------------------------------------------
+// 3. Negative / planted-bug proof checks (disabled Hegel DB)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn planted_marker_file_bug_fails_permission_pbt_with_reset_then_click() {
+    let lines: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let sink_lines = Arc::clone(&lines);
+    let sink: Arc<dyn Fn(&str) + Send + Sync> =
+        Arc::new(move |msg: &str| sink_lines.lock().unwrap().push(msg.to_string()));
+
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        hegel::with_output_override(sink, || {
+            Hegel::new(|tc: TestCase| {
+                let model = PermissionModel::new(true);
+                hegel::stateful::machine(model).steps(20).run(tc);
+            })
+            .settings(
+                Settings::new()
+                    .test_cases(256)
+                    .database(Database::Disabled)
+                    .derandomize(true),
+            )
+            .run();
+        });
+    }));
+
+    assert!(
+        result.is_err(),
+        "marker-file bug surviving tccutil reset MUST fail permission PBT"
+    );
+    let trace = lines.lock().unwrap().join("\n");
+    assert!(
+        trace.contains("tccutil_reset") && trace.contains("click_grant"),
+        "expected shrunk counterexample trace containing tccutil_reset followed by click_grant; got:\n{trace}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 4. Randomized trace conformance against TLA+ specs via `everystate conform`
+// ---------------------------------------------------------------------------
+
+struct Rng64(u64);
+
+impl Rng64 {
+    fn next(&mut self) -> u64 {
+        let mut x = self.0;
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        self.0 = x;
+        x
+    }
+
+    fn range(&mut self, upper: usize) -> usize {
+        (self.next() as usize) % upper
+    }
+}
+
+fn require_everystate_available() -> bool {
+    Command::new("everystate")
+        .arg("--version")
+        .output()
+        .is_ok_and(|o| o.status.success())
+}
+
+fn run_everystate_conform(
+    spec: &str,
+    cfg: &str,
+    lines: &[serde_json::Value],
+) -> std::process::Output {
+    let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let mut file = tempfile::NamedTempFile::new().expect("create temporary trace file");
+    for line in lines {
+        writeln!(file, "{line}").expect("write trace observation");
+    }
+    file.flush().expect("flush trace file");
+
+    Command::new("everystate")
+        .current_dir(manifest_dir)
+        .args([
+            "conform",
+            "-trace",
+            file.path().to_str().expect("UTF-8 temp path"),
+            spec,
+            "-config",
+            cfg,
+        ])
+        .output()
+        .expect("run everystate conform")
+}
+
+#[test]
+fn dictation_randomized_traces_conform_to_tla_spec() {
+    if !require_everystate_available() {
+        eprintln!("skipping everystate conform check: `everystate` binary not on PATH");
+        return;
+    }
+
+    for seed in 1_u64..=16 {
+        let mut rng = Rng64(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15));
+        let fsm = DictationFsm::new();
+        fsm.set_state(DictationState::Idle);
+        let mut starter_running = [false; 3];
+        let mut watcher_running = [false; 3];
+        let mut used = [false; 3];
+        let mut active_slot: usize = 0;
+        let mut pending_term = "none";
+        let mut pending_session: Option<(usize, Session, Receiver<TestSessionSignal>)> = None;
+        let mut live_session: Option<(usize, Receiver<TestSessionSignal>)> = None;
+
+        let mut trace = vec![json!({
+            "state": {
+                "fsmState": "Idle",
+                "sessionSlot": 0,
+                "pendingTerm": "none",
+                "overwriteBug": false
+            }
+        })];
+
+        for _step in 0..32 {
+            let mut choices: Vec<&'static str> = Vec::new();
+            if fsm.state() == DictationState::Idle && (!used[1] || !used[2]) {
+                choices.push("PressTapStart");
+            }
+            if fsm.state() == DictationState::Listening {
+                choices.push("PressTapCancel");
+            }
+            if starter_running[1] || starter_running[2] {
+                choices.push("StarterInstall");
+                choices.push("StarterAbortOrPanic");
+            }
+            if watcher_running[1] || watcher_running[2] {
+                choices.push("WatcherFinish");
+                choices.push("WatcherPanic");
+            }
+            if choices.is_empty() {
+                break;
+            }
+            let action = choices[rng.range(choices.len())];
+            let fsm_str = |s: DictationState| match s {
+                DictationState::Idle => "Idle",
+                DictationState::Listening => "Listening",
+                DictationState::ModelLoading => "ModelLoading",
+                DictationState::Transcribing => "Transcribing",
+                DictationState::Rewriting => "Rewriting",
+            };
+
+            match action {
+                "PressTapStart" => {
+                    let k = if !used[1] { 1 } else { 2 };
+                    used[k] = true;
+                    let outcome = fsm.on_press_tap();
+                    assert!(matches!(outcome, TapPressOutcome::ClaimedListening));
+                    starter_running[k] = true;
+                    let (session, rx) = Session::test_stub();
+                    pending_session = Some((k, session, rx));
+                    trace.push(json!({
+                        "action": "PressTapStart",
+                        "params": [k],
+                        "state": {
+                            "fsmState": fsm_str(fsm.state()),
+                            "sessionSlot": active_slot,
+                            "pendingTerm": pending_term
+                        }
+                    }));
+                }
+                "PressTapCancel" => {
+                    let outcome = fsm.on_press_tap();
+                    if matches!(outcome, TapPressOutcome::QueuedCancel) {
+                        pending_term = "cancel";
+                    }
+                    trace.push(json!({
+                        "action": "PressTapCancel",
+                        "state": {
+                            "fsmState": fsm_str(fsm.state()),
+                            "sessionSlot": active_slot,
+                            "pendingTerm": pending_term
+                        }
+                    }));
+                }
+                "StarterInstall" => {
+                    let (k, session, rx) = pending_session.take().unwrap();
+                    starter_running[k] = false;
+                    if let InstallOutcome::Installed(_) = fsm.install_session(session) {
+                        active_slot = k;
+                        pending_term = "none";
+                        watcher_running[k] = true;
+                        live_session = Some((k, rx));
+                    }
+                    trace.push(json!({
+                        "action": "StarterInstall",
+                        "params": [k],
+                        "state": {
+                            "fsmState": fsm_str(fsm.state()),
+                            "sessionSlot": active_slot,
+                            "pendingTerm": pending_term,
+                            "overwriteBug": false
+                        }
+                    }));
+                }
+                "StarterAbortOrPanic" => {
+                    let (k, _s, _rx) = pending_session.take().unwrap();
+                    starter_running[k] = false;
+                    fsm.abort_starter(DictationState::Idle);
+                    active_slot = 0;
+                    pending_term = "none";
+                    trace.push(json!({
+                        "action": "StarterAbortOrPanic",
+                        "params": [k],
+                        "state": {
+                            "fsmState": fsm_str(fsm.state()),
+                            "sessionSlot": active_slot,
+                            "pendingTerm": pending_term
+                        }
+                    }));
+                }
+                "WatcherFinish" => {
+                    let (k, _rx) = live_session.take().unwrap();
+                    watcher_running[k] = false;
+                    fsm.finish_session(DictationState::Idle);
+                    if active_slot == k {
+                        active_slot = 0;
+                    }
+                    trace.push(json!({
+                        "action": "WatcherFinish",
+                        "params": [k],
+                        "state": {
+                            "fsmState": fsm_str(fsm.state()),
+                            "sessionSlot": active_slot,
+                            "pendingTerm": pending_term
+                        }
+                    }));
+                }
+                "WatcherPanic" => {
+                    let (k, _rx) = live_session.take().unwrap();
+                    watcher_running[k] = false;
+                    fsm.recover(DictationState::Idle);
+                    active_slot = 0;
+                    pending_term = "none";
+                    trace.push(json!({
+                        "action": "WatcherPanic",
+                        "params": [k],
+                        "state": {
+                            "fsmState": fsm_str(fsm.state()),
+                            "sessionSlot": active_slot,
+                            "pendingTerm": pending_term
+                        }
+                    }));
+                }
+                _ => unreachable!(),
+            }
+        }
+
+        let output = run_everystate_conform(
+            "docs/tla/DictationLifecycle.tla",
+            "docs/tla/DictationLifecycle.cfg",
+            &trace,
+        );
+        assert!(
+            output.status.success(),
+            "seed {seed} dictation trace failed everystate conform (code={:?}):\nstdout:\n{}\nstderr:\n{}",
+            output.status.code(),
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+}
+
+#[test]
+fn permission_randomized_traces_conform_to_tla_spec() {
+    if !require_everystate_available() {
+        eprintln!("skipping everystate conform check: `everystate` binary not on PATH");
+        return;
+    }
+
+    for seed in 1_u64..=16 {
+        let mut rng = Rng64(seed.wrapping_mul(0x517c_c1b7_2722_0a95));
+        let mut machine = PermissionMachine::new();
+        let mut platform = FakePlatformPermissions::new();
+        let mut installed = false;
+        let mut pending_recheck: u64 = 0;
+
+        let snapshot = |installed: bool,
+                        machine: &PermissionMachine,
+                        platform: &FakePlatformPermissions,
+                        pending_recheck: u64| {
+            json!({
+                "installed": installed,
+                "activeId": platform.current_identity,
+                "dialogVisible": machine.dialog_visible(),
+                "refreshWhenActive": machine.refresh_when_active(),
+                "appActive": platform.app_active,
+                "promptLive": platform.consent_prompt_showing.is_some(),
+                "recheckGen": machine.input_request_generation(),
+                "pendingRecheck": pending_recheck,
+                "activationObserved": machine.input_request_activation_observed(),
+                "openSettingsWhilePrompt": platform.settings_opened_while_prompt_showing
+            })
+        };
+
+        let mut trace = vec![json!({
+            "state": snapshot(installed, &machine, &platform, pending_recheck)
+        })];
+
+        installed = true;
+        let st = platform.current_state();
+        run_permission_event(
+            &mut machine,
+            &mut platform,
+            PermissionEvent::Install {
+                state: st,
+                preview_scope: None,
+            },
+        );
+        trace.push(json!({
+            "action": "Install",
+            "state": snapshot(installed, &machine, &platform, pending_recheck)
+        }));
+
+        for _ in 0..24 {
+            let mut choices: Vec<&'static str> = Vec::new();
+            let prompt_live = platform.consent_prompt_showing.is_some();
+            if !machine.dialog_visible() && !prompt_live && platform.app_active {
+                choices.push("ShowDashboard");
+            }
+            if machine.dialog_visible() {
+                choices.push("DismissDashboard");
+            }
+            if machine.dialog_visible()
+                && !prompt_live
+                && !platform.current_state().input_monitoring.is_granted()
+                && machine.input_request_generation() < 2
+            {
+                choices.push("ClickGrant");
+            }
+            if machine.dialog_visible()
+                && !prompt_live
+                && platform.current_state().input_monitoring.is_granted()
+            {
+                choices.push("ClickOpenSettings");
+            }
+            if prompt_live {
+                choices.push("PromptRespondGrant");
+                choices.push("PromptRespondDeny");
+            }
+            if !platform.app_active
+                && !prompt_live
+                && !platform.current_state().input_monitoring.is_granted()
+            {
+                choices.push("UserGrantInSettings");
+            }
+            if platform.app_active && !prompt_live {
+                choices.push("AppDeactivate");
+            }
+            if !platform.app_active && !prompt_live {
+                choices.push("AppReactivate");
+            }
+            if pending_recheck != 0 && pending_recheck == machine.input_request_generation() {
+                choices.push("RecheckFireCurrent");
+            }
+            if !prompt_live {
+                choices.push("TccReset");
+                choices.push("RebuildNewIdentity");
+            }
+            if choices.is_empty() {
+                break;
+            }
+
+            let picked = choices[rng.range(choices.len())];
+            let tla_action = match picked {
+                "ShowDashboard" => {
+                    run_permission_event(
+                        &mut machine,
+                        &mut platform,
+                        PermissionEvent::ShowDashboard,
+                    );
+                    "ShowDashboard"
+                }
+                "DismissDashboard" => {
+                    let s = platform.current_state();
+                    run_permission_event(
+                        &mut machine,
+                        &mut platform,
+                        PermissionEvent::DashboardDismissed { state: s },
+                    );
+                    "DismissDashboard"
+                }
+                "ClickGrant" => {
+                    let s = platform.current_state();
+                    let suppressed = platform
+                        .suppressed_input_prompt_by_identity
+                        .get(&platform.current_identity)
+                        .copied()
+                        .unwrap_or(false);
+                    run_permission_event(
+                        &mut machine,
+                        &mut platform,
+                        PermissionEvent::DashboardDismissed { state: s },
+                    );
+                    let effects = run_permission_event(
+                        &mut machine,
+                        &mut platform,
+                        PermissionEvent::DashboardActionClicked {
+                            permission: Permission::InputMonitoring,
+                            status: s.input_monitoring,
+                            scope: DashboardScope::All,
+                        },
+                    );
+                    for ef in effects {
+                        if let PermissionEffect::ScheduleInputRecheck { generation, .. } = ef {
+                            pending_recheck = generation;
+                        }
+                    }
+                    if suppressed {
+                        "ClickGrantPromptSuppressed"
+                    } else {
+                        "ClickGrantPromptAppears"
+                    }
+                }
+                "ClickOpenSettings" => {
+                    let s = platform.current_state();
+                    run_permission_event(
+                        &mut machine,
+                        &mut platform,
+                        PermissionEvent::DashboardDismissed { state: s },
+                    );
+                    run_permission_event(
+                        &mut machine,
+                        &mut platform,
+                        PermissionEvent::DashboardActionClicked {
+                            permission: Permission::InputMonitoring,
+                            status: PermissionStatus::Granted,
+                            scope: DashboardScope::All,
+                        },
+                    );
+                    "ClickOpenSettings"
+                }
+                "PromptRespondGrant" => {
+                    platform.consent_prompt_showing = None;
+                    platform.set_permission_status(
+                        Permission::InputMonitoring,
+                        PermissionStatus::Granted,
+                    );
+                    platform
+                        .suppressed_input_prompt_by_identity
+                        .insert(platform.current_identity, false);
+                    "PromptRespondGrant"
+                }
+                "PromptRespondDeny" => {
+                    platform.consent_prompt_showing = None;
+                    platform.set_permission_status(
+                        Permission::InputMonitoring,
+                        PermissionStatus::NotGranted,
+                    );
+                    platform
+                        .suppressed_input_prompt_by_identity
+                        .insert(platform.current_identity, true);
+                    "PromptRespondDeny"
+                }
+                "UserGrantInSettings" => {
+                    platform.set_permission_status(
+                        Permission::InputMonitoring,
+                        PermissionStatus::Granted,
+                    );
+                    platform
+                        .suppressed_input_prompt_by_identity
+                        .insert(platform.current_identity, false);
+                    "UserGrantInSettings"
+                }
+                "AppDeactivate" => {
+                    platform.app_active = false;
+                    "AppDeactivate"
+                }
+                "AppReactivate" => {
+                    platform.app_active = true;
+                    let s = platform.current_state();
+                    run_permission_event(
+                        &mut machine,
+                        &mut platform,
+                        PermissionEvent::AppDidBecomeActive { state: s },
+                    );
+                    "AppReactivate"
+                }
+                "RecheckFireCurrent" => {
+                    let gen = pending_recheck;
+                    pending_recheck = 0;
+                    let granted = platform.current_state().input_monitoring.is_granted();
+                    let active = platform.app_active;
+                    run_permission_event(
+                        &mut machine,
+                        &mut platform,
+                        PermissionEvent::InputMonitoringRecheckFired {
+                            permission: Permission::InputMonitoring,
+                            scope: DashboardScope::All,
+                            generation: gen,
+                            granted,
+                            app_active: active,
+                        },
+                    );
+                    "RecheckFireCurrent"
+                }
+                "TccReset" => {
+                    let id = platform.current_identity;
+                    platform.set_permission_status(
+                        Permission::InputMonitoring,
+                        PermissionStatus::NotGranted,
+                    );
+                    platform
+                        .suppressed_input_prompt_by_identity
+                        .insert(id, false);
+                    "TccReset"
+                }
+                "RebuildNewIdentity" => {
+                    platform.current_identity = if platform.current_identity == 1 { 2 } else { 1 };
+                    "RebuildNewIdentity"
+                }
+                _ => unreachable!(),
+            };
+
+            trace.push(json!({
+                "action": tla_action,
+                "state": snapshot(installed, &machine, &platform, pending_recheck)
+            }));
+        }
+
+        let output = run_everystate_conform(
+            "docs/tla/PermissionLifecycle.tla",
+            "docs/tla/PermissionLifecycle.cfg",
+            &trace,
+        );
+        assert!(
+            output.status.success(),
+            "seed {seed} permission trace failed everystate conform (code={:?}):\nstdout:\n{}\nstderr:\n{}",
+            output.status.code(),
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+}
+
+#[test]
+fn planted_out_of_spec_traces_fail_everystate_conform() {
+    if !require_everystate_available() {
+        eprintln!("skipping everystate conform check: `everystate` binary not on PATH");
+        return;
+    }
+
+    let broken_dictation = vec![
+        json!({
+            "state": {
+                "fsmState": "Idle",
+                "sessionSlot": 0,
+                "pendingTerm": "none",
+                "overwriteBug": false
+            }
+        }),
+        json!({
+            "state": {
+                "fsmState": "Idle",
+                "sessionSlot": 1,
+                "pendingTerm": "none",
+                "overwriteBug": false
+            }
+        }),
+    ];
+    let out = run_everystate_conform(
+        "docs/tla/DictationLifecycle.tla",
+        "docs/tla/DictationLifecycle.cfg",
+        &broken_dictation,
+    );
+    assert!(
+        !out.status.success(),
+        "out-of-spec dictation trace must fail everystate conform; stdout={}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+
+    let broken_permission = vec![
+        json!({
+            "state": {
+                "installed": false,
+                "activeId": 1,
+                "dialogVisible": false,
+                "refreshWhenActive": false,
+                "appActive": true,
+                "promptLive": false,
+                "recheckGen": 0,
+                "pendingRecheck": 0,
+                "activationObserved": false,
+                "openSettingsWhilePrompt": false
+            }
+        }),
+        json!({
+            "action": "Install",
+            "state": {
+                "installed": true,
+                "dialogVisible": true,
+                "promptLive": false,
+                "openSettingsWhilePrompt": false
+            }
+        }),
+        json!({
+            "state": {
+                "installed": true,
+                "openSettingsWhilePrompt": true
+            }
+        }),
+    ];
+    let out = run_everystate_conform(
+        "docs/tla/PermissionLifecycle.tla",
+        "docs/tla/PermissionLifecycle.cfg",
+        &broken_permission,
+    );
+    assert!(
+        !out.status.success(),
+        "out-of-spec permission trace must fail everystate conform; stdout={}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+}

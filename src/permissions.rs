@@ -159,13 +159,13 @@ impl PermissionService for SystemPermissionService {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum PermissionAction {
+pub enum PermissionAction {
     Request,
     OpenSettings,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-enum DashboardScope {
+pub enum DashboardScope {
     Startup,
     Dictation,
     #[default]
@@ -184,9 +184,9 @@ fn visible_permissions(scope: DashboardScope, state: PermissionState) -> Vec<Per
 }
 
 #[derive(Debug, PartialEq, Eq)]
-struct DashboardModel {
-    detail: String,
-    permissions: Vec<Permission>,
+pub struct DashboardModel {
+    pub detail: String,
+    pub permissions: Vec<Permission>,
 }
 
 fn dashboard_model(
@@ -282,8 +282,129 @@ fn revoked_permissions(before: PermissionState, after: PermissionState) -> Vec<P
         .collect()
 }
 
-#[derive(Default)]
-struct PermissionUiState {
+pub fn primary_action_for(permission: Permission, status: PermissionStatus) -> PermissionAction {
+    primary_action(permission, status)
+}
+
+/// System boundary for querying permission state, requesting TCC grants, and
+/// opening Privacy & Security panes. Keeping OS side-effects behind this trait
+/// lets stateful property tests drive [`PermissionMachine`] with no macOS calls.
+pub trait PlatformPermissions {
+    fn current_state(&self) -> PermissionState;
+    fn request_input_monitoring(&mut self) -> bool;
+    fn request_microphone(&mut self, scope: DashboardScope);
+    fn request_accessibility(&mut self) -> bool;
+    fn open_settings(&mut self, permission: Permission) -> bool;
+    fn is_app_active(&self) -> bool;
+}
+
+pub struct SystemPlatformPermissions {
+    app_active: bool,
+}
+
+impl SystemPlatformPermissions {
+    pub fn new(app_active: bool) -> Self {
+        Self { app_active }
+    }
+}
+
+impl PlatformPermissions for SystemPlatformPermissions {
+    fn current_state(&self) -> PermissionState {
+        SystemPermissionService.current_state()
+    }
+
+    fn request_input_monitoring(&mut self) -> bool {
+        request_input_monitoring()
+    }
+
+    fn request_microphone(&mut self, scope: DashboardScope) {
+        request_microphone_async(scope);
+    }
+
+    fn request_accessibility(&mut self) -> bool {
+        request_accessibility()
+    }
+
+    fn open_settings(&mut self, permission: Permission) -> bool {
+        open_settings(permission)
+    }
+
+    fn is_app_active(&self) -> bool {
+        self.app_active
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PermissionEvent {
+    Install {
+        state: PermissionState,
+        preview_scope: Option<DashboardScope>,
+    },
+    AppDidBecomeActive {
+        state: PermissionState,
+    },
+    EnsureDictationReady {
+        state: PermissionState,
+    },
+    ShowDashboard,
+    DashboardOpened,
+    DashboardDismissed {
+        state: PermissionState,
+    },
+    DashboardActionClicked {
+        permission: Permission,
+        status: PermissionStatus,
+        scope: DashboardScope,
+    },
+    OpenSettingsFailed {
+        scope: DashboardScope,
+    },
+    AccessibilityRequestReturned {
+        granted: bool,
+        scope: DashboardScope,
+    },
+    InputMonitoringRequestReturned {
+        permission: Permission,
+        granted: bool,
+        scope: DashboardScope,
+    },
+    InputMonitoringRecheckFired {
+        permission: Permission,
+        scope: DashboardScope,
+        generation: u64,
+        granted: bool,
+        app_active: bool,
+    },
+    MicrophoneRequestCompleted {
+        scope: DashboardScope,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PermissionEffect {
+    PresentDashboard(DashboardScope),
+    ScheduleDashboard(DashboardScope),
+    OpenSettings {
+        permission: Permission,
+        fallback_scope: DashboardScope,
+    },
+    RequestMicrophone(DashboardScope),
+    RequestAccessibility {
+        scope: DashboardScope,
+    },
+    RequestInputMonitoring {
+        permission: Permission,
+        scope: DashboardScope,
+    },
+    ScheduleInputRecheck {
+        permission: Permission,
+        scope: DashboardScope,
+        generation: u64,
+    },
+}
+
+#[derive(Default, Debug, Clone, PartialEq, Eq)]
+pub struct PermissionMachine {
     last_state: Option<PermissionState>,
     refresh_when_active: bool,
     dialog_visible: bool,
@@ -301,8 +422,272 @@ struct PermissionUiState {
     input_request_activation_observed: bool,
 }
 
+impl PermissionMachine {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn last_state(&self) -> Option<PermissionState> {
+        self.last_state
+    }
+
+    pub fn refresh_when_active(&self) -> bool {
+        self.refresh_when_active
+    }
+
+    pub fn dialog_visible(&self) -> bool {
+        self.dialog_visible
+    }
+
+    pub fn input_missing_at_install(&self) -> bool {
+        self.input_missing_at_install
+    }
+
+    pub fn return_scope(&self) -> DashboardScope {
+        self.return_scope
+    }
+
+    pub fn input_request_generation(&self) -> u64 {
+        self.input_request_generation
+    }
+
+    pub fn input_request_activation_observed(&self) -> bool {
+        self.input_request_activation_observed
+    }
+
+    pub fn primary_action(
+        &self,
+        permission: Permission,
+        status: PermissionStatus,
+    ) -> PermissionAction {
+        primary_action(permission, status)
+    }
+
+    pub fn dashboard_model(&self, scope: DashboardScope, state: PermissionState) -> DashboardModel {
+        let input_needs_relaunch =
+            self.input_missing_at_install && state.input_monitoring.is_granted();
+        dashboard_model(scope, state, input_needs_relaunch)
+    }
+
+    pub fn try_begin_present(&mut self) -> bool {
+        if self.dialog_visible {
+            false
+        } else {
+            self.dialog_visible = true;
+            true
+        }
+    }
+
+    fn arm_refresh_when_active(&mut self, scope: DashboardScope) {
+        self.refresh_when_active = true;
+        self.return_scope = scope;
+    }
+
+    pub fn step(&mut self, event: PermissionEvent) -> Vec<PermissionEffect> {
+        match event {
+            PermissionEvent::Install {
+                state,
+                preview_scope,
+            } => {
+                self.last_state = Some(state);
+                self.input_missing_at_install = !state.input_monitoring.is_granted();
+                if let Some(scope) = preview_scope {
+                    vec![PermissionEffect::PresentDashboard(scope)]
+                } else if startup_needs_onboarding(state) {
+                    vec![PermissionEffect::PresentDashboard(DashboardScope::Startup)]
+                } else {
+                    Vec::new()
+                }
+            }
+            PermissionEvent::AppDidBecomeActive { state } => {
+                let revoked = self
+                    .last_state
+                    .is_some_and(|previous| !revoked_permissions(previous, state).is_empty());
+                let should_present = (self.refresh_when_active || revoked) && !self.dialog_visible;
+                let scope = if revoked {
+                    DashboardScope::All
+                } else {
+                    self.return_scope
+                };
+                self.refresh_when_active = false;
+                self.last_state = Some(state);
+                // A pending Input Monitoring re-check treats any activation as the
+                // consent alert having appeared and been handled; see
+                // `perform_input_monitoring_recheck`.
+                self.input_request_activation_observed = true;
+                if should_present {
+                    vec![PermissionEffect::PresentDashboard(scope)]
+                } else {
+                    Vec::new()
+                }
+            }
+            PermissionEvent::EnsureDictationReady { state } => {
+                if !dictation_ready(state) {
+                    vec![PermissionEffect::ScheduleDashboard(
+                        DashboardScope::Dictation,
+                    )]
+                } else {
+                    Vec::new()
+                }
+            }
+            PermissionEvent::ShowDashboard => {
+                vec![PermissionEffect::PresentDashboard(DashboardScope::All)]
+            }
+            PermissionEvent::DashboardOpened => {
+                self.dialog_visible = true;
+                Vec::new()
+            }
+            PermissionEvent::DashboardDismissed { state } => {
+                self.dialog_visible = false;
+                self.last_state = Some(state);
+                Vec::new()
+            }
+            PermissionEvent::DashboardActionClicked {
+                permission,
+                status,
+                scope,
+            } => match self.primary_action(permission, status) {
+                PermissionAction::OpenSettings => {
+                    self.arm_refresh_when_active(scope);
+                    vec![PermissionEffect::OpenSettings {
+                        permission,
+                        fallback_scope: scope,
+                    }]
+                }
+                PermissionAction::Request => match permission {
+                    Permission::Microphone => vec![PermissionEffect::RequestMicrophone(scope)],
+                    Permission::Accessibility => {
+                        self.arm_refresh_when_active(scope);
+                        vec![PermissionEffect::RequestAccessibility { scope }]
+                    }
+                    Permission::InputMonitoring => {
+                        self.arm_refresh_when_active(scope);
+                        vec![PermissionEffect::RequestInputMonitoring { permission, scope }]
+                    }
+                },
+            },
+            PermissionEvent::OpenSettingsFailed { scope } => {
+                vec![PermissionEffect::ScheduleDashboard(scope)]
+            }
+            PermissionEvent::AccessibilityRequestReturned { granted, scope } => {
+                if granted {
+                    vec![PermissionEffect::ScheduleDashboard(scope)]
+                } else {
+                    Vec::new()
+                }
+            }
+            PermissionEvent::InputMonitoringRequestReturned {
+                permission,
+                granted,
+                scope,
+            } => {
+                if granted {
+                    vec![PermissionEffect::ScheduleDashboard(scope)]
+                } else {
+                    self.input_request_generation += 1;
+                    self.input_request_activation_observed = false;
+                    vec![PermissionEffect::ScheduleInputRecheck {
+                        permission,
+                        scope,
+                        generation: self.input_request_generation,
+                    }]
+                }
+            }
+            PermissionEvent::InputMonitoringRecheckFired {
+                permission,
+                scope,
+                generation,
+                granted,
+                app_active,
+            } => {
+                if self.input_request_generation != generation {
+                    return Vec::new();
+                }
+                match input_monitoring_recheck_outcome(
+                    granted,
+                    app_active,
+                    self.input_request_activation_observed,
+                ) {
+                    InputMonitoringRecheckOutcome::Granted => {
+                        vec![PermissionEffect::ScheduleDashboard(scope)]
+                    }
+                    InputMonitoringRecheckOutcome::PromptLive => Vec::new(),
+                    InputMonitoringRecheckOutcome::NeedsSettingsFallback => {
+                        vec![PermissionEffect::OpenSettings {
+                            permission,
+                            fallback_scope: scope,
+                        }]
+                    }
+                }
+            }
+            PermissionEvent::MicrophoneRequestCompleted { scope } => {
+                vec![PermissionEffect::ScheduleDashboard(scope)]
+            }
+        }
+    }
+}
+
+/// Drive [`PermissionMachine`] with a [`PlatformPermissions`] boundary and
+/// return every emitted [`PermissionEffect`] (including recursive synchronous
+/// follow-ups such as request results and Settings open failures).
+pub fn run_permission_event(
+    machine: &mut PermissionMachine,
+    platform: &mut impl PlatformPermissions,
+    event: PermissionEvent,
+) -> Vec<PermissionEffect> {
+    let mut recorded = Vec::new();
+    let effects = machine.step(event);
+    for effect in effects {
+        recorded.push(effect);
+        match effect {
+            PermissionEffect::PresentDashboard(_) | PermissionEffect::ScheduleDashboard(_) => {
+                let _ = machine.try_begin_present();
+            }
+            PermissionEffect::OpenSettings {
+                permission,
+                fallback_scope,
+            } => {
+                if !platform.open_settings(permission) {
+                    recorded.extend(run_permission_event(
+                        machine,
+                        platform,
+                        PermissionEvent::OpenSettingsFailed {
+                            scope: fallback_scope,
+                        },
+                    ));
+                }
+            }
+            PermissionEffect::RequestMicrophone(scope) => {
+                platform.request_microphone(scope);
+            }
+            PermissionEffect::RequestAccessibility { scope } => {
+                let granted = platform.request_accessibility();
+                recorded.extend(run_permission_event(
+                    machine,
+                    platform,
+                    PermissionEvent::AccessibilityRequestReturned { granted, scope },
+                ));
+            }
+            PermissionEffect::RequestInputMonitoring { permission, scope } => {
+                let granted = platform.request_input_monitoring();
+                recorded.extend(run_permission_event(
+                    machine,
+                    platform,
+                    PermissionEvent::InputMonitoringRequestReturned {
+                        permission,
+                        granted,
+                        scope,
+                    },
+                ));
+            }
+            PermissionEffect::ScheduleInputRecheck { .. } => {}
+        }
+    }
+    recorded
+}
+
 thread_local! {
-    static UI_STATE: RefCell<PermissionUiState> = RefCell::new(PermissionUiState::default());
+    static UI_STATE: RefCell<PermissionMachine> = RefCell::new(PermissionMachine::new());
 }
 
 /// Install permission-state observation after the app's menu and runtime are
@@ -316,17 +701,16 @@ pub fn install(mtm: MainThreadMarker, input_monitoring_granted_at_registration: 
         SystemPermissionService.current_state(),
         input_monitoring_granted_at_registration,
     );
-    UI_STATE.with(|slot| {
-        let mut ui = slot.borrow_mut();
-        ui.last_state = Some(state);
-        ui.input_missing_at_install = !state.input_monitoring.is_granted();
+    let effects = UI_STATE.with(|slot| {
+        slot.borrow_mut().step(PermissionEvent::Install {
+            state,
+            preview_scope: permission_preview_scope(),
+        })
     });
-    if let Some(scope) = permission_preview_scope() {
-        present_dashboard(mtm, scope);
-        return;
-    }
-    if startup_needs_onboarding(state) {
-        present_dashboard(mtm, DashboardScope::Startup);
+    for effect in effects {
+        if let PermissionEffect::PresentDashboard(scope) = effect {
+            present_dashboard(mtm, scope);
+        }
     }
 }
 
@@ -350,27 +734,14 @@ fn permission_preview_scope() -> Option<DashboardScope> {
 /// unexplained restart.
 pub fn application_did_become_active(mtm: MainThreadMarker) {
     let current = SystemPermissionService.current_state();
-    let should_present = UI_STATE.with(|slot| {
-        let mut ui = slot.borrow_mut();
-        let revoked = ui
-            .last_state
-            .is_some_and(|previous| !revoked_permissions(previous, current).is_empty());
-        let should_present = (ui.refresh_when_active || revoked) && !ui.dialog_visible;
-        let scope = if revoked {
-            DashboardScope::All
-        } else {
-            ui.return_scope
-        };
-        ui.refresh_when_active = false;
-        ui.last_state = Some(current);
-        // A pending Input Monitoring re-check treats any activation as the
-        // consent alert having appeared and been handled; see
-        // `perform_input_monitoring_recheck`.
-        ui.input_request_activation_observed = true;
-        (should_present, scope)
+    let effects = UI_STATE.with(|slot| {
+        slot.borrow_mut()
+            .step(PermissionEvent::AppDidBecomeActive { state: current })
     });
-    if should_present.0 {
-        present_dashboard(mtm, should_present.1);
+    for effect in effects {
+        if let PermissionEffect::PresentDashboard(scope) = effect {
+            present_dashboard(mtm, scope);
+        }
     }
 }
 
@@ -378,16 +749,28 @@ pub fn application_did_become_active(mtm: MainThreadMarker) {
 /// if a grant is revoked while recording. The menu can start dictation without
 /// Input Monitoring; microphone and delivery still need to be ready.
 pub fn ensure_dictation_ready() -> bool {
-    let ready = dictation_ready(SystemPermissionService.current_state());
-    if !ready {
-        schedule_dashboard(DashboardScope::Dictation);
+    let state = SystemPermissionService.current_state();
+    let ready = dictation_ready(state);
+    let effects = UI_STATE.with(|slot| {
+        slot.borrow_mut()
+            .step(PermissionEvent::EnsureDictationReady { state })
+    });
+    for effect in effects {
+        if let PermissionEffect::ScheduleDashboard(scope) = effect {
+            schedule_dashboard(scope);
+        }
     }
     ready
 }
 
 /// Explicit menu action, equivalent to ZoomIt's "Check Permissions" command.
 pub fn show_dashboard(mtm: MainThreadMarker) {
-    present_dashboard(mtm, DashboardScope::All);
+    let effects = UI_STATE.with(|slot| slot.borrow_mut().step(PermissionEvent::ShowDashboard));
+    for effect in effects {
+        if let PermissionEffect::PresentDashboard(scope) = effect {
+            present_dashboard(mtm, scope);
+        }
+    }
 }
 
 fn schedule_dashboard(scope: DashboardScope) {
@@ -401,23 +784,13 @@ fn schedule_dashboard(scope: DashboardScope) {
 }
 
 fn present_dashboard(mtm: MainThreadMarker, scope: DashboardScope) {
-    let should_show = UI_STATE.with(|slot| {
-        let mut ui = slot.borrow_mut();
-        if ui.dialog_visible {
-            false
-        } else {
-            ui.dialog_visible = true;
-            true
-        }
-    });
+    let should_show = UI_STATE.with(|slot| slot.borrow_mut().try_begin_present());
     if !should_show {
         return;
     }
 
     let state = SystemPermissionService.current_state();
-    let input_needs_relaunch = UI_STATE
-        .with(|slot| slot.borrow().input_missing_at_install && state.input_monitoring.is_granted());
-    let model = dashboard_model(scope, state, input_needs_relaunch);
+    let model = UI_STATE.with(|slot| slot.borrow().dashboard_model(scope, state));
 
     let alert = NSAlert::new(mtm);
     alert.setMessageText(&NSString::from_str("Parakeet Permissions"));
@@ -443,9 +816,9 @@ fn present_dashboard(mtm: MainThreadMarker, scope: DashboardScope) {
     let response = alert.runModal();
 
     UI_STATE.with(|slot| {
-        let mut ui = slot.borrow_mut();
-        ui.dialog_visible = false;
-        ui.last_state = Some(state);
+        let _ = slot
+            .borrow_mut()
+            .step(PermissionEvent::DashboardDismissed { state });
     });
 
     let index = response - 1000;
@@ -461,39 +834,72 @@ fn present_dashboard(mtm: MainThreadMarker, scope: DashboardScope) {
 }
 
 fn perform_action(permission: Permission, status: PermissionStatus, scope: DashboardScope) {
-    match primary_action(permission, status) {
-        PermissionAction::OpenSettings => {
-            arm_refresh_when_active(scope);
-            if !open_settings(permission) {
-                log::error!(
-                    "failed to open {} or generic Privacy & Security settings",
-                    permission.label()
-                );
-                schedule_dashboard(scope);
-            }
-        }
-        PermissionAction::Request => match permission {
-            Permission::Microphone => request_microphone_async(scope),
-            Permission::Accessibility => {
-                arm_refresh_when_active(scope);
-                if request_accessibility() {
-                    schedule_dashboard(scope);
+    let effects = UI_STATE.with(|slot| {
+        slot.borrow_mut()
+            .step(PermissionEvent::DashboardActionClicked {
+                permission,
+                status,
+                scope,
+            })
+    });
+    for effect in effects {
+        match effect {
+            PermissionEffect::OpenSettings {
+                permission,
+                fallback_scope,
+            } => {
+                if !open_settings(permission) {
+                    log::error!(
+                        "failed to open {} or generic Privacy & Security settings",
+                        permission.label()
+                    );
+                    let fallback = UI_STATE.with(|slot| {
+                        slot.borrow_mut().step(PermissionEvent::OpenSettingsFailed {
+                            scope: fallback_scope,
+                        })
+                    });
+                    for item in fallback {
+                        if let PermissionEffect::ScheduleDashboard(target) = item {
+                            schedule_dashboard(target);
+                        }
+                    }
                 }
             }
-            Permission::InputMonitoring => {
-                arm_refresh_when_active(scope);
-                handle_input_monitoring_request(permission, request_input_monitoring(), scope);
+            PermissionEffect::RequestMicrophone(target_scope) => {
+                request_microphone_async(target_scope);
             }
-        },
+            PermissionEffect::RequestAccessibility {
+                scope: target_scope,
+            } => {
+                let granted = request_accessibility();
+                let follow = UI_STATE.with(|slot| {
+                    slot.borrow_mut()
+                        .step(PermissionEvent::AccessibilityRequestReturned {
+                            granted,
+                            scope: target_scope,
+                        })
+                });
+                for item in follow {
+                    if let PermissionEffect::ScheduleDashboard(target) = item {
+                        schedule_dashboard(target);
+                    }
+                }
+            }
+            PermissionEffect::RequestInputMonitoring {
+                permission,
+                scope: target_scope,
+            } => {
+                handle_input_monitoring_request(
+                    permission,
+                    request_input_monitoring(),
+                    target_scope,
+                );
+            }
+            PermissionEffect::PresentDashboard(_)
+            | PermissionEffect::ScheduleDashboard(_)
+            | PermissionEffect::ScheduleInputRecheck { .. } => {}
+        }
     }
-}
-
-fn arm_refresh_when_active(scope: DashboardScope) {
-    UI_STATE.with(|slot| {
-        let mut ui = slot.borrow_mut();
-        ui.refresh_when_active = true;
-        ui.return_scope = scope;
-    });
 }
 
 fn microphone_status() -> PermissionStatus {
@@ -526,7 +932,17 @@ fn request_microphone_async(scope: DashboardScope) {
     unsafe {
         let cls = class!(AVCaptureDevice);
         let media_type = NSString::from_str("soun");
-        let block = RcBlock::new(move |_granted: Bool| schedule_dashboard(scope));
+        let block = RcBlock::new(move |_granted: Bool| {
+            let effects = UI_STATE.with(|slot| {
+                slot.borrow_mut()
+                    .step(PermissionEvent::MicrophoneRequestCompleted { scope })
+            });
+            for effect in effects {
+                if let PermissionEffect::ScheduleDashboard(target) = effect {
+                    schedule_dashboard(target);
+                }
+            }
+        });
         let _: () = msg_send![
             cls,
             requestAccessForMediaType: &*media_type,
@@ -588,7 +1004,7 @@ const INPUT_MONITORING_RECHECK_DELAY: std::time::Duration = std::time::Duration:
 /// stored decision went stale because the app was rebuilt under a different
 /// signature — leaves the app active and the grant missing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum InputMonitoringRecheckOutcome {
+pub enum InputMonitoringRecheckOutcome {
     /// The grant landed during the window; refresh the dashboard so the
     /// granted state (and any relaunch notice) shows.
     Granted,
@@ -628,28 +1044,47 @@ fn handle_input_monitoring_request(
     granted_now: bool,
     scope: DashboardScope,
 ) {
-    if granted_now {
-        log::info!("Input Monitoring granted; refreshing the dashboard");
-        schedule_dashboard(scope);
-        return;
+    let effects = UI_STATE.with(|slot| {
+        slot.borrow_mut()
+            .step(PermissionEvent::InputMonitoringRequestReturned {
+                permission,
+                granted: granted_now,
+                scope,
+            })
+    });
+    for effect in effects {
+        match effect {
+            PermissionEffect::ScheduleDashboard(target_scope) => {
+                log::info!("Input Monitoring granted; refreshing the dashboard");
+                schedule_dashboard(target_scope);
+            }
+            PermissionEffect::ScheduleInputRecheck {
+                permission,
+                scope: target_scope,
+                generation,
+            } => {
+                log::info!(
+                    "Input Monitoring request returned not-granted; re-checking in \
+                     {INPUT_MONITORING_RECHECK_DELAY:?} whether the consent prompt took focus"
+                );
+                crate::objc_util::dispatch_to_main_after(
+                    INPUT_MONITORING_RECHECK_DELAY,
+                    move || {
+                        let Some(mtm) = MainThreadMarker::new() else {
+                            log::error!("Input Monitoring re-check dispatched off the main thread");
+                            return;
+                        };
+                        perform_input_monitoring_recheck(permission, target_scope, generation, mtm);
+                    },
+                );
+            }
+            PermissionEffect::PresentDashboard(_)
+            | PermissionEffect::OpenSettings { .. }
+            | PermissionEffect::RequestMicrophone(_)
+            | PermissionEffect::RequestAccessibility { .. }
+            | PermissionEffect::RequestInputMonitoring { .. } => {}
+        }
     }
-    log::info!(
-        "Input Monitoring request returned not-granted; re-checking in \
-         {INPUT_MONITORING_RECHECK_DELAY:?} whether the consent prompt took focus"
-    );
-    let generation = UI_STATE.with(|slot| {
-        let mut ui = slot.borrow_mut();
-        ui.input_request_generation += 1;
-        ui.input_request_activation_observed = false;
-        ui.input_request_generation
-    });
-    crate::objc_util::dispatch_to_main_after(INPUT_MONITORING_RECHECK_DELAY, move || {
-        let Some(mtm) = MainThreadMarker::new() else {
-            log::error!("Input Monitoring re-check dispatched off the main thread");
-            return;
-        };
-        perform_input_monitoring_recheck(permission, scope, generation, mtm);
-    });
 }
 
 fn perform_input_monitoring_recheck(
@@ -658,13 +1093,7 @@ fn perform_input_monitoring_recheck(
     generation: u64,
     mtm: MainThreadMarker,
 ) {
-    let (superseded, activation_observed) = UI_STATE.with(|slot| {
-        let ui = slot.borrow();
-        (
-            ui.input_request_generation != generation,
-            ui.input_request_activation_observed,
-        )
-    });
+    let superseded = UI_STATE.with(|slot| slot.borrow().input_request_generation != generation);
     if superseded {
         log::info!(
             "Input Monitoring re-check superseded by a later request; doing \
@@ -674,33 +1103,63 @@ fn perform_input_monitoring_recheck(
     }
     let granted = input_monitoring_granted();
     let app_active = NSApplication::sharedApplication(mtm).isActive();
-    match input_monitoring_recheck_outcome(granted, app_active, activation_observed) {
-        InputMonitoringRecheckOutcome::Granted => {
-            log::info!(
-                "Input Monitoring granted during the re-check window; \
-                 refreshing the dashboard"
-            );
-            schedule_dashboard(scope);
-        }
-        InputMonitoringRecheckOutcome::PromptLive => {
-            log::info!(
-                "Input Monitoring consent prompt was live (app inactive or an \
-                 activation was observed during the window); the armed \
-                 activation refresh handles the decision"
-            );
-        }
-        InputMonitoringRecheckOutcome::NeedsSettingsFallback => {
-            log::warn!("{}", input_monitoring_fallback_warning());
-            // Mirror the OpenSettings branch: refresh only when the deep link
-            // fails, so the modal never covers the pane the user needs — the
-            // armed activation refresh covers the successful-open path.
-            if !open_settings(permission) {
-                log::error!(
-                    "failed to open {} or generic Privacy & Security settings",
-                    permission.label()
+    let effects = UI_STATE.with(|slot| {
+        slot.borrow_mut()
+            .step(PermissionEvent::InputMonitoringRecheckFired {
+                permission,
+                scope,
+                generation,
+                granted,
+                app_active,
+            })
+    });
+    if effects.is_empty() {
+        log::info!(
+            "Input Monitoring consent prompt was live (app inactive or an \
+             activation was observed during the window); the armed \
+             activation refresh handles the decision"
+        );
+        return;
+    }
+    for effect in effects {
+        match effect {
+            PermissionEffect::ScheduleDashboard(target_scope) => {
+                log::info!(
+                    "Input Monitoring granted during the re-check window; \
+                     refreshing the dashboard"
                 );
-                schedule_dashboard(scope);
+                schedule_dashboard(target_scope);
             }
+            PermissionEffect::OpenSettings {
+                permission,
+                fallback_scope,
+            } => {
+                log::warn!("{}", input_monitoring_fallback_warning());
+                // Mirror the OpenSettings branch: refresh only when the deep link
+                // fails, so the modal never covers the pane the user needs — the
+                // armed activation refresh covers the successful-open path.
+                if !open_settings(permission) {
+                    log::error!(
+                        "failed to open {} or generic Privacy & Security settings",
+                        permission.label()
+                    );
+                    let fallback = UI_STATE.with(|slot| {
+                        slot.borrow_mut().step(PermissionEvent::OpenSettingsFailed {
+                            scope: fallback_scope,
+                        })
+                    });
+                    for item in fallback {
+                        if let PermissionEffect::ScheduleDashboard(target) = item {
+                            schedule_dashboard(target);
+                        }
+                    }
+                }
+            }
+            PermissionEffect::PresentDashboard(_)
+            | PermissionEffect::RequestMicrophone(_)
+            | PermissionEffect::RequestAccessibility { .. }
+            | PermissionEffect::RequestInputMonitoring { .. }
+            | PermissionEffect::ScheduleInputRecheck { .. } => {}
         }
     }
 }

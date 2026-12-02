@@ -46,3 +46,6 @@ mod sf_symbol;
 pub mod streamer;
 pub mod vad;
 pub mod windows;
+
+#[cfg(test)]
+mod state_machine_pbt;

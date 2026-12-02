@@ -215,6 +215,7 @@ objc2-foundation = { version = "0.3", features = [
 # Isolated per-test data dirs for SettingsStore tests, so parallel
 # `cargo test` runs don't race on a shared `/tmp/parakeet-test` path.
 tempfile = "3"
+hegeltest = "0.54.3"
 
 [build-dependencies]
 cc = "1"

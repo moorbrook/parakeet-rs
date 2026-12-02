@@ -34,7 +34,10 @@ target/
 # ---------- Logs & temp ----------
 *.log
 .cache/
+.hegel/
 
 # Local agent-runtime metadata
-.claude/
+.claude/*
+!.claude/skills/
+!.claude/skills/**
 .gstack/

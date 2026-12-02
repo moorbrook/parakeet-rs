@@ -196,9 +196,12 @@ Run from the repository root on an Apple Silicon Mac:
 scripts/make-app.sh
 scripts/test-coreml-worker.sh
 cargo test --locked
+cargo test --locked --lib state_machine_pbt
 cargo clippy --locked --all-targets --no-deps
 cargo run --release --locked --bin bench_asr -- --help
 ```
+
+[Testing and formal verification](docs/testing.md) documents the Hegel stateful PBT suites (`src/state_machine_pbt.rs`), TLA+ specs (`docs/tla/`), and `everystate` trace conformance checks.
 
 For changes that can affect recognized text, generate synthetic fixtures,
 build the diff tool, record a baseline **before** the change, and compare
