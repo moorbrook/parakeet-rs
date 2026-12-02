@@ -1193,20 +1193,6 @@ mod tests {
     }
 
     #[test]
-    fn launch_onboarding_only_requires_the_launch_time_capability() {
-        assert!(!startup_needs_onboarding(state(
-            PermissionStatus::Granted,
-            PermissionStatus::NotDetermined,
-            PermissionStatus::NotGranted,
-        )));
-        assert!(startup_needs_onboarding(state(
-            PermissionStatus::NotGranted,
-            PermissionStatus::Granted,
-            PermissionStatus::Granted,
-        )));
-    }
-
-    #[test]
     fn registration_preflight_wins_over_a_racing_live_input_query() {
         let racing_missing = state(
             PermissionStatus::NotGranted,
@@ -1227,25 +1213,6 @@ mod tests {
             with_registration_input(racing_granted, false).input_monitoring,
             PermissionStatus::NotGranted
         );
-    }
-
-    #[test]
-    fn dictation_gate_requires_microphone_and_delivery_but_not_hotkey() {
-        assert!(dictation_ready(state(
-            PermissionStatus::NotGranted,
-            PermissionStatus::Granted,
-            PermissionStatus::Granted,
-        )));
-        assert!(!dictation_ready(state(
-            PermissionStatus::Granted,
-            PermissionStatus::Denied,
-            PermissionStatus::Granted,
-        )));
-        assert!(!dictation_ready(state(
-            PermissionStatus::Granted,
-            PermissionStatus::Granted,
-            PermissionStatus::NotGranted,
-        )));
     }
 
     #[test]
@@ -1311,57 +1278,6 @@ mod tests {
     }
 
     #[test]
-    fn microphone_four_state_policy_has_an_explicit_recovery_action() {
-        assert_eq!(
-            primary_action(Permission::Microphone, PermissionStatus::NotDetermined),
-            PermissionAction::Request
-        );
-        for status in [
-            PermissionStatus::Granted,
-            PermissionStatus::Denied,
-            PermissionStatus::Restricted,
-        ] {
-            assert_eq!(
-                primary_action(Permission::Microphone, status),
-                PermissionAction::OpenSettings
-            );
-        }
-    }
-
-    #[test]
-    fn binary_permissions_request_when_missing_and_open_settings_when_granted() {
-        for permission in [Permission::InputMonitoring, Permission::Accessibility] {
-            assert_eq!(
-                primary_action(permission, PermissionStatus::NotGranted),
-                PermissionAction::Request
-            );
-            assert_eq!(
-                primary_action(permission, PermissionStatus::Granted),
-                PermissionAction::OpenSettings
-            );
-        }
-    }
-
-    #[test]
-    fn revocation_detects_only_granted_to_missing_transitions() {
-        let before = state(
-            PermissionStatus::Granted,
-            PermissionStatus::Granted,
-            PermissionStatus::Granted,
-        );
-        let after = state(
-            PermissionStatus::NotGranted,
-            PermissionStatus::Denied,
-            PermissionStatus::Granted,
-        );
-        assert_eq!(
-            revoked_permissions(before, after),
-            vec![Permission::InputMonitoring, Permission::Microphone]
-        );
-        assert!(revoked_permissions(after, after).is_empty());
-    }
-
-    #[test]
     fn each_permission_has_a_specific_settings_link_and_generic_fallback_exists() {
         for permission in Permission::ALL {
             assert!(permission
@@ -1372,38 +1288,6 @@ mod tests {
         assert_eq!(
             GENERIC_PRIVACY_SETTINGS_URL,
             "x-apple.systempreferences:com.apple.preference.security"
-        );
-    }
-
-    #[test]
-    fn input_monitoring_recheck_distinguishes_a_live_prompt_from_a_suppressed_one() {
-        // CGRequestListenEventAccess returns the current access state, not
-        // whether it prompted: a first request shows the consent alert and
-        // still returns false. The re-check resolves it — the alert takes
-        // focus, a suppressed request does not, and an activation observed
-        // during the window means the alert appeared even if the app is
-        // active again by the time the re-check samples it.
-        assert_eq!(
-            input_monitoring_recheck_outcome(true, true, false),
-            InputMonitoringRecheckOutcome::Granted
-        );
-        assert_eq!(
-            input_monitoring_recheck_outcome(true, false, true),
-            InputMonitoringRecheckOutcome::Granted
-        );
-        assert_eq!(
-            input_monitoring_recheck_outcome(false, false, false),
-            InputMonitoringRecheckOutcome::PromptLive
-        );
-        // Prompt dismissed inside the window: active again, but the
-        // activation transition proves the prompt appeared.
-        assert_eq!(
-            input_monitoring_recheck_outcome(false, true, true),
-            InputMonitoringRecheckOutcome::PromptLive
-        );
-        assert_eq!(
-            input_monitoring_recheck_outcome(false, true, false),
-            InputMonitoringRecheckOutcome::NeedsSettingsFallback
         );
     }
 

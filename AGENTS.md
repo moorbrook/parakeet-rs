@@ -28,14 +28,20 @@ that are not derivable from the code.
 
 ## Tests
 
-- Never modify an existing test to make code pass. If the specification is
-  wrong, say so in the commit message, change the test first, show it fails
-  on the old code, then fix the code.
+- Test observable behavior, not implementation details. Do not weaken assertions
+  to hide a bug; when a specification is wrong or behavior changes
+  intentionally, update the test and explain why in the commit message.
+- Once stateful property-based tests (such as Hegel models in
+  `src/state_machine_pbt.rs`) cover a component's invariants and fault modes,
+  retire superseded implementation-coupled point-example unit tests in clean
+  waves (verifying PBT catches each retired fault mode before deletion), while
+  keeping exact contract tests (copy, URLs, wire formats, external
+  boundaries).
 - Definition of done for a bug fix: the close message includes the command
   that reintroduces the bug (revert of the fix hunk or `git stash` of it)
   and the failing test output. A test that cannot fail is not evidence.
-- When a test file is replaced, list every deleted test in the commit
-  message as `obsolete` or `reinstated`.
+- When retiring or replacing tests, list every deleted test in the commit
+  message as `superseded by <pbt>`, `obsolete`, or `reinstated`.
 - Verification commands are in the README. Anything that can change what the
   recogniser says must pass `asr_diff` and, for encoder or feature changes,
   the gold run.

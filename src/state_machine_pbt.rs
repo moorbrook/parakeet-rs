@@ -235,16 +235,40 @@ impl PermissionModel {
         effects
     }
 
-    fn install_app(&mut self) {
+    fn install_app(&mut self) -> Vec<PermissionEffect> {
         if self.installed {
-            return;
+            return Vec::new();
         }
         self.installed = true;
         let state = self.platform.current_state();
         self.dispatch(PermissionEvent::Install {
             state,
             preview_scope: None,
-        });
+        })
+    }
+
+    fn draw_initial_state(tc: &TestCase) -> PermissionState {
+        let input_monitoring = if tc.draw(gs::booleans()) {
+            PermissionStatus::Granted
+        } else {
+            PermissionStatus::NotGranted
+        };
+        let microphone = match tc.draw(gs::integers::<u8>().min_value(0).max_value(3)) {
+            0 => PermissionStatus::NotDetermined,
+            1 => PermissionStatus::Denied,
+            2 => PermissionStatus::Restricted,
+            _ => PermissionStatus::Granted,
+        };
+        let accessibility = if tc.draw(gs::booleans()) {
+            PermissionStatus::Granted
+        } else {
+            PermissionStatus::NotGranted
+        };
+        PermissionState {
+            input_monitoring,
+            microphone,
+            accessibility,
+        }
     }
 
     fn draw_permission(tc: &TestCase) -> Permission {
@@ -261,16 +285,37 @@ impl PermissionModel {
     #[rule]
     fn install(&mut self, tc: TestCase) {
         tc.assume(!self.installed);
-        tc.note("install");
-        self.install_app();
+        if !self.platform.simulate_sticky_requested_marker {
+            let initial = Self::draw_initial_state(&tc);
+            let id = self.platform.current_identity;
+            self.platform.tcc_by_identity.insert(id, initial);
+        }
+        let state = self.platform.current_state();
+        tc.note(&format!("install({state:?})"));
+        let effects = self.install_app();
+        if !state.input_monitoring.is_granted() {
+            assert_eq!(
+                effects,
+                vec![PermissionEffect::PresentDashboard(DashboardScope::Startup)],
+                "missing Input Monitoring at launch must present Startup onboarding"
+            );
+            assert!(self.machine.dialog_visible());
+        } else {
+            assert!(
+                effects.is_empty(),
+                "launch with Input Monitoring granted must not present onboarding: {effects:?}"
+            );
+            assert!(!self.machine.dialog_visible());
+        }
     }
 
-    #[rule]
+    #[rule(weight = 2)]
     fn show_dashboard(&mut self, tc: TestCase) {
         tc.assume(
             self.installed
                 && !self.machine.dialog_visible()
-                && self.platform.consent_prompt_showing.is_none(),
+                && self.platform.consent_prompt_showing.is_none()
+                && self.platform.app_active,
         );
         tc.note("show_dashboard");
         self.dispatch(PermissionEvent::ShowDashboard);
@@ -308,6 +353,32 @@ impl PermissionModel {
         self.tcc_reset_since_last_grant_click = false;
 
         let action = self.platform.effective_primary_action(permission, status);
+        if !self.platform.simulate_sticky_requested_marker {
+            let expected_action = match permission {
+                Permission::Microphone => match status {
+                    PermissionStatus::NotDetermined => PermissionAction::Request,
+                    PermissionStatus::Granted
+                    | PermissionStatus::Denied
+                    | PermissionStatus::Restricted
+                    | PermissionStatus::NotGranted => PermissionAction::OpenSettings,
+                },
+                Permission::InputMonitoring | Permission::Accessibility => match status {
+                    PermissionStatus::NotGranted => PermissionAction::Request,
+                    PermissionStatus::Granted => PermissionAction::OpenSettings,
+                    PermissionStatus::NotDetermined
+                    | PermissionStatus::Denied
+                    | PermissionStatus::Restricted => unreachable!(
+                        "binary permission {permission:?} should never hold {status:?}"
+                    ),
+                },
+            };
+            assert_eq!(
+                self.machine.primary_action(permission, status),
+                expected_action,
+                "primary_action mismatch for ({permission:?}, {status:?})"
+            );
+        }
+
         let effective_status = match (action, permission) {
             (PermissionAction::OpenSettings, Permission::InputMonitoring)
                 if self.platform.simulate_sticky_requested_marker =>
@@ -350,6 +421,25 @@ impl PermissionModel {
         });
         if !requested && !opened_settings && !refreshed {
             self.click_was_silent = true;
+        }
+
+        if !self.platform.simulate_sticky_requested_marker {
+            match action {
+                PermissionAction::Request => assert!(
+                    requested,
+                    "expected Request for ({permission:?}, {status:?}), effects={effects:?}"
+                ),
+                PermissionAction::OpenSettings => {
+                    assert!(
+                        opened_settings,
+                        "expected OpenSettings for ({permission:?}, {status:?}), effects={effects:?}"
+                    );
+                    assert!(
+                        !requested,
+                        "OpenSettings action for ({permission:?}, {status:?}) must not issue Request"
+                    );
+                }
+            }
         }
 
         if was_reset && permission == Permission::InputMonitoring && !status.is_granted() {
@@ -413,7 +503,7 @@ impl PermissionModel {
         }
     }
 
-    #[rule]
+    #[rule(weight = 2)]
     fn user_denies(&mut self, tc: TestCase) {
         tc.assume(self.installed);
         if let Some(prompt_perm) = self.platform.consent_prompt_showing.take() {
@@ -437,13 +527,21 @@ impl PermissionModel {
             }
         } else {
             let permission = Self::draw_permission(&tc);
-            tc.note(&format!("user_denies_in_settings({permission:?})"));
             let denied = match permission {
-                Permission::Microphone => PermissionStatus::Denied,
+                Permission::Microphone => {
+                    if tc.draw(gs::booleans()) {
+                        PermissionStatus::Restricted
+                    } else {
+                        PermissionStatus::Denied
+                    }
+                }
                 Permission::InputMonitoring | Permission::Accessibility => {
                     PermissionStatus::NotGranted
                 }
             };
+            tc.note(&format!(
+                "user_denies_in_settings({permission:?}, {denied:?})"
+            ));
             self.platform.set_permission_status(permission, denied);
             if permission == Permission::InputMonitoring {
                 self.platform
@@ -453,7 +551,7 @@ impl PermissionModel {
         }
     }
 
-    #[rule]
+    #[rule(weight = 2)]
     fn user_grants_active_prompt(&mut self, tc: TestCase) {
         tc.assume(self.platform.consent_prompt_showing.is_some());
         let prompt_perm = self.platform.consent_prompt_showing.take().unwrap();
@@ -515,7 +613,7 @@ impl PermissionModel {
         self.platform.app_active = false;
     }
 
-    #[rule(weight = 2)]
+    #[rule(weight = 3)]
     fn app_reactivates(&mut self, tc: TestCase) {
         tc.assume(
             self.installed
@@ -525,10 +623,37 @@ impl PermissionModel {
         tc.note("app_reactivates");
         self.platform.app_active = true;
         let state = self.platform.current_state();
-        self.dispatch(PermissionEvent::AppDidBecomeActive { state });
+        let prev_last = self.machine.last_state();
+        let was_refresh_armed = self.machine.refresh_when_active();
+        let was_dialog_visible = self.machine.dialog_visible();
+        let prev_return_scope = self.machine.return_scope();
+        let expected_revoked = prev_last.is_some_and(|prev| {
+            Permission::ALL
+                .into_iter()
+                .any(|p| prev.status(p).is_granted() && !state.status(p).is_granted())
+        });
+        let effects = self.dispatch(PermissionEvent::AppDidBecomeActive { state });
+        if (was_refresh_armed || expected_revoked) && !was_dialog_visible {
+            let expected_scope = if expected_revoked {
+                DashboardScope::All
+            } else {
+                prev_return_scope
+            };
+            assert_eq!(
+                effects,
+                vec![PermissionEffect::PresentDashboard(expected_scope)],
+                "expected PresentDashboard({expected_scope:?}) on reactivation (revoked={expected_revoked}, armed={was_refresh_armed})"
+            );
+        } else {
+            assert!(
+                effects.is_empty(),
+                "expected no dashboard presentation on reactivation, got {effects:?}"
+            );
+        }
+        assert!(!self.machine.refresh_when_active());
     }
 
-    #[rule]
+    #[rule(weight = 3)]
     fn fire_input_recheck(&mut self, tc: TestCase) {
         tc.assume(!self.platform.pending_rechecks.is_empty());
         let idx = tc.draw(
@@ -538,10 +663,12 @@ impl PermissionModel {
         );
         let req = self.platform.pending_rechecks.remove(idx);
         let stale = req.generation != self.machine.input_request_generation();
+        let activation_observed = self.machine.input_request_activation_observed();
         tc.note(&format!(
-            "fire_input_recheck(gen={}, current={}, stale={stale})",
+            "fire_input_recheck(gen={}, current={}, stale={stale}, active={}, activation_observed={activation_observed})",
             req.generation,
-            self.machine.input_request_generation()
+            self.machine.input_request_generation(),
+            self.platform.app_active,
         ));
         let granted = self.platform.current_state().input_monitoring.is_granted();
         let app_active = self.platform.app_active;
@@ -553,8 +680,36 @@ impl PermissionModel {
             granted,
             app_active,
         });
-        if stale && (!effects.is_empty() || self.platform.open_settings_count > before_settings) {
-            self.stale_recheck_opened_settings = true;
+        if stale {
+            if !effects.is_empty() || self.platform.open_settings_count > before_settings {
+                self.stale_recheck_opened_settings = true;
+            }
+        } else if granted {
+            assert_eq!(
+                effects,
+                vec![PermissionEffect::ScheduleDashboard(req.scope)],
+                "granted at recheck must schedule dashboard refresh"
+            );
+            assert_eq!(self.platform.open_settings_count, before_settings);
+        } else if !app_active || activation_observed {
+            assert!(
+                effects.is_empty(),
+                "live or observed prompt at recheck must not open Settings fallback: {effects:?}"
+            );
+            assert_eq!(self.platform.open_settings_count, before_settings);
+        } else {
+            assert_eq!(
+                self.platform.open_settings_count,
+                before_settings + 1,
+                "suppressed prompt with app still active and no activation must open Settings fallback"
+            );
+            assert!(
+                effects.contains(&PermissionEffect::OpenSettings {
+                    permission: req.permission,
+                    fallback_scope: req.scope,
+                }),
+                "expected OpenSettings fallback effect, got {effects:?}"
+            );
         }
     }
 
@@ -574,7 +729,22 @@ impl PermissionModel {
         tc.assume(self.installed && self.platform.consent_prompt_showing.is_none());
         let state = self.platform.current_state();
         tc.note("ensure_dictation_ready");
-        self.dispatch(PermissionEvent::EnsureDictationReady { state });
+        let effects = self.dispatch(PermissionEvent::EnsureDictationReady { state });
+        let expected_ready = state.microphone.is_granted() && state.accessibility.is_granted();
+        if expected_ready {
+            assert!(
+                effects.is_empty(),
+                "dictation should be ready without Input Monitoring; got {effects:?}"
+            );
+        } else {
+            assert_eq!(
+                effects,
+                vec![PermissionEffect::ScheduleDashboard(
+                    DashboardScope::Dictation
+                )],
+                "missing microphone or accessibility must schedule Dictation dashboard"
+            );
+        }
     }
 
     #[invariant(always_run)]
@@ -607,7 +777,7 @@ impl PermissionModel {
 #[hegel::test(test_cases = 256)]
 fn permission_state_machine_pbt(tc: TestCase) {
     let model = PermissionModel::new(false);
-    hegel::stateful::machine(model).steps(28).run(tc);
+    hegel::stateful::machine(model).steps(36).run(tc);
 }
 
 // ---------------------------------------------------------------------------
@@ -628,6 +798,7 @@ struct DictationModel {
     retired_sessions: Vec<LiveSessionRecord>,
     asr_ready: bool,
     hold_pressed: bool,
+    expected_pending_terminate: Option<TerminateKind>,
     deferred_reload_expected: bool,
     double_session_observed: bool,
     primes_invariant_violated: bool,
@@ -636,14 +807,25 @@ struct DictationModel {
 
 impl DictationModel {
     fn new() -> Self {
+        let fsm = DictationFsm::new();
+        assert_eq!(
+            fsm.state(),
+            DictationState::ModelLoading,
+            "DictationFsm must start in ModelLoading"
+        );
+        assert!(
+            !fsm.has_live_session(),
+            "DictationFsm must start with no live session"
+        );
         Self {
-            fsm: DictationFsm::new(),
+            fsm,
             next_id: 1,
             in_flight_starter: None,
             active_session: None,
             retired_sessions: Vec::new(),
             asr_ready: false,
             hold_pressed: false,
+            expected_pending_terminate: None,
             deferred_reload_expected: false,
             double_session_observed: false,
             primes_invariant_violated: false,
@@ -687,6 +869,7 @@ impl DictationModel {
         tc.note("boot_ready(Idle)");
         self.asr_ready = true;
         self.fsm.set_state(DictationState::Idle);
+        assert_eq!(self.fsm.state(), DictationState::Idle);
     }
 
     #[rule(weight = 3)]
@@ -695,12 +878,15 @@ impl DictationModel {
         let before_live = self.fsm.has_live_session();
         let outcome = self.fsm.on_press_tap();
         tc.note(&format!("press_tap from {before_state:?} -> {outcome:?}"));
-        match outcome {
-            TapPressOutcome::ClaimedListening => {
+        match (before_state, before_live) {
+            (DictationState::Idle, false) => {
+                assert!(
+                    matches!(outcome, TapPressOutcome::ClaimedListening),
+                    "expected ClaimedListening from Idle, got {outcome:?}"
+                );
                 if !outcome.primes_engine() {
                     self.primes_invariant_violated = true;
                 }
-                assert_eq!(before_state, DictationState::Idle);
                 assert_eq!(self.fsm.state(), DictationState::Listening);
                 if self.in_flight_starter.is_some() || self.active_session.is_some() {
                     self.double_session_observed = true;
@@ -708,13 +894,16 @@ impl DictationModel {
                 let id = self.next_id;
                 self.next_id += 1;
                 self.in_flight_starter = Some(id);
+                self.expected_pending_terminate = None;
             }
-            TapPressOutcome::CancelledLive => {
+            (DictationState::Listening, true) => {
+                assert!(
+                    matches!(outcome, TapPressOutcome::CancelledLive),
+                    "expected CancelledLive from Listening with live session, got {outcome:?}"
+                );
                 if !outcome.primes_engine() {
                     self.primes_invariant_violated = true;
                 }
-                assert_eq!(before_state, DictationState::Listening);
-                assert!(before_live);
                 let rec = self
                     .active_session
                     .as_mut()
@@ -726,14 +915,25 @@ impl DictationModel {
                     Self::signal_name(sig)
                 );
             }
-            TapPressOutcome::QueuedCancel => {
+            (DictationState::Listening, false) => {
+                assert!(
+                    matches!(outcome, TapPressOutcome::QueuedCancel),
+                    "expected QueuedCancel during cold-start gap, got {outcome:?}"
+                );
                 if !outcome.primes_engine() {
                     self.primes_invariant_violated = true;
                 }
-                assert_eq!(before_state, DictationState::Listening);
-                assert!(!before_live);
+                self.expected_pending_terminate = Some(TerminateKind::Cancel);
             }
-            TapPressOutcome::Ignored(observed) => {
+            (state, live) => {
+                let expected = if live {
+                    panic!("invariant broken: live session in {state:?}");
+                } else {
+                    state
+                };
+                let TapPressOutcome::Ignored(observed) = outcome else {
+                    panic!("expected Ignored({expected:?}), got {outcome:?}");
+                };
                 if outcome.primes_engine() {
                     self.primes_invariant_violated = true;
                 }
@@ -753,12 +953,15 @@ impl DictationModel {
         let before_live = self.fsm.has_live_session();
         let outcome = self.fsm.on_press_hold();
         tc.note(&format!("press_hold from {before_state:?} -> {outcome:?}"));
-        match outcome {
-            HoldPressOutcome::ClaimedListening => {
+        match before_state {
+            DictationState::Idle => {
+                assert!(
+                    matches!(outcome, HoldPressOutcome::ClaimedListening),
+                    "expected HoldPressOutcome::ClaimedListening from Idle, got {outcome:?}"
+                );
                 if !outcome.primes_engine() {
                     self.primes_invariant_violated = true;
                 }
-                assert_eq!(before_state, DictationState::Idle);
                 assert_eq!(self.fsm.state(), DictationState::Listening);
                 if self.in_flight_starter.is_some() || self.active_session.is_some() {
                     self.double_session_observed = true;
@@ -767,8 +970,12 @@ impl DictationModel {
                 self.next_id += 1;
                 self.in_flight_starter = Some(id);
                 self.hold_pressed = true;
+                self.expected_pending_terminate = None;
             }
-            HoldPressOutcome::Ignored(observed) => {
+            state => {
+                let HoldPressOutcome::Ignored(observed) = outcome else {
+                    panic!("expected HoldPressOutcome::Ignored({state:?}), got {outcome:?}");
+                };
                 if outcome.primes_engine() {
                     self.primes_invariant_violated = true;
                 }
@@ -791,9 +998,12 @@ impl DictationModel {
             "release_hold from {before_state:?} -> {outcome:?}"
         ));
         self.hold_pressed = false;
-        match outcome {
-            HoldReleaseOutcome::Finalised => {
-                assert!(before_live);
+        match (before_state, before_live) {
+            (DictationState::Listening, true) => {
+                assert!(
+                    matches!(outcome, HoldReleaseOutcome::Finalised),
+                    "expected Finalised with live session, got {outcome:?}"
+                );
                 let rec = self
                     .active_session
                     .as_mut()
@@ -805,11 +1015,18 @@ impl DictationModel {
                     Self::signal_name(sig)
                 );
             }
-            HoldReleaseOutcome::QueuedFinalize => {
-                assert_eq!(before_state, DictationState::Listening);
-                assert!(!before_live);
+            (DictationState::Listening, false) => {
+                assert!(
+                    matches!(outcome, HoldReleaseOutcome::QueuedFinalize),
+                    "expected QueuedFinalize during cold-start gap, got {outcome:?}"
+                );
+                self.expected_pending_terminate = Some(TerminateKind::Finalize);
             }
-            HoldReleaseOutcome::Ignored => {
+            _ => {
+                assert!(
+                    matches!(outcome, HoldReleaseOutcome::Ignored),
+                    "expected HoldReleaseOutcome::Ignored from {before_state:?}, got {outcome:?}"
+                );
                 if self.fsm.state() != before_state || self.fsm.has_live_session() != before_live {
                     self.ignored_mutated_state = true;
                 }
@@ -831,6 +1048,11 @@ impl DictationModel {
         };
         match outcome {
             InstallOutcome::Installed(drained) => {
+                assert_eq!(
+                    drained, self.expected_pending_terminate,
+                    "install_session drained unexpected pending_terminate"
+                );
+                self.expected_pending_terminate = None;
                 if self.active_session.is_some() {
                     self.double_session_observed = true;
                 }
@@ -845,6 +1067,13 @@ impl DictationModel {
                         matched,
                         "drained {kind:?} must emit matching signal, got {}",
                         Self::signal_name(sig)
+                    );
+                } else {
+                    let leaked = Self::drain_signal(&mut rec);
+                    assert!(
+                        leaked.is_none(),
+                        "clean install must not receive stale terminate signal: {}",
+                        Self::signal_name(leaked)
                     );
                 }
                 self.active_session = Some(rec);
@@ -864,13 +1093,17 @@ impl DictationModel {
     #[rule]
     fn duplicate_late_install_is_rejected(&mut self, tc: TestCase) {
         tc.assume(self.fsm.has_live_session() || self.fsm.state() != DictationState::Listening);
+        let before_state = self.fsm.state();
+        let before_live = self.fsm.has_live_session();
         let (session, signals) = Session::test_stub();
         let outcome = self.fsm.install_session(session);
         tc.note(&format!("duplicate_late_install -> {outcome:?}"));
-        assert!(
-            matches!(outcome, InstallOutcome::Rejected(_)),
-            "install outside Listening or with occupied slot must reject: {outcome:?}"
+        assert_eq!(
+            outcome,
+            InstallOutcome::Rejected(before_state),
+            "install outside Listening or with occupied slot must reject with {before_state:?}"
         );
+        assert_eq!(self.fsm.has_live_session(), before_live);
         let mut rejected = LiveSessionRecord {
             id: self.next_id,
             signals,
@@ -906,13 +1139,14 @@ impl DictationModel {
         };
         tc.note(&format!("starter_abort(id={id}) -> {next:?}"));
         self.fsm.abort_starter(next);
+        self.expected_pending_terminate = None;
+        assert_eq!(self.fsm.state(), next);
     }
 
     #[rule(weight = 3)]
     fn watcher_finish_session(&mut self, tc: TestCase) {
         tc.assume(self.fsm.has_live_session() && self.active_session.is_some());
         let go_to_transcribing = tc.draw(gs::booleans());
-        let with_rewrite = tc.draw(gs::booleans());
         let baseline = if self.asr_ready {
             DictationState::Idle
         } else {
@@ -924,20 +1158,39 @@ impl DictationModel {
         self.retired_sessions.push(rec);
 
         if go_to_transcribing {
-            tc.note(&format!(
-                "watcher_finish_speech(transcribing=true, rewrite={with_rewrite})"
-            ));
+            tc.note("watcher_finish_speech(Transcribing)");
             self.fsm.finish_session(DictationState::Transcribing);
-            assert!(!self.fsm.has_live_session());
-            if with_rewrite {
-                self.fsm.set_state(DictationState::Rewriting);
-                assert_eq!(self.fsm.state(), DictationState::Rewriting);
-            }
-            self.fsm.set_state(baseline);
+            assert_eq!(self.fsm.state(), DictationState::Transcribing);
         } else {
             tc.note(&format!("watcher_finish_cancel(next={baseline:?})"));
             self.fsm.finish_session(baseline);
+            assert_eq!(self.fsm.state(), baseline);
         }
+        assert!(!self.fsm.has_live_session());
+    }
+
+    #[rule(weight = 2)]
+    fn enter_rewriting(&mut self, tc: TestCase) {
+        tc.assume(self.fsm.state() == DictationState::Transcribing);
+        tc.note("enter_rewriting");
+        self.fsm.set_state(DictationState::Rewriting);
+        assert_eq!(self.fsm.state(), DictationState::Rewriting);
+    }
+
+    #[rule(weight = 3)]
+    fn complete_post_session(&mut self, tc: TestCase) {
+        tc.assume(matches!(
+            self.fsm.state(),
+            DictationState::Transcribing | DictationState::Rewriting
+        ));
+        let baseline = if self.asr_ready {
+            DictationState::Idle
+        } else {
+            DictationState::ModelLoading
+        };
+        tc.note(&format!("complete_post_session({baseline:?})"));
+        self.fsm.set_state(baseline);
+        assert_eq!(self.fsm.state(), baseline);
     }
 
     #[rule]
@@ -954,28 +1207,35 @@ impl DictationModel {
         };
         tc.note(&format!("worker_panic_recover({next:?})"));
         self.in_flight_starter = None;
+        self.expected_pending_terminate = None;
         if let Some(mut rec) = self.active_session.take() {
             rec.cancelled_or_finalized = true;
             self.retired_sessions.push(rec);
         }
         self.fsm.recover(next);
+        assert_eq!(self.fsm.state(), next);
+        assert!(!self.fsm.has_live_session());
     }
 
-    #[rule]
+    #[rule(weight = 2)]
     fn claim_model_reload_or_defer(&mut self, tc: TestCase) {
-        tc.assume(self.in_flight_starter.is_none() && self.active_session.is_none());
-        let was_idle = self.fsm.state() == DictationState::Idle;
+        let before_state = self.fsm.state();
         let claimed = self.fsm.claim_model_reload_or_defer();
         tc.note(&format!(
-            "claim_model_reload_or_defer(was_idle={was_idle}) -> {claimed}"
+            "claim_model_reload_or_defer(before={before_state:?}) -> {claimed}"
         ));
-        if was_idle {
+        if before_state == DictationState::Idle {
             assert!(claimed);
+            assert!(
+                self.in_flight_starter.is_none() && self.active_session.is_none(),
+                "cannot claim reload at Idle while starter or session exists"
+            );
             assert_eq!(self.fsm.state(), DictationState::ModelLoading);
             self.asr_ready = false;
             self.deferred_reload_expected = false;
         } else {
             assert!(!claimed);
+            assert_eq!(self.fsm.state(), before_state);
             self.deferred_reload_expected = true;
         }
     }
