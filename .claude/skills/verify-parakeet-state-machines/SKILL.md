@@ -9,7 +9,7 @@ Checks the concurrency and lifecycle invariants of `DictationFsm` and `Permissio
 
 ## Covered Code & Sync Commit
 
-- **Sync commit:** `118c6c65622ff34f2392edd11a6c9d4d45451f70`
+- **Sync commit:** `33c465ca1aed5ca456954efcc6e157466a2084eb`
 - **Rust implementation:**
   - `src/dictation_fsm.rs`: `DictationFsm`, `DictationState`, `TapPressOutcome`, `HoldPressOutcome`, `HoldReleaseOutcome`, `InstallOutcome`, `TerminateKind`, `on_press_tap`, `on_press_hold`, `on_release_hold`, `install_session`, `abort_starter`, `finish_session`, `recover`, `claim_model_reload_or_defer`, `take_deferred_reload`
   - `src/permissions.rs`: `PermissionMachine`, `PlatformPermissions`, `PermissionEvent`, `PermissionEffect`, `DashboardScope`, `PermissionAction`, `InputMonitoringRecheckOutcome`, `PermissionMachine::step`, `run_permission_event`, `primary_action`, `input_monitoring_recheck_outcome`, `install`, `application_did_become_active`, `ensure_dictation_ready`, `show_dashboard`, `present_dashboard`, `perform_action`, `handle_input_monitoring_request`, `perform_input_monitoring_recheck`
@@ -34,7 +34,7 @@ To visualize state graphs or inspect shortest counterexample paths on either TLA
 
 ## Scope & Bounds
 
-- **Hegel stateful PBT (`src/state_machine_pbt.rs`):** 256 test cases per state machine (`steps = 28` for `PermissionModel`, `steps = 32` for `DictationModel`). Drives real `PermissionMachine` and `DictationFsm` with `FakePlatformPermissions` and `Session::test_stub()`, without AppKit modals, CoreGraphics prompts, or CoreAudio streams.
+- **Hegel stateful PBT (`src/state_machine_pbt.rs`):** 256 test cases per state machine (`steps = 36` for `PermissionModel`, `steps = 32` for `DictationModel`). Drives real `PermissionMachine` and `DictationFsm` with `FakePlatformPermissions` and `Session::test_stub()`, without AppKit modals, CoreGraphics prompts, or CoreAudio streams.
 - **`everystate` & `everystate conform`:** Exhaustive BFS over bounded models (`Tokens = {1, 2}` for `DictationLifecycle`; `Identities = {1, 2}` and `MaxGen = 2` for `PermissionLifecycle`) plus 16 seeded randomized traces per machine replayed against the real Rust state machines.
 - **Outside scope:** Live macOS TCC daemon persistence, `CGEventTap` secure-input delivery, CoreAudio callbacks, and `NSAlert` visual layout.
 
