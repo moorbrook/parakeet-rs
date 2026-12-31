@@ -4,8 +4,10 @@ EXTENDS Naturals
 \* Models src/permissions.rs (PermissionMachine + PlatformPermissions TCC table)
 \* across install, dashboard clicks, OS consent prompt, delayed 1500ms re-check,
 \* generation superseding (with out-of-order stale timers firing in pendingRechecks),
-\* System Settings open + failure fallback, tccutil reset, app signing identity
-\* changes, and app activate/deactivate transitions.
+\* consumed refresh (refreshCompleted prevents delayed recheck from reopening a
+\* dismissed refreshed dashboard — Finding W), System Settings open + failure
+\* fallback (both direct click and delayed recheck fallback), tccutil reset
+\* clearing tccSuppressed, app signing identity changes, and app activate/deactivate.
 
 Identities == {1, 2}
 MaxGen == 2
@@ -23,12 +25,15 @@ VARIABLES
   recheckGen,
   pendingRechecks,
   activationObserved,
+  refreshCompleted,
+  justReset,
   openSettingsWhilePrompt
 
 vars == <<
   installed, activeId, tccGranted, tccSuppressed, lastGranted,
   dialogVisible, refreshWhenActive, appActive, promptLive,
-  recheckGen, pendingRechecks, activationObserved, openSettingsWhilePrompt
+  recheckGen, pendingRechecks, activationObserved, refreshCompleted,
+  justReset, openSettingsWhilePrompt
 >>
 
 Init ==
@@ -44,6 +49,8 @@ Init ==
   /\ recheckGen = 0
   /\ pendingRechecks = {}
   /\ activationObserved = FALSE
+  /\ refreshCompleted = FALSE
+  /\ justReset = FALSE
   /\ openSettingsWhilePrompt = FALSE
 
 Install ==
@@ -51,10 +58,11 @@ Install ==
   /\ installed' = TRUE
   /\ lastGranted' = tccGranted[activeId]
   /\ dialogVisible' = (~tccGranted[activeId])
+  /\ justReset' = FALSE
   /\ UNCHANGED <<
        activeId, tccGranted, tccSuppressed, refreshWhenActive, appActive,
        promptLive, recheckGen, pendingRechecks, activationObserved,
-       openSettingsWhilePrompt
+       refreshCompleted, openSettingsWhilePrompt
      >>
 
 ShowDashboard ==
@@ -63,10 +71,11 @@ ShowDashboard ==
   /\ ~promptLive
   /\ appActive
   /\ dialogVisible' = TRUE
+  /\ justReset' = FALSE
   /\ UNCHANGED <<
        installed, activeId, tccGranted, tccSuppressed, lastGranted,
        refreshWhenActive, appActive, promptLive, recheckGen, pendingRechecks,
-       activationObserved, openSettingsWhilePrompt
+       activationObserved, refreshCompleted, openSettingsWhilePrompt
      >>
 
 DismissDashboard ==
@@ -74,18 +83,13 @@ DismissDashboard ==
   /\ dialogVisible
   /\ dialogVisible' = FALSE
   /\ lastGranted' = tccGranted[activeId]
+  /\ justReset' = FALSE
   /\ UNCHANGED <<
        installed, activeId, tccGranted, tccSuppressed, refreshWhenActive,
        appActive, promptLive, recheckGen, pendingRechecks, activationObserved,
-       openSettingsWhilePrompt
+       refreshCompleted, openSettingsWhilePrompt
      >>
 
-\* Dismiss dashboard on Grant Input Monitoring click (button offers Grant only
-\* when InputMonitoring is NotGranted):
-\* CGRequestListenEventAccess returns FALSE; arm refresh, bump recheckGen,
-\* add new generation to pendingRechecks (preserving older in-flight timers),
-\* clear activationObserved, and OS either shows prompt (taking focus) or
-\* suppresses it (app stays active).
 ClickGrantPromptAppears ==
   /\ installed
   /\ dialogVisible
@@ -99,8 +103,10 @@ ClickGrantPromptAppears ==
   /\ recheckGen' = recheckGen + 1
   /\ pendingRechecks' = pendingRechecks \cup {recheckGen + 1}
   /\ activationObserved' = FALSE
+  /\ refreshCompleted' = FALSE
   /\ promptLive' = TRUE
   /\ appActive' = FALSE
+  /\ justReset' = FALSE
   /\ UNCHANGED <<installed, activeId, tccGranted, tccSuppressed, openSettingsWhilePrompt>>
 
 ClickGrantPromptSuppressed ==
@@ -116,6 +122,8 @@ ClickGrantPromptSuppressed ==
   /\ recheckGen' = recheckGen + 1
   /\ pendingRechecks' = pendingRechecks \cup {recheckGen + 1}
   /\ activationObserved' = FALSE
+  /\ refreshCompleted' = FALSE
+  /\ justReset' = FALSE
   /\ UNCHANGED <<
        installed, activeId, tccGranted, tccSuppressed, appActive, promptLive,
        openSettingsWhilePrompt
@@ -131,9 +139,10 @@ ClickOpenSettings ==
   /\ refreshWhenActive' = TRUE
   /\ openSettingsWhilePrompt' = (openSettingsWhilePrompt \/ promptLive)
   /\ appActive' = FALSE
+  /\ justReset' = FALSE
   /\ UNCHANGED <<
        installed, activeId, tccGranted, tccSuppressed, promptLive,
-       recheckGen, pendingRechecks, activationObserved
+       recheckGen, pendingRechecks, activationObserved, refreshCompleted
      >>
 
 ClickOpenSettingsFailed ==
@@ -144,9 +153,11 @@ ClickOpenSettingsFailed ==
   /\ lastGranted' = TRUE
   /\ dialogVisible' = TRUE
   /\ refreshWhenActive' = FALSE
+  /\ justReset' = FALSE
   /\ UNCHANGED <<
        installed, activeId, tccGranted, tccSuppressed, appActive, promptLive,
-       recheckGen, pendingRechecks, activationObserved, openSettingsWhilePrompt
+       recheckGen, pendingRechecks, activationObserved, refreshCompleted,
+       openSettingsWhilePrompt
      >>
 
 PromptRespondGrant ==
@@ -154,20 +165,22 @@ PromptRespondGrant ==
   /\ promptLive' = FALSE
   /\ tccGranted' = [tccGranted EXCEPT ![activeId] = TRUE]
   /\ tccSuppressed' = [tccSuppressed EXCEPT ![activeId] = FALSE]
+  /\ justReset' = FALSE
   /\ UNCHANGED <<
        installed, activeId, lastGranted, dialogVisible, refreshWhenActive,
        appActive, recheckGen, pendingRechecks, activationObserved,
-       openSettingsWhilePrompt
+       refreshCompleted, openSettingsWhilePrompt
      >>
 
 PromptRespondDeny ==
   /\ promptLive
   /\ promptLive' = FALSE
   /\ tccSuppressed' = [tccSuppressed EXCEPT ![activeId] = TRUE]
+  /\ justReset' = FALSE
   /\ UNCHANGED <<
        installed, activeId, tccGranted, lastGranted, dialogVisible,
        refreshWhenActive, appActive, recheckGen, pendingRechecks,
-       activationObserved, openSettingsWhilePrompt
+       activationObserved, refreshCompleted, openSettingsWhilePrompt
      >>
 
 UserGrantInSettings ==
@@ -177,10 +190,11 @@ UserGrantInSettings ==
   /\ ~tccGranted[activeId]
   /\ tccGranted' = [tccGranted EXCEPT ![activeId] = TRUE]
   /\ tccSuppressed' = [tccSuppressed EXCEPT ![activeId] = FALSE]
+  /\ justReset' = FALSE
   /\ UNCHANGED <<
        installed, activeId, lastGranted, dialogVisible, refreshWhenActive,
        appActive, promptLive, recheckGen, pendingRechecks, activationObserved,
-       openSettingsWhilePrompt
+       refreshCompleted, openSettingsWhilePrompt
      >>
 
 AppDeactivate ==
@@ -188,10 +202,12 @@ AppDeactivate ==
   /\ appActive
   /\ ~promptLive
   /\ appActive' = FALSE
+  /\ justReset' = FALSE
   /\ UNCHANGED <<
        installed, activeId, tccGranted, tccSuppressed, lastGranted,
        dialogVisible, refreshWhenActive, promptLive, recheckGen,
-       pendingRechecks, activationObserved, openSettingsWhilePrompt
+       pendingRechecks, activationObserved, refreshCompleted,
+       openSettingsWhilePrompt
      >>
 
 AppReactivate ==
@@ -200,42 +216,72 @@ AppReactivate ==
   /\ ~promptLive
   /\ appActive' = TRUE
   /\ activationObserved' = TRUE
+  /\ justReset' = FALSE
   /\ LET revoked == (lastGranted /\ ~tccGranted[activeId])
          shouldPresent == ((refreshWhenActive \/ revoked) /\ ~dialogVisible)
      IN /\ dialogVisible' = IF shouldPresent THEN TRUE ELSE dialogVisible
         /\ refreshWhenActive' = FALSE
         /\ lastGranted' = tccGranted[activeId]
+        /\ refreshCompleted' =
+             IF shouldPresent \/ tccGranted[activeId] THEN TRUE ELSE refreshCompleted
   /\ UNCHANGED <<
        installed, activeId, tccGranted, tccSuppressed, promptLive,
        recheckGen, pendingRechecks, openSettingsWhilePrompt
      >>
 
+\* Current recheck fires:
+\* - Granted: refreshes dashboard ONLY if activation did not already complete refresh (Finding W).
+\* - PromptLive (~appActive \/ activationObserved): pure no-op.
+\* - NeedsSettingsFallback (not granted, active, no activation): opens System Settings.
 RecheckFireCurrent ==
   /\ recheckGen > 0
   /\ recheckGen \in pendingRechecks
   /\ pendingRechecks' = pendingRechecks \ {recheckGen}
+  /\ justReset' = FALSE
   /\ IF tccGranted[activeId]
-     THEN /\ dialogVisible' = TRUE
+     THEN /\ IF refreshCompleted
+             THEN UNCHANGED <<dialogVisible, refreshCompleted>>
+             ELSE /\ dialogVisible' = TRUE
+                  /\ refreshCompleted' = TRUE
           /\ UNCHANGED <<appActive, openSettingsWhilePrompt>>
      ELSE IF ~appActive \/ activationObserved
-          THEN /\ UNCHANGED <<dialogVisible, appActive, openSettingsWhilePrompt>>
+          THEN /\ UNCHANGED <<dialogVisible, appActive, refreshCompleted, openSettingsWhilePrompt>>
           ELSE /\ openSettingsWhilePrompt' = (openSettingsWhilePrompt \/ promptLive)
                /\ appActive' = FALSE
-               /\ UNCHANGED <<dialogVisible>>
+               /\ UNCHANGED <<dialogVisible, refreshCompleted>>
   /\ UNCHANGED <<
        installed, activeId, tccGranted, tccSuppressed, lastGranted,
        refreshWhenActive, promptLive, recheckGen, activationObserved
      >>
 
-\* Superseded delayed timer fires out-of-order: must be a pure no-op.
+\* Delayed recheck triggers NeedsSettingsFallback, both Settings URLs fail to open,
+\* and OpenSettingsFailed clears refreshWhenActive and restores the dashboard.
+RecheckFireCurrentOpenSettingsFailed ==
+  /\ recheckGen > 0
+  /\ recheckGen \in pendingRechecks
+  /\ ~tccGranted[activeId]
+  /\ appActive
+  /\ ~activationObserved
+  /\ pendingRechecks' = pendingRechecks \ {recheckGen}
+  /\ dialogVisible' = TRUE
+  /\ refreshWhenActive' = FALSE
+  /\ openSettingsWhilePrompt' = (openSettingsWhilePrompt \/ promptLive)
+  /\ justReset' = FALSE
+  /\ UNCHANGED <<
+       installed, activeId, tccGranted, tccSuppressed, lastGranted,
+       appActive, promptLive, recheckGen, activationObserved, refreshCompleted
+     >>
+
+\* Superseded delayed timer fires out-of-order: pure no-op.
 RecheckFireStale(g) ==
   /\ g \in pendingRechecks
   /\ g /= recheckGen
   /\ pendingRechecks' = pendingRechecks \ {g}
+  /\ justReset' = FALSE
   /\ UNCHANGED <<
        installed, activeId, tccGranted, tccSuppressed, lastGranted,
        dialogVisible, refreshWhenActive, appActive, promptLive,
-       recheckGen, activationObserved, openSettingsWhilePrompt
+       recheckGen, activationObserved, refreshCompleted, openSettingsWhilePrompt
      >>
 
 TccReset ==
@@ -243,20 +289,22 @@ TccReset ==
   /\ ~promptLive
   /\ tccGranted' = [tccGranted EXCEPT ![activeId] = FALSE]
   /\ tccSuppressed' = [tccSuppressed EXCEPT ![activeId] = FALSE]
+  /\ justReset' = TRUE
   /\ UNCHANGED <<
        installed, activeId, lastGranted, dialogVisible, refreshWhenActive,
        appActive, promptLive, recheckGen, pendingRechecks, activationObserved,
-       openSettingsWhilePrompt
+       refreshCompleted, openSettingsWhilePrompt
      >>
 
 RebuildNewIdentity ==
   /\ installed
   /\ ~promptLive
   /\ activeId' = IF activeId = 1 THEN 2 ELSE 1
+  /\ justReset' = FALSE
   /\ UNCHANGED <<
        installed, tccGranted, tccSuppressed, lastGranted, dialogVisible,
        refreshWhenActive, appActive, promptLive, recheckGen, pendingRechecks,
-       activationObserved, openSettingsWhilePrompt
+       activationObserved, refreshCompleted, openSettingsWhilePrompt
      >>
 
 Done ==
@@ -283,6 +331,7 @@ Next ==
   \/ AppDeactivate
   \/ AppReactivate
   \/ RecheckFireCurrent
+  \/ RecheckFireCurrentOpenSettingsFailed
   \/ \E g \in 1..MaxGen : RecheckFireStale(g)
   \/ TccReset
   \/ RebuildNewIdentity
@@ -293,6 +342,8 @@ Spec == Init /\ [][Next]_vars
 TypeOK ==
   /\ installed \in BOOLEAN
   /\ activeId \in Identities
+  /\ tccGranted \in [Identities -> BOOLEAN]
+  /\ tccSuppressed \in [Identities -> BOOLEAN]
   /\ lastGranted \in BOOLEAN
   /\ dialogVisible \in BOOLEAN
   /\ refreshWhenActive \in BOOLEAN
@@ -301,11 +352,13 @@ TypeOK ==
   /\ recheckGen \in 0..MaxGen
   /\ pendingRechecks \subseteq 1..MaxGen
   /\ activationObserved \in BOOLEAN
+  /\ refreshCompleted \in BOOLEAN
+  /\ justReset \in BOOLEAN
   /\ openSettingsWhilePrompt \in BOOLEAN
 
 NeverOpenSettingsWhilePromptShowing == ~openSettingsWhilePrompt
 PromptTakesFocus == promptLive => ~appActive
 PendingRecheckBounded == \A g \in pendingRechecks : g <= recheckGen
 ResetClearsSuppressedState ==
-  (recheckGen \in pendingRechecks /\ recheckGen > 0 /\ promptLive) => ~tccGranted[activeId]
+  justReset => (~tccGranted[activeId] /\ ~tccSuppressed[activeId])
 ====

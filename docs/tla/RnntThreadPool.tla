@@ -3,7 +3,9 @@ EXTENDS Naturals
 
 \* Models native/ParakeetCoreMLWorker/Sources/ParakeetRnntKernels/kernels.c:
 \* Persistent spin-then-park thread pool with seq_cst generation + parked_count
-\* Dekker handshake and wake_lock/wake_cond barrier.
+\* Dekker handshake and wake_lock/wake_cond barrier, plus parakeet_rnnt_pool_enter
+\* pre-wake incrementing wake_epoch BEFORE checking parked_count and acquiring
+\* wake_lock (matching kernels.c:182-190).
 \*
 \* Checks both safety (no concurrent job clobber, valid done_gen bounds, zero
 \* lost-wakeup deadlock) and liveness (every dispatched job eventually completes
@@ -25,12 +27,13 @@ VARIABLES
   dPc,
   dNextGen,
   dSawParked,
+  pPc,
   dataRaceBug
 
 vars == <<
   generation, wakeEpoch, parkedCount, wakeLockHolder, doneGen,
   wPc, wSeenGen, wSeenWake, wJobGen,
-  dPc, dNextGen, dSawParked, dataRaceBug
+  dPc, dNextGen, dSawParked, pPc, dataRaceBug
 >>
 
 Init ==
@@ -46,6 +49,7 @@ Init ==
   /\ dPc = "Idle"
   /\ dNextGen = 0
   /\ dSawParked = FALSE
+  /\ pPc = "Idle"
   /\ dataRaceBug = FALSE
 
 \* --- Dispatcher (pool_run) ---
@@ -58,19 +62,19 @@ DispatchPublishGen ==
   /\ dPc' = "CheckParked"
   /\ UNCHANGED <<
        wakeEpoch, parkedCount, wakeLockHolder, doneGen,
-       wPc, wSeenGen, wSeenWake, wJobGen, dSawParked, dataRaceBug
+       wPc, wSeenGen, wSeenWake, wJobGen, dSawParked, pPc, dataRaceBug
      >>
 
 DispatchCheckParked ==
   /\ dPc = "CheckParked"
-  /\ IF parkedCount > 0
+  /\ IF parkedCount > 0 \* DISPATCH_BROADCAST_CHECK
      THEN /\ dSawParked' = TRUE
           /\ dPc' = "AcquireWake"
      ELSE /\ dSawParked' = FALSE
           /\ dPc' = "WaitDone"
   /\ UNCHANGED <<
        generation, wakeEpoch, parkedCount, wakeLockHolder, doneGen,
-       wPc, wSeenGen, wSeenWake, wJobGen, dNextGen, dataRaceBug
+       wPc, wSeenGen, wSeenWake, wJobGen, dNextGen, pPc, dataRaceBug
      >>
 
 DispatchAcquireWakeAndBroadcast ==
@@ -81,20 +85,40 @@ DispatchAcquireWakeAndBroadcast ==
   /\ dPc' = "WaitDone"
   /\ UNCHANGED <<
        generation, wakeEpoch, parkedCount, wakeLockHolder, doneGen,
-       wSeenGen, wSeenWake, wJobGen, dNextGen, dSawParked, dataRaceBug
+       wSeenGen, wSeenWake, wJobGen, dNextGen, dSawParked, pPc, dataRaceBug
      >>
 
-\* parakeet_rnnt_pool_enter pre-wake: bumps wake_epoch and broadcasts if parkedCount > 0.
-PoolEnterPreWake ==
+\* --- Session pre-wake (parakeet_rnnt_pool_enter, kernels.c:182-190) ---
+\* Increments wake_epoch WITHOUT holding wake_lock, then checks parked_count
+\* and broadcasts under wake_lock only if parked_count > 0.
+
+PoolEnterBumpEpoch ==
+  /\ pPc = "Idle"
   /\ wakeEpoch < MaxJobs
-  /\ wakeLockHolder = 0
   /\ wakeEpoch' = wakeEpoch + 1
-  /\ wPc' =
-       IF parkedCount > 0
-       THEN [w \in Workers |-> IF wPc[w] = "Sleeping" THEN "LockReacquired" ELSE wPc[w]]
-       ELSE wPc
+  /\ pPc' = "CheckParked"
   /\ UNCHANGED <<
        generation, parkedCount, wakeLockHolder, doneGen,
+       wPc, wSeenGen, wSeenWake, wJobGen, dPc, dNextGen, dSawParked, dataRaceBug
+     >>
+
+PoolEnterCheckParked ==
+  /\ pPc = "CheckParked"
+  /\ IF parkedCount > 0 \* PREWAKE_BROADCAST_CHECK
+     THEN pPc' = "AcquireWake"
+     ELSE pPc' = "Idle"
+  /\ UNCHANGED <<
+       generation, wakeEpoch, parkedCount, wakeLockHolder, doneGen,
+       wPc, wSeenGen, wSeenWake, wJobGen, dPc, dNextGen, dSawParked, dataRaceBug
+     >>
+
+PoolEnterAcquireWakeAndBroadcast ==
+  /\ pPc = "AcquireWake"
+  /\ wakeLockHolder = 0
+  /\ wPc' = [w \in Workers |-> IF wPc[w] = "Sleeping" THEN "LockReacquired" ELSE wPc[w]]
+  /\ pPc' = "Idle"
+  /\ UNCHANGED <<
+       generation, wakeEpoch, parkedCount, wakeLockHolder, doneGen,
        wSeenGen, wSeenWake, wJobGen, dPc, dNextGen, dSawParked, dataRaceBug
      >>
 
@@ -104,7 +128,7 @@ DispatchWaitAllDone ==
   /\ dPc' = "Idle"
   /\ UNCHANGED <<
        generation, wakeEpoch, parkedCount, wakeLockHolder, doneGen,
-       wPc, wSeenGen, wSeenWake, wJobGen, dNextGen, dSawParked, dataRaceBug
+       wPc, wSeenGen, wSeenWake, wJobGen, dNextGen, dSawParked, pPc, dataRaceBug
      >>
 
 \* --- Worker w (pool_worker_main) ---
@@ -118,7 +142,7 @@ WorkerCheckGen(w) ==
           /\ UNCHANGED wJobGen
   /\ UNCHANGED <<
        generation, wakeEpoch, parkedCount, wakeLockHolder, doneGen,
-       wSeenGen, wSeenWake, dPc, dNextGen, dSawParked, dataRaceBug
+       wSeenGen, wSeenWake, dPc, dNextGen, dSawParked, pPc, dataRaceBug
      >>
 
 WorkerAcquireWakeAndIncParked(w) ==
@@ -129,7 +153,7 @@ WorkerAcquireWakeAndIncParked(w) ==
   /\ wPc' = [wPc EXCEPT ![w] = "RecheckInLock"]
   /\ UNCHANGED <<
        generation, wakeEpoch, doneGen, wSeenGen, wSeenWake, wJobGen,
-       dPc, dNextGen, dSawParked, dataRaceBug
+       dPc, dNextGen, dSawParked, pPc, dataRaceBug
      >>
 
 WorkerRecheckInLock(w) ==
@@ -148,7 +172,7 @@ WorkerRecheckInLock(w) ==
           /\ wakeLockHolder' = 0
           /\ wPc' = [wPc EXCEPT ![w] = "Sleeping"]
           /\ UNCHANGED <<parkedCount, wSeenWake, wJobGen>>
-  /\ UNCHANGED <<generation, wakeEpoch, doneGen, wSeenGen, dPc, dNextGen, dSawParked, dataRaceBug>>
+  /\ UNCHANGED <<generation, wakeEpoch, doneGen, wSeenGen, dPc, dNextGen, dSawParked, pPc, dataRaceBug>>
 
 WorkerReacquireAfterWake(w) ==
   /\ wPc[w] = "LockReacquired"
@@ -157,7 +181,7 @@ WorkerReacquireAfterWake(w) ==
   /\ wPc' = [wPc EXCEPT ![w] = "RecheckInLock"]
   /\ UNCHANGED <<
        generation, wakeEpoch, parkedCount, doneGen,
-       wSeenGen, wSeenWake, wJobGen, dPc, dNextGen, dSawParked, dataRaceBug
+       wSeenGen, wSeenWake, wJobGen, dPc, dNextGen, dSawParked, pPc, dataRaceBug
      >>
 
 WorkerFinishWork(w) ==
@@ -168,11 +192,12 @@ WorkerFinishWork(w) ==
   /\ wPc' = [wPc EXCEPT ![w] = "CheckGen"]
   /\ UNCHANGED <<
        generation, wakeEpoch, parkedCount, wakeLockHolder,
-       wSeenWake, wJobGen, dPc, dNextGen, dSawParked
+       wSeenWake, wJobGen, dPc, dNextGen, dSawParked, pPc
      >>
 
 Done ==
   /\ dPc = "Idle"
+  /\ pPc = "Idle"
   /\ generation = MaxJobs
   /\ \A w \in Workers : doneGen[w] = MaxJobs
   /\ UNCHANGED vars
@@ -182,7 +207,9 @@ Next ==
   \/ DispatchCheckParked
   \/ DispatchAcquireWakeAndBroadcast
   \/ DispatchWaitAllDone
-  \/ PoolEnterPreWake
+  \/ PoolEnterBumpEpoch
+  \/ PoolEnterCheckParked
+  \/ PoolEnterAcquireWakeAndBroadcast
   \/ \E w \in Workers :
        \/ WorkerCheckGen(w)
        \/ WorkerAcquireWakeAndIncParked(w)
@@ -195,6 +222,8 @@ Fairness ==
   /\ WF_vars(DispatchCheckParked)
   /\ WF_vars(DispatchAcquireWakeAndBroadcast)
   /\ WF_vars(DispatchWaitAllDone)
+  /\ WF_vars(PoolEnterCheckParked)
+  /\ WF_vars(PoolEnterAcquireWakeAndBroadcast)
   /\ \A w \in Workers :
        /\ WF_vars(WorkerCheckGen(w))
        /\ WF_vars(WorkerAcquireWakeAndIncParked(w))
@@ -209,9 +238,15 @@ TypeOK ==
   /\ wakeEpoch \in 0..MaxJobs
   /\ parkedCount \in 0..2
   /\ wakeLockHolder \in {0} \cup Workers
-  /\ \A w \in Workers : doneGen[w] \in 0..MaxJobs
-  /\ \A w \in Workers : wPc[w] \in {"CheckGen", "AcquireWake", "RecheckInLock", "Sleeping", "LockReacquired", "RunWork"}
+  /\ doneGen \in [Workers -> 0..MaxJobs]
+  /\ wPc \in [Workers -> {"CheckGen", "AcquireWake", "RecheckInLock", "Sleeping", "LockReacquired", "RunWork"}]
+  /\ wSeenGen \in [Workers -> 0..MaxJobs]
+  /\ wSeenWake \in [Workers -> 0..MaxJobs]
+  /\ wJobGen \in [Workers -> 0..MaxJobs]
   /\ dPc \in {"Idle", "CheckParked", "AcquireWake", "WaitDone"}
+  /\ dNextGen \in 0..MaxJobs
+  /\ dSawParked \in BOOLEAN
+  /\ pPc \in {"Idle", "CheckParked", "AcquireWake"}
   /\ dataRaceBug \in BOOLEAN
 
 NoJobDataRace == ~dataRaceBug
@@ -222,7 +257,7 @@ DoneNeverExceedsGeneration ==
 IdleMeansAllWorkersCaughtUp ==
   dPc = "Idle" => \A w \in Workers : doneGen[w] = generation
 
-\* Liveness: every dispatched job eventually returns to Idle (no lost-wakeup hang).
+\* Liveness: every published dispatch generation eventually completes.
 EveryDispatchCompletes ==
   [](dPc /= "Idle" => <>(dPc = "Idle"))
 ====

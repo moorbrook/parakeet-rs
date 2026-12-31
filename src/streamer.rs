@@ -188,16 +188,58 @@ struct EndpointTargetInner {
 pub(crate) struct EndpointTargetSlot {
     inner: Mutex<EndpointTargetInner>,
     ready_cv: Condvar,
+    wait_timeout: Duration,
 }
 
 impl EndpointTargetSlot {
     pub(crate) fn new() -> Self {
+        Self::with_wait_timeout(Duration::from_millis(250))
+    }
+
+    pub(crate) fn with_wait_timeout(wait_timeout: Duration) -> Self {
         Self {
             inner: Mutex::new(EndpointTargetInner {
                 phase: EndpointTargetState::Unstarted,
                 pre_release_element: None,
             }),
             ready_cv: Condvar::new(),
+            wait_timeout,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn phase_name(&self) -> &'static str {
+        match self.inner.lock().phase {
+            EndpointTargetState::Unstarted => "Unstarted",
+            EndpointTargetState::Pinned(_) => "Pinned",
+            EndpointTargetState::Capturing => "Capturing",
+            EndpointTargetState::Ready(_) => "Ready",
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn begin_capturing_for_test(&self) -> bool {
+        let mut inner = self.inner.lock();
+        if matches!(
+            inner.phase,
+            EndpointTargetState::Unstarted | EndpointTargetState::Pinned(_)
+        ) {
+            inner.phase = EndpointTargetState::Capturing;
+            true
+        } else {
+            false
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn finish_capturing_for_test(&self, target: Option<FocusTarget>) -> bool {
+        let mut inner = self.inner.lock();
+        if matches!(inner.phase, EndpointTargetState::Capturing) {
+            inner.phase = EndpointTargetState::Ready(target);
+            self.ready_cv.notify_all();
+            true
+        } else {
+            false
         }
     }
 
@@ -309,9 +351,7 @@ impl EndpointTargetSlot {
                 target
             }
             EndpointTargetState::Capturing => {
-                let _ = self
-                    .ready_cv
-                    .wait_for(&mut inner, Duration::from_millis(250));
+                let _ = self.ready_cv.wait_for(&mut inner, self.wait_timeout);
                 match &inner.phase {
                     EndpointTargetState::Ready(target) => target.clone(),
                     _ => None,
@@ -1278,23 +1318,23 @@ pub(crate) enum DecoderStatus {
 
 /// What the background decoder produced for a whole held recording.
 #[derive(Default)]
-struct WindowSummary {
-    words: Vec<Word>,
-    windows: usize,
-    seams: Vec<SeamOutcome>,
-    status: DecoderStatus,
-    tail_queue_wait: Duration,
-    tail_decode: Duration,
+pub(crate) struct WindowSummary {
+    pub(crate) words: Vec<Word>,
+    pub(crate) windows: usize,
+    pub(crate) seams: Vec<SeamOutcome>,
+    pub(crate) status: DecoderStatus,
+    pub(crate) tail_queue_wait: Duration,
+    pub(crate) tail_decode: Duration,
 }
 
-struct WindowDecoder {
+pub(crate) struct WindowDecoder {
     job_tx: Option<Sender<WindowJob>>,
     cancel: Arc<AtomicBool>,
     join: JoinHandle<WindowSummary>,
 }
 
 impl WindowDecoder {
-    fn spawn(asr: Arc<Asr>, cancel: Arc<AtomicBool>) -> Result<Self> {
+    pub(crate) fn spawn(asr: Arc<Asr>, cancel: Arc<AtomicBool>) -> Result<Self> {
         let (job_tx, job_rx) = channel::<WindowJob>();
         let cancel_worker = Arc::clone(&cancel);
         let join = std::thread::Builder::new()
@@ -1353,7 +1393,7 @@ impl WindowDecoder {
         })
     }
 
-    fn submit(
+    pub(crate) fn submit(
         &self,
         samples: Vec<f32>,
         start_s: f32,
@@ -1372,13 +1412,13 @@ impl WindowDecoder {
     }
 
     /// Skip any remaining queued windows and wait for the worker thread to exit.
-    fn cancel_and_finish(self) {
+    pub(crate) fn cancel_and_finish(self) {
         self.cancel.store(true, Ordering::Release);
         let _ = self.finish();
     }
 
     /// Close the queue and wait for every submitted window.
-    fn finish(mut self) -> WindowSummary {
+    pub(crate) fn finish(mut self) -> WindowSummary {
         self.job_tx = None;
         self.join.join().unwrap_or_else(|_| WindowSummary {
             status: DecoderStatus::Errored("Hold window decoder panicked".to_string()),
@@ -1688,189 +1728,6 @@ fn finish(capture: AudioCapture, outcome: Outcome) -> Outcome {
 pub(crate) enum TestSessionSignal {
     Cancel,
     Finalize,
-}
-
-/// Pure, hardware-free model of the VAD + Speculative ASR + Hold WindowDecoder
-/// session pipeline used to verify `docs/tla/StreamerLifecycle.tla` via
-/// `everystate conform`.
-#[cfg(test)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum StreamerPhase {
-    AwaitingSpeech,
-    Speaking,
-    SpeculativeReady,
-    DoneSpeech,
-    DoneCancelled,
-    DoneSecure,
-    DoneNoSpeech,
-}
-
-#[cfg(test)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum TargetSlotPhase {
-    Unstarted,
-    Capturing,
-    Ready,
-}
-
-#[cfg(test)]
-pub(crate) struct StreamerPipelineModel {
-    pub phase: StreamerPhase,
-    pub saw_speech: bool,
-    pub has_early: bool,
-    pub candidate_degraded: bool,
-    pub decoder_status: DecoderStatus,
-    pub target_slot: TargetSlotPhase,
-    pub committed_stale_early: bool,
-    pub decoded_after_abandon: bool,
-}
-
-#[cfg(test)]
-impl StreamerPipelineModel {
-    pub(crate) fn new() -> Self {
-        Self {
-            phase: StreamerPhase::AwaitingSpeech,
-            saw_speech: false,
-            has_early: false,
-            candidate_degraded: false,
-            decoder_status: DecoderStatus::Active,
-            target_slot: TargetSlotPhase::Unstarted,
-            committed_stale_early: false,
-            decoded_after_abandon: false,
-        }
-    }
-
-    pub(crate) fn confirm_speech(&mut self) {
-        if matches!(
-            self.phase,
-            StreamerPhase::AwaitingSpeech
-                | StreamerPhase::Speaking
-                | StreamerPhase::SpeculativeReady
-        ) {
-            self.saw_speech = true;
-            self.has_early = false;
-            self.phase = StreamerPhase::Speaking;
-        }
-    }
-
-    pub(crate) fn speculative_decode_ok(&mut self) {
-        if self.phase == StreamerPhase::Speaking && self.saw_speech && !self.candidate_degraded {
-            self.has_early = true;
-            self.phase = StreamerPhase::SpeculativeReady;
-        }
-    }
-
-    pub(crate) fn positive_frame_invalidates(&mut self) {
-        if self.phase == StreamerPhase::SpeculativeReady {
-            self.has_early = false;
-            self.phase = StreamerPhase::Speaking;
-        }
-    }
-
-    pub(crate) fn degrade_candidate_vad(&mut self) {
-        if matches!(
-            self.phase,
-            StreamerPhase::AwaitingSpeech
-                | StreamerPhase::Speaking
-                | StreamerPhase::SpeculativeReady
-        ) {
-            self.candidate_degraded = true;
-            self.has_early = false;
-            if self.phase == StreamerPhase::SpeculativeReady {
-                self.phase = StreamerPhase::Speaking;
-            }
-        }
-    }
-
-    pub(crate) fn signal_cancel(&mut self) {
-        if matches!(
-            self.phase,
-            StreamerPhase::AwaitingSpeech
-                | StreamerPhase::Speaking
-                | StreamerPhase::SpeculativeReady
-        ) {
-            self.has_early = false;
-            if self.decoder_status == DecoderStatus::Active {
-                self.decoder_status = DecoderStatus::Cancelled;
-            }
-            self.phase = StreamerPhase::DoneCancelled;
-        }
-    }
-
-    pub(crate) fn secure_interrupt(&mut self) {
-        if matches!(
-            self.phase,
-            StreamerPhase::AwaitingSpeech
-                | StreamerPhase::Speaking
-                | StreamerPhase::SpeculativeReady
-        ) {
-            self.has_early = false;
-            if self.decoder_status == DecoderStatus::Active {
-                self.decoder_status = DecoderStatus::Cancelled;
-            }
-            self.phase = StreamerPhase::DoneSecure;
-        }
-    }
-
-    pub(crate) fn trigger_finalize(&mut self) {
-        if matches!(
-            self.phase,
-            StreamerPhase::AwaitingSpeech
-                | StreamerPhase::Speaking
-                | StreamerPhase::SpeculativeReady
-        ) {
-            if self.target_slot == TargetSlotPhase::Unstarted {
-                self.target_slot = TargetSlotPhase::Capturing;
-            }
-            self.has_early = false;
-            self.target_slot = TargetSlotPhase::Ready;
-            self.phase = StreamerPhase::DoneSpeech;
-        }
-    }
-
-    pub(crate) fn commit_vad_endpoint(&mut self) {
-        if matches!(
-            self.phase,
-            StreamerPhase::Speaking | StreamerPhase::SpeculativeReady
-        ) && self.saw_speech
-        {
-            if self.has_early && self.candidate_degraded {
-                self.committed_stale_early = true;
-            }
-            self.target_slot = TargetSlotPhase::Ready;
-            self.phase = StreamerPhase::DoneSpeech;
-        }
-    }
-
-    pub(crate) fn no_speech_timeout(&mut self) {
-        if self.phase == StreamerPhase::AwaitingSpeech && !self.saw_speech {
-            self.phase = StreamerPhase::DoneNoSpeech;
-        }
-    }
-
-    pub(crate) fn hold_seam_disputed(&mut self) {
-        if matches!(
-            self.phase,
-            StreamerPhase::AwaitingSpeech
-                | StreamerPhase::Speaking
-                | StreamerPhase::SpeculativeReady
-        ) && self.decoder_status == DecoderStatus::Active
-        {
-            self.decoder_status = DecoderStatus::AbandonedOnSeam;
-        }
-    }
-
-    pub(crate) fn hold_window_err(&mut self) {
-        if matches!(
-            self.phase,
-            StreamerPhase::AwaitingSpeech
-                | StreamerPhase::Speaking
-                | StreamerPhase::SpeculativeReady
-        ) && self.decoder_status == DecoderStatus::Active
-        {
-            self.decoder_status = DecoderStatus::Errored("window error".into());
-        }
-    }
 }
 
 #[cfg(test)]

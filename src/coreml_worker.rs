@@ -619,34 +619,13 @@ impl CoreMlWorkerBackend {
                 .process
                 .into_inner();
         }
-        let (text, decode_seconds, stages, token_spans) =
-            process.transaction(self.config.request_timeout, |process, deadline| {
-                process
-                    .write_request_cancellable(
-                        &model_samples,
-                        TARGET_SAMPLE_RATE,
-                        sample_count,
-                        deadline,
-                        cancel,
-                    )
-                    .context("sending audio to Core ML worker")?;
-                let response = process
-                    .read_response_cancellable(deadline, cancel)
-                    .context("reading Core ML worker result")?;
-                // Validate protocol success AND mandatory fields (`text`,
-                // `decode_seconds`) INSIDE the transaction so protocol errors
-                // transition the worker to `Terminated`, killing and reaping it
-                // immediately instead of leaving it `Ready`.
-                response.require_success("result")?;
-                let decode_seconds = response
-                    .decode_seconds
-                    .ok_or_else(|| anyhow!("Core ML result omitted decode_seconds"))?
-                    + response.resample_seconds.unwrap_or(0.0);
-                let text = response
-                    .text
-                    .ok_or_else(|| anyhow!("Core ML result omitted text"))?;
-                Ok((text, decode_seconds, response.stages, response.token_spans))
-            })?;
+        let (text, decode_seconds, stages, token_spans) = process.decode_transaction(
+            &model_samples,
+            TARGET_SAMPLE_RATE,
+            sample_count,
+            self.config.request_timeout,
+            cancel,
+        )?;
         *self.last_stages.lock() = stages;
         drop(process);
 
@@ -806,6 +785,15 @@ impl WorkerProcess {
     /// Construct `WorkerProcess` FIRST so `Drop` guarantees the child is
     /// killed and reaped if fallible nonblocking pipe configuration fails.
     pub(crate) fn new(child: Child, stdin: ChildStdin, stdout: ChildStdout) -> Result<Self> {
+        Self::new_with_nonblocking_fn(child, stdin, stdout, set_nonblocking)
+    }
+
+    pub(crate) fn new_with_nonblocking_fn(
+        child: Child,
+        stdin: ChildStdin,
+        stdout: ChildStdout,
+        configure_nonblocking: impl Fn(RawFd) -> io::Result<()>,
+    ) -> Result<Self> {
         let pid = child.id();
         let process = Self {
             pid,
@@ -816,10 +804,55 @@ impl WorkerProcess {
             }),
         };
         if let WorkerState::AwaitingReady(live) = &process.state {
-            set_nonblocking(live.stdin.as_raw_fd())?;
-            set_nonblocking(live.stdout.as_raw_fd())?;
+            configure_nonblocking(live.stdin.as_raw_fd())?;
+            configure_nonblocking(live.stdout.as_raw_fd())?;
         }
         Ok(process)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_open_pipes(&self) -> bool {
+        matches!(
+            self.state,
+            WorkerState::AwaitingReady(_) | WorkerState::Ready(_)
+        )
+    }
+
+    /// Production framed audio-decode transaction: writes `PRKT` request, reads
+    /// JSON response, and validates protocol `ok` plus mandatory `text` and
+    /// `decode_seconds` fields INSIDE `transaction` so any failure terminates
+    /// and reaps the worker immediately.
+    #[allow(clippy::type_complexity)]
+    pub(crate) fn decode_transaction(
+        &mut self,
+        model_samples: &[f32],
+        sample_rate: u32,
+        sample_count: u32,
+        timeout: Duration,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<(
+        String,
+        f64,
+        Option<StageReport>,
+        Option<Vec<WireTokenSpan>>,
+    )> {
+        self.transaction(timeout, |process, deadline| {
+            process
+                .write_request_cancellable(model_samples, sample_rate, sample_count, deadline, cancel)
+                .context("sending audio to Core ML worker")?;
+            let response = process
+                .read_response_cancellable(deadline, cancel)
+                .context("reading Core ML worker result")?;
+            response.require_success("result")?;
+            let decode_seconds = response
+                .decode_seconds
+                .ok_or_else(|| anyhow!("Core ML result omitted decode_seconds"))?
+                + response.resample_seconds.unwrap_or(0.0);
+            let text = response
+                .text
+                .ok_or_else(|| anyhow!("Core ML result omitted text"))?;
+            Ok((text, decode_seconds, response.stages, response.token_spans))
+        })
     }
 
     pub(crate) fn phase(&self) -> WorkerPhase {
@@ -1012,7 +1045,7 @@ impl WorkerProcess {
     }
 
     /// Send the `PRKV` control frame and read the worker's verdict on it.
-    fn set_vocabulary(
+    pub(crate) fn set_vocabulary(
         &mut self,
         terms: &[String],
         score: f32,
@@ -1072,71 +1105,6 @@ impl WorkerProcess {
         let mut payload = vec![0_u8; length];
         read_before(stdout, &mut payload, deadline, cancel)?;
         serde_json::from_slice(&payload).context("decoding Core ML worker response")
-    }
-}
-
-/// Pure, process-free mirror of [`WorkerProcess`]'s lifecycle transitions used
-/// by `state_machine_pbt` to verify every reachable transition against
-/// `docs/tla/WorkerIpcLifecycle.tla` via `everystate conform`.
-#[cfg(test)]
-pub(crate) struct WorkerLifecycleModel {
-    pub phase: WorkerPhase,
-    pub child_alive: bool,
-    pub pipes_open: bool,
-    pub reaped: bool,
-    pub desynced: bool,
-}
-
-#[cfg(test)]
-impl WorkerLifecycleModel {
-    pub(crate) fn spawn() -> Self {
-        Self {
-            phase: WorkerPhase::AwaitingReady,
-            child_alive: true,
-            pipes_open: true,
-            reaped: false,
-            desynced: false,
-        }
-    }
-
-    pub(crate) fn ready_ok(&mut self) -> bool {
-        if self.phase != WorkerPhase::AwaitingReady {
-            return false;
-        }
-        self.phase = WorkerPhase::Ready;
-        true
-    }
-
-    pub(crate) fn transaction_failed(&mut self, framing_desync: bool) -> bool {
-        if !matches!(self.phase, WorkerPhase::AwaitingReady | WorkerPhase::Ready) {
-            return false;
-        }
-        if framing_desync {
-            self.desynced = true;
-        }
-        self.terminate();
-        true
-    }
-
-    pub(crate) fn request_shutdown(&mut self) -> bool {
-        if !matches!(self.phase, WorkerPhase::AwaitingReady | WorkerPhase::Ready) {
-            return false;
-        }
-        self.pipes_open = false;
-        self.child_alive = false;
-        self.phase = WorkerPhase::ShuttingDown;
-        true
-    }
-
-    pub(crate) fn drop_reap(&mut self) {
-        self.terminate();
-    }
-
-    fn terminate(&mut self) {
-        self.pipes_open = false;
-        self.child_alive = false;
-        self.reaped = true;
-        self.phase = WorkerPhase::Terminated;
     }
 }
 
@@ -1296,7 +1264,7 @@ struct WorkerResponse {
 /// `convertToSnakeCase` field names are pinned here rather than in the module
 /// the merge logic lives in.
 #[derive(Clone, Debug, Deserialize)]
-struct WireTokenSpan {
+pub(crate) struct WireTokenSpan {
     text: String,
     start_s: f64,
     end_s: f64,

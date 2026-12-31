@@ -3,10 +3,11 @@ EXTENDS Naturals
 
 \* Models src/coreml_worker.rs (WorkerProcess / WorkerState) + Worker.swift framed IPC:
 \* - Phases: AwaitingReady -> Ready -> ShuttingDown | Terminated, plus Respawn after Terminated.
-\* - No PRKV/PRKT/VAD request before Ready, and no I/O once ShuttingDown or Terminated.
-\* - Any transaction I/O error, timeout, or protocol `ok: false` response (framing desync)
-\*   transitions immediately to Terminated with child killed, pipes closed, and process reaped.
-\* - RequestShutdown closes pipes and kills the child without blocking; DropReap reaps it.
+\* - WorkerProcess establishes ownership BEFORE set_nonblocking so PipeSetupErr reaps immediately.
+\* - Mandatory decode fields (text, decode_seconds) are validated INSIDE transaction; any
+\*   framing error, missing mandatory field, ok:false response, timeout, I/O error, or
+\*   cancellation transitions immediately to Terminated with child killed, pipes closed, reaped.
+\* - RequestShutdown closes pipes and kills child without blocking; DropReap reaps it.
 
 MaxRespawns == 2
 
@@ -17,9 +18,9 @@ VARIABLES
   reaped,
   desynced,
   respawns,
-  ioWhileDeadBug
+  lastIoPhase
 
-vars == <<phase, childAlive, pipesOpen, reaped, desynced, respawns, ioWhileDeadBug>>
+vars == <<phase, childAlive, pipesOpen, reaped, desynced, respawns, lastIoPhase>>
 
 Init ==
   /\ phase = "AwaitingReady"
@@ -28,12 +29,23 @@ Init ==
   /\ reaped = FALSE
   /\ desynced = FALSE
   /\ respawns = 0
-  /\ ioWhileDeadBug = FALSE
+  /\ lastIoPhase = "none"
+
+\* Fallible pipe setup (fcntl O_NONBLOCK) fails after WorkerProcess construction:
+\* Drop kills & reaps the child immediately.
+PipeSetupErr ==
+  /\ phase = "AwaitingReady"
+  /\ phase' = "Terminated"
+  /\ childAlive' = FALSE
+  /\ pipesOpen' = FALSE
+  /\ reaped' = TRUE
+  /\ UNCHANGED <<desynced, respawns, lastIoPhase>>
 
 ReadyOk ==
   /\ phase = "AwaitingReady"
   /\ phase' = "Ready"
-  /\ UNCHANGED <<childAlive, pipesOpen, reaped, desynced, respawns, ioWhileDeadBug>>
+  /\ lastIoPhase' = "AwaitingReady"
+  /\ UNCHANGED <<childAlive, pipesOpen, reaped, desynced, respawns>>
 
 ReadyErr ==
   /\ phase = "AwaitingReady"
@@ -41,18 +53,22 @@ ReadyErr ==
   /\ childAlive' = FALSE
   /\ pipesOpen' = FALSE
   /\ reaped' = TRUE
-  /\ UNCHANGED <<desynced, respawns, ioWhileDeadBug>>
+  /\ lastIoPhase' = "AwaitingReady"
+  /\ UNCHANGED <<desynced, respawns>>
 
 VocabOk ==
   /\ phase = "Ready"
   /\ ~desynced
-  /\ UNCHANGED vars
+  /\ lastIoPhase' = "Ready"
+  /\ UNCHANGED <<phase, childAlive, pipesOpen, reaped, desynced, respawns>>
 
 DecodeOk ==
   /\ phase = "Ready"
   /\ ~desynced
-  /\ UNCHANGED vars
+  /\ lastIoPhase' = "Ready"
+  /\ UNCHANGED <<phase, childAlive, pipesOpen, reaped, desynced, respawns>>
 
+\* Framing error, ok:false, or missing mandatory text/decode_seconds inside transaction.
 TransactionProtocolErr ==
   /\ phase = "Ready"
   /\ phase' = "Terminated"
@@ -60,22 +76,25 @@ TransactionProtocolErr ==
   /\ pipesOpen' = FALSE
   /\ reaped' = TRUE
   /\ desynced' = TRUE
-  /\ UNCHANGED <<respawns, ioWhileDeadBug>>
+  /\ lastIoPhase' = "Ready"
+  /\ UNCHANGED respawns
 
+\* Pipe I/O error, request deadline timeout, or cooperative cancel_flag interruption.
 TransactionTimeoutOrIoErr ==
   /\ phase = "Ready"
   /\ phase' = "Terminated"
   /\ childAlive' = FALSE
   /\ pipesOpen' = FALSE
   /\ reaped' = TRUE
-  /\ UNCHANGED <<desynced, respawns, ioWhileDeadBug>>
+  /\ lastIoPhase' = "Ready"
+  /\ UNCHANGED <<desynced, respawns>>
 
 RequestShutdown ==
   /\ phase \in {"AwaitingReady", "Ready"}
   /\ phase' = "ShuttingDown"
   /\ childAlive' = FALSE
   /\ pipesOpen' = FALSE
-  /\ UNCHANGED <<reaped, desynced, respawns, ioWhileDeadBug>>
+  /\ UNCHANGED <<reaped, desynced, respawns, lastIoPhase>>
 
 DropReap ==
   /\ phase \in {"AwaitingReady", "Ready", "ShuttingDown"}
@@ -83,7 +102,7 @@ DropReap ==
   /\ childAlive' = FALSE
   /\ pipesOpen' = FALSE
   /\ reaped' = TRUE
-  /\ UNCHANGED <<desynced, respawns, ioWhileDeadBug>>
+  /\ UNCHANGED <<desynced, respawns, lastIoPhase>>
 
 Respawn ==
   /\ phase = "Terminated"
@@ -94,7 +113,7 @@ Respawn ==
   /\ reaped' = FALSE
   /\ desynced' = FALSE
   /\ respawns' = respawns + 1
-  /\ UNCHANGED ioWhileDeadBug
+  /\ UNCHANGED lastIoPhase
 
 Done ==
   /\ phase = "Terminated"
@@ -104,6 +123,7 @@ Done ==
   /\ UNCHANGED vars
 
 Next ==
+  \/ PipeSetupErr
   \/ ReadyOk
   \/ ReadyErr
   \/ VocabOk
@@ -124,7 +144,7 @@ TypeOK ==
   /\ reaped \in BOOLEAN
   /\ desynced \in BOOLEAN
   /\ respawns \in 0..MaxRespawns
-  /\ ioWhileDeadBug \in BOOLEAN
+  /\ lastIoPhase \in {"none", "AwaitingReady", "Ready", "ShuttingDown", "Terminated"}
 
 LiveMeansOpenPipes ==
   (phase \in {"AwaitingReady", "Ready"}) <=> (childAlive /\ pipesOpen /\ ~reaped)
@@ -138,6 +158,6 @@ TerminatedIsReaped ==
 DesyncedNeverStaysReady ==
   desynced => phase = "Terminated"
 
-NoIoWhileDead ==
-  ~ioWhileDeadBug
+IoOnlyWhenLive ==
+  lastIoPhase \in {"none", "AwaitingReady", "Ready"}
 ====

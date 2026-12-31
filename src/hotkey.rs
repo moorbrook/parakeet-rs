@@ -183,11 +183,6 @@ impl HotkeyLatchFsm {
         }
     }
 
-    #[cfg(test)]
-    pub(crate) fn rebind(&mut self, binding: Binding) {
-        self.binding = binding;
-    }
-
     pub(crate) fn rebind_with_mode(&mut self, binding: Binding, trigger_mode: TriggerMode) {
         self.binding = binding;
         self.trigger_mode = trigger_mode;
@@ -264,8 +259,18 @@ impl HotkeyLatchFsm {
     }
 
     #[cfg(test)]
-    pub(crate) fn clear_held(&mut self) {
-        self.held = HeldTrigger::Idle;
+    pub(crate) fn active_capslock_gen(&self) -> Option<u64> {
+        self.active_capslock_gen
+    }
+
+    #[cfg(test)]
+    pub(crate) fn bound_session_gen(&self) -> Option<u64> {
+        match self.held {
+            HeldTrigger::Chord { session_gen, .. } | HeldTrigger::Eject { session_gen, .. } => {
+                session_gen
+            }
+            HeldTrigger::Idle => None,
+        }
     }
 
     #[cfg(test)]

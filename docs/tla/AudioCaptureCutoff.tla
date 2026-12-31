@@ -1,94 +1,109 @@
 ---- MODULE AudioCaptureCutoff ----
 EXTENDS Integers
 
-\* Models src/audio.rs CaptureCutoffHandle (single AtomicU64 packing CUTOFF_FROZEN_BIT | accepted)
-\* across concurrent CoreAudio callback `forward_samples`, Hold release `freeze_now`, and `stop()`:
-\* - `forward_samples` checks `try_accept` under `buffer.lock()` before extending `buffer` and `tap`.
-\* - `freeze_now` atomically sets FROZEN_BIT via `fetch_or` and returns the exact accepted count.
-\* - `stop()` drops the stream first, truncates to `cutoff` if frozen (skipping resampler flush),
-\*   or flushes once if unfrozen.
+\* Models src/audio.rs CaptureCutoffHandle (single AtomicU64 packing
+\* CUTOFF_FROZEN_BIT | CUTOFF_IN_CALLBACK_BIT | accepted) across concurrent
+\* CoreAudio callback `forward_samples`, Hold release `freeze_now`, and
+\* `drain_stopped_sinks`:
+\* - `forward_samples` checks `try_enter_callback()` BEFORE pushing into the
+\*   resampler so post-freeze audio can never enter or contaminate filter state.
+\* - A pre-release callback that entered before `freeze_now()` finishes cleanly
+\*   via `finish_callback(n)`, updating accepted while preserving FROZEN_BIT.
+\* - `drain_stopped_sinks` runs once the stream is stopped (~cbInFlight),
+\*   truncates `buffer` to `cutoff` if frozen, and ALWAYS flushes the clean
+\*   pre-release resampler tail into `buffer` only (never `tap`).
 
 MaxChunks == 4
+FlushTail == 1
 
 VARIABLES
   frozen,
+  cbInFlight,
   accepted,
   cutoff,
   bufferLen,
   tapLen,
-  cbInLock,
-  cbPendingChunk,
+  resamplerHasAudio,
+  postReleaseMutatedResampler,
   streamStopped,
-  stoppedFrozen,
   flushed
 
 vars == <<
-  frozen, accepted, cutoff, bufferLen, tapLen, cbInLock,
-  cbPendingChunk, streamStopped, stoppedFrozen, flushed
+  frozen, cbInFlight, accepted, cutoff, bufferLen, tapLen,
+  resamplerHasAudio, postReleaseMutatedResampler, streamStopped, flushed
 >>
 
 Init ==
   /\ frozen = FALSE
+  /\ cbInFlight = FALSE
   /\ accepted = 0
   /\ cutoff = -1
   /\ bufferLen = 0
   /\ tapLen = 0
-  /\ cbInLock = FALSE
-  /\ cbPendingChunk = 0
+  /\ resamplerHasAudio = FALSE
+  /\ postReleaseMutatedResampler = FALSE
   /\ streamStopped = FALSE
-  /\ stoppedFrozen = FALSE
   /\ flushed = FALSE
 
-\* CoreAudio callback enters forward_samples, acquires buffer.lock(), and runs try_accept(1).
-CallbackTryAccept ==
+\* CoreAudio callback runs try_enter_callback() under resampler.lock() BEFORE
+\* resampler.push(&mono). If frozen, rejects immediately without touching filter.
+CallbackEnter ==
   /\ ~streamStopped
-  /\ ~cbInLock
+  /\ ~cbInFlight
   /\ accepted < MaxChunks
   /\ IF frozen
      THEN UNCHANGED vars
-     ELSE /\ accepted' = accepted + 1
-          /\ cbInLock' = TRUE
-          /\ cbPendingChunk' = 1
-          /\ UNCHANGED <<frozen, cutoff, bufferLen, tapLen, streamStopped, stoppedFrozen, flushed>>
+     ELSE /\ cbInFlight' = TRUE
+          /\ resamplerHasAudio' = TRUE
+          /\ postReleaseMutatedResampler' = (postReleaseMutatedResampler \/ frozen)
+          /\ UNCHANGED <<frozen, accepted, cutoff, bufferLen, tapLen, streamStopped, flushed>>
 
-\* Callback appends accepted chunk to buffer and sends the same chunk to tap.
-CallbackCommitChunk ==
-  /\ cbInLock
-  /\ bufferLen' = bufferLen + cbPendingChunk
-  /\ tapLen' = tapLen + cbPendingChunk
-  /\ cbInLock' = FALSE
-  /\ cbPendingChunk' = 0
-  /\ UNCHANGED <<frozen, accepted, cutoff, streamStopped, stoppedFrozen, flushed>>
+\* Accepted pre-release callback appends resampled chunk to buffer and tap,
+\* then runs finish_callback(1) preserving any concurrent FROZEN_BIT.
+CallbackFinish ==
+  /\ cbInFlight
+  /\ accepted' = accepted + 1
+  /\ cutoff' = IF frozen THEN accepted + 1 ELSE cutoff
+  /\ bufferLen' = bufferLen + 1
+  /\ tapLen' = tapLen + 1
+  /\ cbInFlight' = FALSE
+  /\ UNCHANGED <<frozen, resamplerHasAudio, postReleaseMutatedResampler, streamStopped, flushed>>
 
-\* Hold release / Cancel calls wait-free `freeze_now()` at ANY interleaving (even mid-callback!).
+\* Hold release / Cancel calls wait-free `freeze_now()` at ANY interleaving
+\* (including while a pre-release callback is in-flight inside resampler.push).
 FreezeNow ==
   /\ IF frozen
      THEN UNCHANGED vars
      ELSE /\ frozen' = TRUE
           /\ cutoff' = accepted
-          /\ UNCHANGED <<accepted, bufferLen, tapLen, cbInLock, cbPendingChunk, streamStopped, stoppedFrozen, flushed>>
+          /\ UNCHANGED <<
+               cbInFlight, accepted, bufferLen, tapLen,
+               resamplerHasAudio, postReleaseMutatedResampler, streamStopped, flushed
+             >>
 
-\* Capture thread receives Cmd::Stop, drops stream (waits for any active callback to finish),
-\* then truncates to cutoff (if frozen) or flushes resampler tail (if unfrozen).
+\* Capture thread stops the Core Audio stream (guaranteeing ~cbInFlight), then
+\* calls drain_stopped_sinks: truncates buffer to cutoff if frozen and flushes
+\* the clean pre-release resampler tail into buffer only.
 StopCapture ==
   /\ ~streamStopped
-  /\ ~cbInLock
+  /\ ~cbInFlight
   /\ streamStopped' = TRUE
-  /\ stoppedFrozen' = frozen
-  /\ IF frozen
-     THEN /\ bufferLen' = IF bufferLen > cutoff THEN cutoff ELSE bufferLen
-          /\ flushed' = FALSE
-     ELSE /\ flushed' = TRUE
-          /\ UNCHANGED bufferLen
-  /\ UNCHANGED <<frozen, accepted, cutoff, tapLen, cbInLock, cbPendingChunk>>
+  /\ flushed' = TRUE
+  /\ LET base == IF frozen /\ bufferLen > cutoff THEN cutoff ELSE bufferLen
+         tail == IF resamplerHasAudio THEN FlushTail ELSE 0
+     IN bufferLen' = base + tail
+  /\ UNCHANGED <<
+       frozen, cbInFlight, accepted, cutoff, tapLen,
+       resamplerHasAudio, postReleaseMutatedResampler
+     >>
 
 Done ==
   /\ streamStopped
   /\ UNCHANGED vars
 
 Next ==
-  \/ CallbackTryAccept
-  \/ CallbackCommitChunk
+  \/ CallbackEnter
+  \/ CallbackFinish
   \/ FreezeNow
   \/ StopCapture
   \/ Done
@@ -97,28 +112,29 @@ Spec == Init /\ [][Next]_vars
 
 TypeOK ==
   /\ frozen \in BOOLEAN
+  /\ cbInFlight \in BOOLEAN
   /\ accepted \in 0..MaxChunks
   /\ cutoff \in (-1)..MaxChunks
-  /\ bufferLen \in 0..MaxChunks
+  /\ bufferLen \in 0..(MaxChunks + FlushTail)
   /\ tapLen \in 0..MaxChunks
-  /\ cbInLock \in BOOLEAN
-  /\ cbPendingChunk \in {0, 1}
+  /\ resamplerHasAudio \in BOOLEAN
+  /\ postReleaseMutatedResampler \in BOOLEAN
   /\ streamStopped \in BOOLEAN
-  /\ stoppedFrozen \in BOOLEAN
   /\ flushed \in BOOLEAN
 
-BufferAndTapMatch ==
-  bufferLen = tapLen
+PreStopBufferAndTapMatch ==
+  ~streamStopped => (bufferLen = tapLen /\ bufferLen = accepted)
 
-FrozenImpliesCutoffExact ==
-  frozen => (cutoff = accepted /\ bufferLen <= cutoff /\ tapLen <= cutoff)
+FrozenCutoffMatchesAccepted ==
+  frozen => cutoff = accepted
 
-StoppedMatchesCutoffWhenFrozen ==
-  (streamStopped /\ frozen) => (bufferLen = cutoff /\ tapLen = cutoff)
+PostReleaseNeverMutatesResampler ==
+  ~postReleaseMutatedResampler
 
-FrozenBeforeStopSkipsFlush ==
-  stoppedFrozen => ~flushed
-
-AcceptedMatchesInFlight ==
-  accepted = bufferLen + cbPendingChunk
+StoppedPreservesPreReleaseTailOnly ==
+  streamStopped =>
+    /\ flushed
+    /\ tapLen = accepted
+    /\ bufferLen = accepted + (IF resamplerHasAudio THEN FlushTail ELSE 0)
+    /\ (~frozen \/ cutoff = accepted)
 ====
