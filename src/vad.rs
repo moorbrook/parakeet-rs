@@ -241,4 +241,25 @@ mod tests {
         fast.observe(0.0);
         assert!(!fast.detected(), "3 quiet frames (96 ms) >= 90 ms");
     }
+
+    #[test]
+    fn single_frame_candidate_onsets_and_releases_in_one_frame() {
+        let mut candidate = SpeechState::new(
+            (CANDIDATE_MIN_SPEECH_S * VAD_SAMPLE_RATE as f32) as u64,
+            (SPECULATIVE_MIN_SILENCE_S * VAD_SAMPLE_RATE as f32) as u64,
+        );
+        assert!(!candidate.detected());
+        // Single positive frame (32 ms >= CANDIDATE_MIN_SPEECH_S = 32 ms) turns detected ON.
+        candidate.observe(0.9);
+        assert!(candidate.detected());
+        assert!(candidate.last_positive);
+        // Deadband frame (0.4 in (0.35, 0.5]) holds Speaking.
+        candidate.observe(0.4);
+        assert!(candidate.detected());
+        assert!(!candidate.last_positive);
+        // Single quiet frame (<= 0.35, 32 ms >= SPECULATIVE_MIN_SILENCE_S) turns detected OFF.
+        candidate.observe(0.0);
+        assert!(!candidate.detected());
+        assert!(!candidate.last_positive);
+    }
 }

@@ -49,7 +49,7 @@ struct NativeUnifiedEngineTests {
             if testCase.validCount > 0 {
                 window.replaceSubrange(0..<testCase.validCount, with: samples)
             }
-            var refFlat = reference.computeFlatTransposed(
+            let refFlat = reference.computeFlatTransposed(
                 audio: window,
                 lastAudioSample: 0,
                 paddingMode: .center,
@@ -203,20 +203,26 @@ struct NativeUnifiedEngineTests {
             "\u{2581}Fox", "\u{2581}jumps",
             "\u{2581}Very", ",", "\u{2581}very", "\u{2581}good", ".", "\u{2581}No", "\u{2581}no",
             "\u{2581}later", "\u{2581}words", "\u{2581}end",
-            "3", "5", "4", "6", "1", "/", "2",
+            "0", "1", "2", "3", "4", "5", "6", "/", "%", "$",
             "\u{2581}we", "\u{2581}can", "\u{2581}not", "\u{2581}go", "\u{2581}now",
             "\u{2581}Go", "\u{2581}all", "\u{2581}a", "ll", "\u{2581}yes", "\u{2581}two",
-            "\u{2581}w", "alk", "ing", "ed",
+            "\u{2581}off", "\u{2581}w", "alk", "ing", "ed",
             "\u{2581}ar", "ch", "it", "ect", "ure", "\u{2581}dec", "is", "ion",
             "\u{2581}rec", "ord", "\u{2581}Ar", "\u{2581}De", "c", "\u{2581}Re",
             "\u{2581}u", "nder",
             "\u{2581}for", "\u{2581}For", "\u{2581}wee", "ke", "nd", "\u{2581}I", "\u{2581}will",
             "\u{2581}verify",
+            "\u{2581}C", "S", "V", "\u{2581}V", "\u{2581}S", "\u{2581}f", "ile",
+            "\u{2581}in", "cl", "us", "\u{2581}to", "\u{2581}ret", "urn", "\u{2581}t",
+            "\u{2581}inv", "ited", "\u{2581}Eng", "lish", "\u{2581}su", "pp", "er",
+            "\u{2581}dis", "ount", "pe", "at", "\u{2581}P", "le", "ase", "\u{2581}So",
+            "\u{2581}do", "\u{2581}per", "ent", "il", "es", "m", "\u{2581}m", "ill", "im", "et", "ers",
+            "\u{2581}and", "et", "e", "a",
         ]
         var vocab: [Int: String] = [:]
         var idOf: [String: Int] = [:]
-        for (idx, p) in pieces.enumerated() {
-            let id = idx + 1
+        for p in pieces where idOf[p] == nil {
+            let id = vocab.count + 1
             vocab[id] = p
             idOf[p] = id
         }
@@ -226,11 +232,12 @@ struct NativeUnifiedEngineTests {
         func seq(_ pairs: [(String, Int)]) -> [NativeUnifiedEngine.TokenEmission] {
             pairs.map { .init(token: idOf[$0.0]!, frame: $0.1, confidence: 0.9) }
         }
-        func mergeAndRender(
+        func mergeAndInspect(
             _ left: [(String, Int)],
             _ right: [(String, Int)],
-            overlapStartFrame: Int? = nil
-        ) -> String {
+            overlapStartFrame: Int? = 162,
+            overlapEndFrame: Int? = 187
+        ) -> (text: String, frames: [Int]) {
             var merged = NativeUnifiedEngine.mergeChunks(
                 seq(left), seq(right),
                 frameDuration: 0.08,
@@ -238,19 +245,39 @@ struct NativeUnifiedEngineTests {
                 wordStartTokenIds: starts,
                 caseVariantIds: caseMap,
                 vocabulary: vocab,
-                overlapStartFrame: overlapStartFrame
+                overlapStartFrame: overlapStartFrame,
+                overlapEndFrame: overlapEndFrame
             )
             NativeUnifiedEngine.enforceMonotonicFrames(&merged)
-            return merged.map { vocab[$0.token]! }.joined()
+            let frames = merged.map(\.frame)
+            for i in 1..<frames.count {
+                #expect(frames[i] >= frames[i - 1], "frames must be nondecreasing: \(frames)")
+            }
+            let text = merged.map { vocab[$0.token]! }.joined()
                 .replacingOccurrences(of: "\u{2581}", with: " ")
                 .trimmingCharacters(in: .whitespaces)
+            return (text, frames)
+        }
+        func mergeAndRender(
+            _ left: [(String, Int)],
+            _ right: [(String, Int)],
+            overlapStartFrame: Int? = 162,
+            overlapEndFrame: Int? = 187
+        ) -> String {
+            mergeAndInspect(
+                left, right,
+                overlapStartFrame: overlapStartFrame,
+                overlapEndFrame: overlapEndFrame
+            ).text
         }
 
-        // Standard overlap + case-variant matching
+        // Standard overlap + case-variant matching (custom window bounds [100, 125))
         #expect(
             mergeAndRender(
                 [("\u{2581}the", 100), ("\u{2581}quick", 105), ("\u{2581}brown", 110), ("\u{2581}fox", 115)],
-                [("\u{2581}quick", 106), ("\u{2581}brown", 111), ("\u{2581}Fox", 116), ("\u{2581}jumps", 122)]
+                [("\u{2581}quick", 106), ("\u{2581}brown", 111), ("\u{2581}Fox", 116), ("\u{2581}jumps", 122)],
+                overlapStartFrame: 100,
+                overlapEndFrame: 125
             ) == "the quick brown fox jumps"
         )
 
@@ -280,45 +307,243 @@ struct NativeUnifiedEngineTests {
             ) == "No, no go"
         )
 
-        // swift-00 / swift-01 / swift-10 / swift-11 / swift-13 / swift-34 (N2 inside-word):
-        // decimals, dates, and multi-digit numbers never splice into synthetic values.
+        // H8: real-audio clipped edge fragments & numeric/date fragments NEVER duplicate!
+        // 20s +13: dec (f186) + decision (f187..188) -> decision
+        #expect(
+            mergeAndRender(
+                [
+                    ("\u{2581}the", 174), ("\u{2581}ar", 175), ("ch", 175), ("it", 176),
+                    ("ect", 176), ("ure", 177), (",", 185), ("\u{2581}dec", 186),
+                ],
+                [
+                    ("\u{2581}the", 175), ("\u{2581}ar", 176), ("ch", 176), ("it", 177),
+                    ("ect", 177), ("ure", 178), ("\u{2581}dec", 187), ("is", 188), ("ion", 188),
+                    ("\u{2581}rec", 192), ("ord", 193),
+                ]
+            ) == "the architecture, decision record"
+        )
+        // 20s +25: CSV + right cut-in V (f169) + file -> CSV file
+        #expect(
+            mergeAndRender(
+                [
+                    ("\u{2581}a", 164), ("\u{2581}C", 166), ("S", 167), ("V", 168),
+                    ("\u{2581}f", 169), ("ile", 169), ("\u{2581}for", 174),
+                ],
+                [
+                    ("\u{2581}V", 169), ("\u{2581}f", 171), ("ile", 172), ("\u{2581}for", 175),
+                ]
+            ) == "a CSV file for"
+        )
+        // LibriSpeech +45: return + cut-in turn (f169) ... supp (f186) + supper (f187) -> return invited the English to a supper
+        #expect(
+            mergeAndRender(
+                [
+                    ("\u{2581}in", 165), ("\u{2581}ret", 166), ("urn", 167),
+                    ("\u{2581}inv", 171), ("ited", 171), ("\u{2581}the", 176),
+                    ("\u{2581}Eng", 177), ("lish", 178), ("\u{2581}to", 183),
+                    ("\u{2581}a", 185), ("\u{2581}su", 186), ("pp", 186),
+                ],
+                [
+                    ("\u{2581}t", 169), ("urn", 169),
+                    ("\u{2581}inv", 172), ("ited", 173), ("\u{2581}the", 177),
+                    ("\u{2581}Eng", 178), ("lish", 178), ("\u{2581}to", 184),
+                    ("\u{2581}a", 186), ("\u{2581}su", 187), ("pp", 187), ("er", 188),
+                ]
+            ) == "in return invited the English to a supper"
+        )
+        // Quantities +72 (numeric-clip), numeric-frag, date-frag, word-frag-date
+        #expect(
+            mergeAndRender(
+                [("\u{2581}the", 185), ("\u{2581}", 186), ("1", 186)],
+                [("\u{2581}the", 185), ("\u{2581}", 187), ("1", 187), ("0", 187), ("%", 189)]
+            ) == "the 10%"
+        )
+        #expect(
+            mergeAndRender(
+                [("\u{2581}the", 185), ("\u{2581}", 186), ("3", 186)],
+                [("\u{2581}the", 185), ("\u{2581}", 187), ("3", 187), (".", 188), ("5", 189)]
+            ) == "the 3.5"
+        )
+        #expect(
+            mergeAndRender(
+                [("\u{2581}the", 185), ("\u{2581}", 186), ("1", 186)],
+                [("\u{2581}the", 185), ("\u{2581}", 187), ("1", 187), ("/", 188), ("5", 189)]
+            ) == "the 1/5"
+        )
+        #expect(
+            mergeAndRender(
+                [("\u{2581}we", 169), ("\u{2581}", 186), ("2", 186), ("/", 186)],
+                [("\u{2581}we", 170), ("\u{2581}", 187), ("2", 188), ("/", 188), ("6", 188)]
+            ) == "we 2/6"
+        )
+        // n1-long +135 (Ple Please) and +137 (So cut-in)
+        #expect(
+            mergeAndRender(
+                [("\u{2581}the", 176), ("\u{2581}P", 186), ("le", 186)],
+                [("\u{2581}the", 176), ("\u{2581}P", 187), ("le", 187), ("ase", 187)]
+            ) == "the Please"
+        )
+        #expect(
+            mergeAndRender(
+                [("\u{2581}No", 161), (",", 163), ("\u{2581}no", 165), (",", 167), ("\u{2581}do", 169), ("\u{2581}not", 171)],
+                [("\u{2581}So", 169), ("\u{2581}do", 171), ("\u{2581}not", 172)]
+            ) == "No, no, do not"
+        )
+
+        // H9: distant repeats & intervening words survive with strictly nondecreasing frames
+        #expect(
+            mergeAndRender(
+                [("\u{2581}we", 164), ("\u{2581}no", 168), (",", 169)],
+                [("\u{2581}we", 164), ("\u{2581}no", 191), ("\u{2581}go", 197)]
+            ) == "we no, no go"
+        )
+        #expect(
+            mergeAndRender(
+                [("\u{2581}we", 164), ("\u{2581}No", 168), (",", 169)],
+                [("\u{2581}we", 164), ("\u{2581}no", 191), ("\u{2581}go", 197)]
+            ) == "we No, no go"
+        )
+        #expect(
+            mergeAndRender(
+                [("\u{2581}we", 164), ("\u{2581}go", 184)],
+                [("\u{2581}we", 164), ("\u{2581}go", 193), ("\u{2581}now", 201)]
+            ) == "we go go now"
+        )
+        #expect(
+            mergeAndRender(
+                [("\u{2581}we", 164), ("\u{2581}No", 170), (",", 171)],
+                [("\u{2581}we", 164), ("\u{2581}no", 186), ("\u{2581}no", 193), ("\u{2581}go", 201)]
+            ) == "we No, no no go"
+        )
+        let interruptedRes = mergeAndInspect(
+            [("\u{2581}we", 164), ("\u{2581}go", 175)],
+            [("\u{2581}we", 164), ("\u{2581}not", 179), ("\u{2581}go", 184)]
+        )
+        #expect(interruptedRes.text == "we go not go")
+        #expect(interruptedRes.frames == [164, 175, 179, 184])
+        #expect(
+            mergeAndRender(
+                [("\u{2581}we", 164), ("\u{2581}go", 179)],
+                [("\u{2581}we", 164), ("\u{2581}go", 181)]
+            ) == "we go go"
+        )
+        #expect(
+            mergeAndRender(
+                [("\u{2581}we", 164), ("\u{2581}go", 179)],
+                [("\u{2581}we", 164), ("\u{2581}go", 180)]
+            ) == "we go"
+        )
+        #expect(
+            mergeAndRender(
+                [("\u{2581}go", 179), ("\u{2581}now", 184)],
+                [("\u{2581}go", 181), ("\u{2581}now", 184)]
+            ) == "go now"
+        )
+
+        // H10: true overlap edges [162, 187) & lexical spans make conflict resolution
+        // immune to trailing punctuation (`wrong-edge`, `edge-period`, `cluster-neg`).
+        #expect(
+            mergeAndRender(
+                [("\u{2581}we", 163), ("\u{2581}can", 166), ("\u{2581}not", 172), ("\u{2581}go", 177)],
+                [("\u{2581}we", 163), ("\u{2581}can", 166), ("\u{2581}all", 172), ("\u{2581}go", 177)]
+            ) == "we can not go"
+        )
+        #expect(
+            mergeAndRender(
+                [("\u{2581}we", 163), ("\u{2581}can", 166), ("\u{2581}not", 172), ("\u{2581}go", 177), (".", 185)],
+                [("\u{2581}we", 163), ("\u{2581}can", 166), ("\u{2581}all", 172), ("\u{2581}go", 177)]
+            ) == "we can not go."
+        )
+        #expect(
+            mergeAndRender(
+                [("\u{2581}we", 164), ("\u{2581}can", 169), ("\u{2581}not", 173), (".", 181), ("\u{2581}go", 182)],
+                [("\u{2581}we", 164), ("\u{2581}can", 169), ("\u{2581}all", 180), ("\u{2581}go", 182)]
+            ) == "we can not. all go"
+        )
+
+        // M9: leading right closing punctuation consumed in overlap branches too;
+        // symbols `$` / `%` never attach; distant leading `.` never moves; duplicate marked `,` dropped.
+        #expect(
+            mergeAndRender(
+                [("\u{2581}we", 169), ("\u{2581}can", 171)],
+                [(".", 172), ("\u{2581}Go", 172)]
+            ) == "we can. Go"
+        )
+        #expect(
+            mergeAndRender(
+                [("\u{2581}we", 169), ("\u{2581}can", 171)],
+                [(".", 172), ("\u{2581}Go", 173)]
+            ) == "we can. Go"
+        )
+        #expect(
+            mergeAndRender(
+                [("\u{2581}we", 169), ("\u{2581}can", 176)],
+                [(".", 165), ("\u{2581}Go", 185)]
+            ) == "we can Go"
+        )
+        #expect(
+            mergeAndRender(
+                [("\u{2581}", 169), ("5", 171)],
+                [("$", 170)]
+            ) == "5"
+        )
+        #expect(
+            mergeAndRender(
+                [("\u{2581}we", 169), ("\u{2581}can", 176)],
+                [("%", 163), ("\u{2581}Go", 185)]
+            ) == "we can Go"
+        )
+        #expect(
+            mergeAndRender(
+                [("\u{2581}we", 169), ("\u{2581}can", 176), (".", 177)],
+                [("\u{2581}can", 176), ("\u{2581}", 177), (",", 178), ("\u{2581}go", 185)]
+            ) == "we can. go"
+        )
+        #expect(
+            mergeAndRender(
+                [("\u{2581}we", 164), ("\u{2581}go", 178), (".", 185)],
+                [("\u{2581}we", 164), ("\u{2581}go", 178), (",", 179), ("\u{2581}now", 184)]
+            ) == "we go, now"
+        )
+
+        // swift-00 / swift-01 / swift-10 / swift-11 / swift-13 / swift-34 (N2 inside-word)
         let s00 = mergeAndRender(
             [("\u{2581}", 168), ("3", 169), (".", 172), ("5", 174)],
             [("\u{2581}", 168), ("4", 169), (".", 172), ("6", 174)]
         )
-        #expect(s00 == "3.5" || s00 == "4.6")
+        #expect(s00 == "3.5")
 
         let s01 = mergeAndRender(
             [("\u{2581}", 168), ("1", 169), ("/", 172), ("5", 174)],
             [("\u{2581}", 168), ("2", 169), ("/", 172), ("6", 174)]
         )
-        #expect(s01 == "1/5" || s01 == "2/6")
+        #expect(s01 == "1/5")
 
         let s10 = mergeAndRender(
             [("\u{2581}", 168), ("3", 169), (".", 172), ("5", 174), ("\u{2581}go", 176)],
             [("\u{2581}", 168), ("4", 169), (".", 172), ("6", 174), ("\u{2581}go", 176)]
         )
-        #expect(s10 == "3.5 go" || s10 == "4.6 go")
+        #expect(s10 == "3.5 go")
 
         let s11 = mergeAndRender(
             [("\u{2581}", 168), ("1", 169), ("/", 172), ("5", 174), ("\u{2581}go", 176)],
             [("\u{2581}", 168), ("2", 169), ("/", 172), ("6", 174), ("\u{2581}go", 176)]
         )
-        #expect(s11 == "1/5 go" || s11 == "2/6 go")
+        #expect(s11 == "1/5 go")
 
         let s13 = mergeAndRender(
             [("\u{2581}", 168), ("3", 169), (".", 172), ("5", 174), ("\u{2581}go", 176)],
             [("\u{2581}", 168), ("4", 170), (".", 172), ("6", 174), ("\u{2581}go", 176)]
         )
-        #expect(s13 == "3.5 go" || s13 == "4.6 go")
+        #expect(s13 == "3.5 go")
 
         let s34 = mergeAndRender(
             [("\u{2581}", 168), ("3", 170), ("5", 175)],
             [("\u{2581}", 173), ("4", 174), ("5", 175)]
         )
-        #expect(s34 == "35" || s34 == "45")
+        #expect(s34 == "35")
 
-        // Real-audio regressions: audio-decision ("dec Decision Record") & audio-weekend ("weekend.,")
+        // Real-audio regressions: audio-decision & audio-weekend
         #expect(
             mergeAndRender(
                 [
@@ -348,13 +573,13 @@ struct NativeUnifiedEngineTests {
             ) == "for the weekend. I will verify"
         )
 
-        // N4 (swift-03): right punctuation with earlier frame stays in lexical order
-        #expect(
-            mergeAndRender(
-                [("\u{2581}we", 170), ("\u{2581}can", 176)],
-                [("\u{2581}we", 169), ("\u{2581}can", 175), (".", 175), ("\u{2581}Go", 189)]
-            ) == "we can. Go"
+        // N4 (swift-03): right punctuation with earlier frame stays in lexical order & monotonic frames
+        let s03 = mergeAndInspect(
+            [("\u{2581}we", 170), ("\u{2581}can", 176)],
+            [("\u{2581}we", 169), ("\u{2581}can", 175), (".", 175), ("\u{2581}Go", 189)]
         )
+        #expect(s03.text == "we can. Go")
+        #expect(s03.frames == [170, 176, 176, 189])
 
         // N3 (swift-02, swift-17): never empty and never drops negation
         #expect(mergeAndRender([("\u{2581}no", 180)], [("\u{2581}go", 174)]) == "go no")
@@ -402,7 +627,7 @@ struct NativeUnifiedEngineTests {
         )
 
         // J3 (swift-06, swift-07, swift-23, swift-24, swift-25): invariant to BPE split on EITHER side
-        // and preserves uncontested gap neighbors.
+        // with literal expected text assertions (L7).
         let s06 = mergeAndRender(
             [("\u{2581}we", 163), ("\u{2581}can", 166), ("\u{2581}not", 174), ("\u{2581}go", 178), ("\u{2581}now", 182), (".", 183)],
             [("\u{2581}we", 163), ("\u{2581}can", 166), ("\u{2581}all", 168), ("\u{2581}go", 178), ("\u{2581}now", 182), ("\u{2581}yes", 192)]
@@ -412,7 +637,7 @@ struct NativeUnifiedEngineTests {
             [("\u{2581}we", 163), ("\u{2581}can", 166), ("\u{2581}a", 168), ("ll", 168), ("\u{2581}go", 178), ("\u{2581}now", 182), ("\u{2581}yes", 192)]
         )
         #expect(s06 == "we can all not go now. yes")
-        #expect(s07 == s06)
+        #expect(s07 == "we can all not go now. yes")
 
         let s23 = mergeAndRender(
             [("\u{2581}we", 163), ("\u{2581}can", 166), ("\u{2581}all", 175), ("\u{2581}go", 178), ("\u{2581}now", 180)],
@@ -422,13 +647,14 @@ struct NativeUnifiedEngineTests {
             [("\u{2581}we", 163), ("\u{2581}can", 166), ("\u{2581}a", 175), ("ll", 175), ("\u{2581}go", 178), ("\u{2581}now", 180)],
             [("\u{2581}we", 163), ("\u{2581}can", 166), ("\u{2581}not", 175), ("\u{2581}go", 178), ("\u{2581}now", 180)]
         )
-        #expect(s23 == s24)
+        #expect(s23 == "we can not go now")
+        #expect(s24 == "we can not go now")
 
         let s25 = mergeAndRender(
             [("\u{2581}we", 163), ("\u{2581}can", 166), ("\u{2581}not", 169), ("\u{2581}all", 175), ("\u{2581}go", 178), ("\u{2581}now", 180)],
             [("\u{2581}we", 163), ("\u{2581}can", 166), ("\u{2581}two", 175), ("\u{2581}go", 178), ("\u{2581}now", 180)]
         )
-        #expect(s25 == "we can not two go now" || s25 == "we can not all go now")
+        #expect(s25 == "we can not two go now")
 
         // J4 (swift-08): equal-length run tie-break picks frame-aligned seam-closest copy
         #expect(

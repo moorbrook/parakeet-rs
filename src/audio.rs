@@ -12,7 +12,7 @@
 //! 2. a `mpsc::Sender<Vec<f32>>` "tap" that hands the same 16 kHz chunks to the
 //!    VAD watcher in `streamer.rs` so it can react in real time.
 
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{channel, Sender};
 use std::sync::Arc;
 use std::thread::JoinHandle;
@@ -105,25 +105,18 @@ impl AudioCapture {
     pub fn cutoff_handle(&self) -> CaptureCutoffHandle {
         self.cutoff.clone()
     }
-    /// Start a capture with a streaming tap. Every cpal callback chunk is
-    /// folded to mono, resampled, and forwarded over `tap`; if the receiver is
-    /// dropped the send fails silently and capture continues for the buffered
-    /// recording consumer.
-    pub fn start_with_tap(tap: Sender<Vec<f32>>) -> Result<Self> {
-        Self::start_with_tap_on_device(tap, None)
-    }
 
-    /// Start capture on a specific Core Audio input device. Production passes
-    /// `None` and uses the system default; the end-to-end benchmark selects the
-    /// BlackHole loopback explicitly so it never mutates the user's defaults.
-    pub fn start_with_tap_on_device(
+    /// Start capture using a pre-allocated [`CaptureCutoffHandle`] published
+    /// at session claim time so a Hold release or Cancel during mic/VAD setup
+    /// freezes capture at the exact pre-release sample count.
+    pub fn start_with_tap_and_cutoff(
         tap: Sender<Vec<f32>>,
         device_name: Option<&str>,
+        cutoff: CaptureCutoffHandle,
     ) -> Result<Self> {
         let (tx, rx) = channel::<Cmd>();
         let (ready_tx, ready_rx) = channel::<Result<u32>>();
         let device_name = device_name.map(str::to_owned);
-        let cutoff = CaptureCutoffHandle::new();
         let cutoff_for_thread = cutoff.clone();
 
         let join = std::thread::Builder::new()
@@ -145,13 +138,10 @@ impl AudioCapture {
                         return;
                     }
                 };
-                // The buffer now holds MONO samples at TARGET_SAMPLE_RATE, not
-                // interleaved device-rate frames, so 30 s is 480 k samples
-                // (~1.9 MB) regardless of device format. Reserving it up front
-                // keeps a reallocation out of the realtime cpal callback.
                 let sinks = Arc::new(CaptureSinks {
                     buffer: Mutex::new(Vec::with_capacity(TARGET_SAMPLE_RATE as usize * 30)),
                     resampler: Mutex::new(resampler),
+                    resampler_dirty: AtomicBool::new(false),
                     tap,
                     cutoff: cutoff_for_thread,
                     channels: config.channels(),
@@ -170,28 +160,9 @@ impl AudioCapture {
                 }
                 let _ = ready_tx.send(Ok(device_sample_rate));
 
-                // The thread only handles one command (Stop), so receive
-                // it inline rather than looping — clippy::never_loop.
                 if let Ok(Cmd::Stop(reply)) = rx.recv() {
-                    // Dropping the stream first guarantees no callback is
-                    // running, so the flush below cannot race one and the
-                    // filter tail lands after the last callback's output.
                     drop(stream);
-                    let mut samples = {
-                        let mut buffer = sinks.buffer.lock();
-                        if let Some(limit) = sinks.cutoff.cutoff() {
-                            buffer.truncate(limit);
-                        } else {
-                            let tail = sinks.resampler.lock().flush();
-                            buffer.extend_from_slice(&tail);
-                        }
-                        std::mem::take(&mut *buffer)
-                    };
-                    if let Some(limit) = sinks.cutoff.cutoff() {
-                        samples.truncate(limit);
-                    }
-                    // Read after the stream is dropped: no callback can be
-                    // running, so the histogram is a consistent snapshot.
+                    let samples = drain_stopped_sinks(&sinks);
                     let callback = sinks.callback.summary();
                     log::info!(
                         "capture_callback device_hz={device_sample_rate} chunks={} \
@@ -332,16 +303,36 @@ impl CallbackStats {
 /// thread so it can flush the resampler and take the buffer after `stop()`.
 struct CaptureSinks {
     buffer: Mutex<Vec<f32>>,
-    /// Streaming filter state. `Resampler::push` takes `&mut self` because the
-    /// underlying Kaldi object carries a remainder between calls; the lock is
-    /// what makes that exclusive. It is never contended — only the callback
-    /// takes it until the stream is dropped, and only the capture thread takes
-    /// it afterwards.
     resampler: Mutex<Resampler>,
+    /// Set to `true` only if a callback pushed input into a non-pass-through
+    /// resampler and then lost the `cutoff.try_accept` race against `freeze_now`.
+    /// When `false`, every sample inside `resampler` came strictly from accepted
+    /// pre-release callbacks, so `drain_stopped_sinks` can safely flush the
+    /// exact pre-release filter tail (~6 samples at 44.1/48 kHz) without ever
+    /// leaking post-release audio.
+    resampler_dirty: AtomicBool,
     tap: Sender<Vec<f32>>,
     cutoff: CaptureCutoffHandle,
     channels: u16,
     callback: CallbackStats,
+}
+
+/// Drain the captured buffer once the Core Audio stream is stopped (no
+/// callbacks can run). Respects any frozen cutoff while flushing the
+/// pre-release resampler tail whenever no rejected callback touched the filter.
+fn drain_stopped_sinks(sinks: &CaptureSinks) -> Vec<f32> {
+    let mut buffer = sinks.buffer.lock();
+    if let Some(limit) = sinks.cutoff.cutoff() {
+        buffer.truncate(limit);
+        if !sinks.resampler_dirty.load(Ordering::Acquire) {
+            let tail = sinks.resampler.lock().flush();
+            buffer.extend_from_slice(&tail);
+        }
+    } else {
+        let tail = sinks.resampler.lock().flush();
+        buffer.extend_from_slice(&tail);
+    }
+    std::mem::take(&mut *buffer)
 }
 
 /// Fold multi-channel input down to mono so the tap is mono. Keeps the
@@ -380,26 +371,30 @@ fn forward_samples(sinks: &CaptureSinks, floats: &[f32]) {
     // is for. Taking that branch before the borrow starts is what lets the
     // owned `mono` move into the tap.
     let mut resampler = sinks.resampler.lock();
-    let converted = if resampler.is_pass_through() {
-        drop(resampler);
+    if sinks.cutoff.is_frozen() {
+        return;
+    }
+    let is_pass_through = resampler.is_pass_through();
+    let converted = if is_pass_through {
         mono
     } else {
-        let out = resampler.push(&mono).into_owned();
-        drop(resampler);
-        out
+        resampler.push(&mono).into_owned()
     };
     if converted.is_empty() {
-        // Normal for a chunk shorter than the filter's window; the samples are
-        // held inside the resampler and come out with the next push.
+        drop(resampler);
         sinks.callback.record(started.elapsed().as_micros() as u64);
         return;
     }
     let mut buffer = sinks.buffer.lock();
     if !sinks.cutoff.try_accept(converted.len()) {
+        if !is_pass_through {
+            sinks.resampler_dirty.store(true, Ordering::Release);
+        }
         return;
     }
     buffer.extend_from_slice(&converted);
     drop(buffer);
+    drop(resampler);
     let _ = sinks.tap.send(converted);
     sinks.callback.record(started.elapsed().as_micros() as u64);
 }
@@ -568,6 +563,7 @@ mod tests {
         let sinks = CaptureSinks {
             buffer: Mutex::new(Vec::new()),
             resampler: Mutex::new(Resampler::new(device_rate).expect("48k resampler")),
+            resampler_dirty: AtomicBool::new(false),
             tap,
             cutoff: CaptureCutoffHandle::new(),
             channels: 2,
@@ -610,6 +606,7 @@ mod tests {
         let sinks = CaptureSinks {
             buffer: Mutex::new(Vec::new()),
             resampler: Mutex::new(Resampler::new(TARGET_SAMPLE_RATE).expect("16k pass-through")),
+            resampler_dirty: AtomicBool::new(false),
             tap,
             cutoff: cutoff.clone(),
             channels: 1,
@@ -629,11 +626,55 @@ mod tests {
         // Samples arriving after freeze must reach neither buffer nor tap.
         forward_samples(&sinks, &after_release);
 
-        let captured = sinks.buffer.lock().clone();
+        let captured = drain_stopped_sinks(&sinks);
         let tapped: Vec<f32> = tap_rx.try_iter().flatten().collect();
         assert_eq!(captured.len(), 1024);
         assert_eq!(tapped.len(), 1024);
         assert_eq!(captured, tapped);
         assert_eq!(cutoff.cutoff(), Some(1024));
+    }
+
+    #[test]
+    fn frozen_stop_preserves_pre_release_resampler_tail_at_44k_and_48k_and_excludes_post_release() {
+        for device_rate in [44_100_u32, 48_000_u32] {
+            let pre_release = vec![0.5_f32; device_rate as usize / 2];
+            let post_release = vec![-0.9_f32; device_rate as usize / 4];
+
+            let (tap, _tap_rx) = channel::<Vec<f32>>();
+            let cutoff = CaptureCutoffHandle::new();
+            let sinks = CaptureSinks {
+                buffer: Mutex::new(Vec::new()),
+                resampler: Mutex::new(Resampler::new(device_rate).expect("resampler")),
+                resampler_dirty: AtomicBool::new(false),
+                tap,
+                cutoff: cutoff.clone(),
+                channels: 1,
+                callback: CallbackStats::new(),
+            };
+
+            for chunk in pre_release.chunks(512) {
+                forward_samples(&sinks, chunk);
+            }
+            let _ = cutoff.freeze_now();
+            for chunk in post_release.chunks(512) {
+                forward_samples(&sinks, chunk);
+            }
+
+            let frozen_out = drain_stopped_sinks(&sinks);
+            let expected = crate::resample::to_target_rate(&pre_release, device_rate)
+                .expect("batch resample")
+                .into_owned();
+            assert_eq!(
+                frozen_out.len(),
+                expected.len(),
+                "device_rate={device_rate} must preserve full 8,000-sample pre-release tail"
+            );
+            for (idx, (a, b)) in frozen_out.iter().zip(expected.iter()).enumerate() {
+                assert!(
+                    (a - b).abs() < 1e-6,
+                    "device_rate={device_rate} sample {idx}: {a} vs {b}"
+                );
+            }
+        }
     }
 }

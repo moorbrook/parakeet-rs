@@ -477,7 +477,7 @@ pub fn capture_focus_target_for_pinned(
         };
     }
     let ax = ax_focused_context(false);
-    if ax.is_secure_field {
+    if ax.is_secure_field && ax.owner_pid.map_or(true, |p| p == pinned_pid) {
         return FocusTarget {
             pid: pinned_pid,
             bundle_id: pinned_bundle,

@@ -8,9 +8,12 @@
 //! holding the mutex, preventing any lock-order inversion or shutdown deadlock
 //! with capture watcher threads.
 
+use std::sync::Arc;
+
 use parking_lot::Mutex;
 
-use crate::streamer::Session;
+use crate::audio::CaptureCutoffHandle;
+use crate::streamer::{EndpointTargetSlot, Session};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DictationState {
@@ -187,6 +190,8 @@ enum DictationPhase {
     Listening {
         session_gen: u64,
         mode: ActiveSessionMode,
+        cutoff: CaptureCutoffHandle,
+        endpoint_target: Arc<EndpointTargetSlot>,
         slot: ListeningSlot,
         veto: ListeningVeto,
     },
@@ -275,6 +280,27 @@ impl DictationFsm {
         }
     }
 
+    /// Retrieve the pre-allocated capture cutoff handle and endpoint target
+    /// slot for `expected_gen` so `session-starter` binds `AudioCapture` to
+    /// the exact cutoff that a startup Hold release or Cancel may already have
+    /// frozen.
+    pub(crate) fn active_session_handles(
+        &self,
+        expected_gen: u64,
+    ) -> Option<(CaptureCutoffHandle, Arc<EndpointTargetSlot>)> {
+        match &self.inner.lock().phase {
+            DictationPhase::Listening {
+                session_gen,
+                cutoff,
+                endpoint_target,
+                ..
+            } if *session_gen == expected_gen => {
+                Some((cutoff.clone(), Arc::clone(endpoint_target)))
+            }
+            _ => None,
+        }
+    }
+
     pub fn pending_terminate(&self) -> Option<TerminateKind> {
         match self.inner.lock().phase {
             DictationPhase::Listening {
@@ -340,61 +366,79 @@ impl DictationFsm {
     /// - `Listening(CapsLock)`: finalizes on a Caps Lock press, ignores other
     ///   fresh presses.
     pub fn on_press_for_mode(&self, desired_start_mode: ActiveSessionMode) -> PressOutcome {
-        let mut inner = self.inner.lock();
-        match &mut inner.phase {
-            DictationPhase::Idle => {
-                let session_gen = inner.next_session_gen;
-                inner.next_session_gen = inner.next_session_gen.wrapping_add(1).max(1);
-                inner.phase = DictationPhase::Listening {
-                    session_gen,
-                    mode: desired_start_mode,
-                    slot: ListeningSlot::Starting {
-                        pending_terminate: None,
-                    },
-                    veto: ListeningVeto::None,
-                };
-                PressOutcome::ClaimedListening {
-                    session_gen,
-                    mode: desired_start_mode,
-                }
-            }
-            DictationPhase::Listening {
-                mode: ActiveSessionMode::Tap,
-                slot,
-                veto,
-                ..
-            } => {
-                if *veto == ListeningVeto::None {
-                    *veto = ListeningVeto::Cancelled;
-                }
-                match slot {
-                    ListeningSlot::Live(s) => {
-                        s.cancel();
-                        PressOutcome::CancelledLive
-                    }
-                    ListeningSlot::Starting { pending_terminate } => {
-                        *pending_terminate = Some(TerminateKind::Cancel);
-                        PressOutcome::QueuedCancel
+        let mut trigger_target: Option<Arc<EndpointTargetSlot>> = None;
+        let outcome = {
+            let mut inner = self.inner.lock();
+            match &mut inner.phase {
+                DictationPhase::Idle => {
+                    let session_gen = inner.next_session_gen;
+                    inner.next_session_gen = inner.next_session_gen.wrapping_add(1).max(1);
+                    inner.phase = DictationPhase::Listening {
+                        session_gen,
+                        mode: desired_start_mode,
+                        cutoff: CaptureCutoffHandle::new(),
+                        endpoint_target: Arc::new(EndpointTargetSlot::new()),
+                        slot: ListeningSlot::Starting {
+                            pending_terminate: None,
+                        },
+                        veto: ListeningVeto::None,
+                    };
+                    PressOutcome::ClaimedListening {
+                        session_gen,
+                        mode: desired_start_mode,
                     }
                 }
-            }
-            DictationPhase::Listening {
-                mode: ActiveSessionMode::CapsLock,
-                slot,
-                veto,
-                ..
-            } if desired_start_mode == ActiveSessionMode::CapsLock => {
-                match Self::finalize_listening_slot(slot, *veto) {
-                    HoldReleaseOutcome::Finalised => PressOutcome::FinalisedLive,
-                    HoldReleaseOutcome::QueuedFinalize => PressOutcome::QueuedFinalize,
-                    HoldReleaseOutcome::Ignored => {
-                        PressOutcome::Ignored(DictationState::Listening)
+                DictationPhase::Listening {
+                    mode: ActiveSessionMode::Tap,
+                    cutoff,
+                    slot,
+                    veto,
+                    ..
+                } => {
+                    let _ = cutoff.freeze_now();
+                    if *veto == ListeningVeto::None {
+                        *veto = ListeningVeto::Cancelled;
+                    }
+                    match slot {
+                        ListeningSlot::Live(s) => {
+                            s.cancel();
+                            PressOutcome::CancelledLive
+                        }
+                        ListeningSlot::Starting { pending_terminate } => {
+                            *pending_terminate = Some(TerminateKind::Cancel);
+                            PressOutcome::QueuedCancel
+                        }
                     }
                 }
+                DictationPhase::Listening {
+                    mode: ActiveSessionMode::CapsLock,
+                    cutoff,
+                    endpoint_target,
+                    slot,
+                    veto,
+                    ..
+                } if desired_start_mode == ActiveSessionMode::CapsLock => {
+                    let (res, slot_to_trigger) =
+                        Self::finalize_listening_slot(slot, *veto, cutoff, endpoint_target);
+                    trigger_target = slot_to_trigger;
+                    match res {
+                        HoldReleaseOutcome::Finalised => PressOutcome::FinalisedLive,
+                        HoldReleaseOutcome::QueuedFinalize => PressOutcome::QueuedFinalize,
+                        HoldReleaseOutcome::Ignored => {
+                            PressOutcome::Ignored(DictationState::Listening)
+                        }
+                    }
+                }
+                DictationPhase::Listening { .. } => {
+                    PressOutcome::Ignored(DictationState::Listening)
+                }
+                other => PressOutcome::Ignored(other.as_state()),
             }
-            DictationPhase::Listening { .. } => PressOutcome::Ignored(DictationState::Listening),
-            other => PressOutcome::Ignored(other.as_state()),
+        };
+        if let Some(target_slot) = trigger_target {
+            target_slot.trigger_async_capture();
         }
+        outcome
     }
 
     /// Tap-mode press handler. Cancels an active Tap session; ignores an
@@ -424,6 +468,8 @@ impl DictationFsm {
                 inner.phase = DictationPhase::Listening {
                     session_gen,
                     mode: ActiveSessionMode::Hold,
+                    cutoff: CaptureCutoffHandle::new(),
+                    endpoint_target: Arc::new(EndpointTargetSlot::new()),
                     slot: ListeningSlot::Starting {
                         pending_terminate: None,
                     },
@@ -437,25 +483,34 @@ impl DictationFsm {
 
     /// Release handler for hotkey key-up scoped to an optional `owner_gen`:
     /// only finalizes when the active session was started in `Hold` mode AND
-    /// matches `owner_gen` (if provided).
+    /// matches `owner_gen` (if provided). Freezes capture immediately at the
+    /// release edge even before `install_session`.
     pub fn on_release_active_hold_for(&self, owner_gen: Option<u64>) -> HoldReleaseOutcome {
-        let mut inner = self.inner.lock();
-        let DictationPhase::Listening {
-            session_gen,
-            mode,
-            slot,
-            veto,
-        } = &mut inner.phase
-        else {
-            return HoldReleaseOutcome::Ignored;
+        let (outcome, trigger_target) = {
+            let mut inner = self.inner.lock();
+            let DictationPhase::Listening {
+                session_gen,
+                mode,
+                cutoff,
+                endpoint_target,
+                slot,
+                veto,
+            } = &mut inner.phase
+            else {
+                return HoldReleaseOutcome::Ignored;
+            };
+            if *mode != ActiveSessionMode::Hold {
+                return HoldReleaseOutcome::Ignored;
+            }
+            if owner_gen.is_some_and(|g| g != *session_gen) {
+                return HoldReleaseOutcome::Ignored;
+            }
+            Self::finalize_listening_slot(slot, *veto, cutoff, endpoint_target)
         };
-        if *mode != ActiveSessionMode::Hold {
-            return HoldReleaseOutcome::Ignored;
+        if let Some(target_slot) = trigger_target {
+            target_slot.trigger_async_capture();
         }
-        if owner_gen.is_some_and(|g| g != *session_gen) {
-            return HoldReleaseOutcome::Ignored;
-        }
-        Self::finalize_listening_slot(slot, *veto)
+        outcome
     }
 
     /// Release handler for hotkey key-up without an explicit owner generation.
@@ -465,12 +520,13 @@ impl DictationFsm {
 
     /// Cancel an active or starting session matching `owner_gen` (or any
     /// active session when `None`) because macOS Secure Keyboard Entry or
-    /// `AXSecureTextField` became active. Latches interruption so any racing
-    /// Speech outcome is vetoed atomically.
+    /// `AXSecureTextField` became active. Freezes capture immediately and
+    /// latches interruption so any racing Speech outcome is vetoed atomically.
     pub fn cancel_for_secure_input_for(&self, owner_gen: Option<u64>) -> bool {
         let mut inner = self.inner.lock();
         let DictationPhase::Listening {
             session_gen,
+            cutoff,
             slot,
             veto,
             ..
@@ -481,6 +537,7 @@ impl DictationFsm {
         if owner_gen.is_some_and(|g| g != *session_gen) {
             return false;
         }
+        let _ = cutoff.freeze_now();
         *veto = ListeningVeto::SecureInterrupted;
         match slot {
             ListeningSlot::Live(s) => s.cancel(),
@@ -498,31 +555,50 @@ impl DictationFsm {
     /// Menu Stop Dictation finalizer: finalizes any active Listening session
     /// unless already vetoed by Cancel or SecureInterrupted.
     pub fn on_release_hold(&self) -> HoldReleaseOutcome {
-        let mut inner = self.inner.lock();
-        let DictationPhase::Listening { slot, veto, .. } = &mut inner.phase else {
-            return HoldReleaseOutcome::Ignored;
+        let (outcome, trigger_target) = {
+            let mut inner = self.inner.lock();
+            let DictationPhase::Listening {
+                cutoff,
+                endpoint_target,
+                slot,
+                veto,
+                ..
+            } = &mut inner.phase
+            else {
+                return HoldReleaseOutcome::Ignored;
+            };
+            Self::finalize_listening_slot(slot, *veto, cutoff, endpoint_target)
         };
-        Self::finalize_listening_slot(slot, *veto)
+        if let Some(target_slot) = trigger_target {
+            target_slot.trigger_async_capture();
+        }
+        outcome
     }
 
     fn finalize_listening_slot(
         slot: &mut ListeningSlot,
         veto: ListeningVeto,
-    ) -> HoldReleaseOutcome {
+        cutoff: &CaptureCutoffHandle,
+        endpoint_target: &Arc<EndpointTargetSlot>,
+    ) -> (HoldReleaseOutcome, Option<Arc<EndpointTargetSlot>>) {
         // Cancel / SecureInterrupted strictly dominates Finalize.
         if veto != ListeningVeto::None {
-            return HoldReleaseOutcome::Ignored;
+            return (HoldReleaseOutcome::Ignored, None);
         }
+        let _ = cutoff.freeze_now();
         match slot {
             ListeningSlot::Live(s) => {
                 s.finalize();
-                HoldReleaseOutcome::Finalised
+                (HoldReleaseOutcome::Finalised, Some(Arc::clone(endpoint_target)))
             }
             ListeningSlot::Starting { pending_terminate } => {
                 if *pending_terminate != Some(TerminateKind::Cancel) {
                     *pending_terminate = Some(TerminateKind::Finalize);
                 }
-                HoldReleaseOutcome::QueuedFinalize
+                (
+                    HoldReleaseOutcome::QueuedFinalize,
+                    Some(Arc::clone(endpoint_target)),
+                )
             }
         }
     }

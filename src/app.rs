@@ -513,29 +513,38 @@ impl App {
             menubar::set_notice("Secure input active — dictation withheld");
             return;
         }
-        let (session, outcome_rx) =
-            match streamer::start(&vad_path, mode, asr, endpoint_policy, hold_windows) {
-                Ok(pair) => pair,
-                Err(e) => {
-                    log::error!("start session failed: {e:#}");
-                    let notice = match e.downcast_ref::<StartStageError>().map(|s| s.stage) {
-                        Some(StartFailureStage::Vad) => {
-                            "Could not load speech detector — try again"
-                        }
-                        Some(StartFailureStage::WatcherSpawn) => {
-                            "Could not start recording worker — try again"
-                        }
-                        Some(StartFailureStage::Microphone) | None => {
-                            "Could not start microphone — check permissions"
-                        }
-                    };
-                    let next = self.resting_state();
-                    self.fsm.abort_starter(next);
-                    self.announce_state_for(next, Some(session_gen));
-                    menubar::set_notice(notice);
-                    return;
-                }
-            };
+        let Some((cutoff, endpoint_target)) = self.fsm.active_session_handles(session_gen) else {
+            log::warn!("dropping stale session start: FSM left Listening({session_gen})");
+            return;
+        };
+        let (session, outcome_rx) = match streamer::start_with_handles(
+            &vad_path,
+            mode,
+            asr,
+            endpoint_policy,
+            hold_windows,
+            cutoff,
+            endpoint_target,
+        ) {
+            Ok(pair) => pair,
+            Err(e) => {
+                log::error!("start session failed: {e:#}");
+                let notice = match e.downcast_ref::<StartStageError>().map(|s| s.stage) {
+                    Some(StartFailureStage::Vad) => "Could not load speech detector — try again",
+                    Some(StartFailureStage::WatcherSpawn) => {
+                        "Could not start recording worker — try again"
+                    }
+                    Some(StartFailureStage::Microphone) | None => {
+                        "Could not start microphone — check permissions"
+                    }
+                };
+                let next = self.resting_state();
+                self.fsm.abort_starter(next);
+                self.announce_state_for(next, Some(session_gen));
+                menubar::set_notice(notice);
+                return;
+            }
+        };
 
         match self.fsm.install_session_for(Some(session_gen), session) {
             crate::dictation_fsm::InstallOutcome::Installed(_) => {}
@@ -2302,5 +2311,32 @@ mod tests {
         assert!(
             crate::coreml_worker::validate_vocabulary_payload_size(&terms, f32::INFINITY).is_err()
         );
+    }
+
+    #[test]
+    fn startup_hold_release_freezes_pre_claim_cutoff_before_session_install() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = Arc::new(App::new(SettingsStore::with_data_root(dir.path()).unwrap()));
+        app.fsm.set_state(DictationState::Idle);
+        let PressOutcome::ClaimedListening { session_gen, .. } =
+            app.fsm.on_press_for_mode(ActiveSessionMode::Hold)
+        else {
+            panic!("expected ClaimedListening");
+        };
+        let (cutoff, _target_slot) = app
+            .fsm
+            .active_session_handles(session_gen)
+            .expect("pre-claim handles must exist immediately after claim");
+
+        // Audio callback accepts 1,536 samples BEFORE install_session runs.
+        assert!(cutoff.try_accept(1_536));
+        // Hold key released BEFORE install_session runs.
+        assert!(matches!(
+            app.fsm.on_release_active_hold_for(Some(session_gen)),
+            crate::dictation_fsm::HoldReleaseOutcome::QueuedFinalize
+        ));
+        // Further samples arriving before install_session MUST be rejected.
+        assert!(!cutoff.try_accept(2_048));
+        assert_eq!(cutoff.cutoff(), Some(1_536));
     }
 }
