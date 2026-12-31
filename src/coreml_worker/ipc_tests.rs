@@ -27,13 +27,13 @@ fn assert_timeout<T: std::fmt::Debug>(
         "{error:#}"
     );
     assert!(start.elapsed() < Duration::from_secs(2));
-    assert!(process.failed);
+    assert_eq!(process.phase(), WorkerPhase::Terminated);
     assert_reaped(process);
 }
 
 fn assert_reaped(process: &mut WorkerProcess) {
     let mut status = 0;
-    let pid = i32::try_from(process.child.id()).unwrap();
+    let pid = i32::try_from(process.last_pid()).unwrap();
     // SAFETY: status is writable and the PID identifies this test's child.
     let result = unsafe { libc::waitpid(pid, &mut status, libc::WNOHANG) };
     assert_eq!(
@@ -44,9 +44,10 @@ fn assert_reaped(process: &mut WorkerProcess) {
         io::Error::last_os_error().raw_os_error(),
         Some(libc::ECHILD)
     );
-    assert!(
-        process.child.try_wait().unwrap().is_some(),
-        "worker must be reaped before returning"
+    assert_eq!(
+        process.phase(),
+        WorkerPhase::Terminated,
+        "worker must transition to Terminated before returning"
     );
 }
 
@@ -67,6 +68,7 @@ fn ipc_stalled_frames_are_cancelled_and_reaped() {
 #[test]
 fn ipc_blocked_audio_and_vocabulary_writes_are_cancelled() {
     let mut process = fake("sleep 10;");
+    process.mark_ready_for_test();
     let samples = vec![0.25; 1_000_000];
     let start = Instant::now();
     let result = process.transaction(BUDGET, |p, deadline| {
@@ -75,6 +77,7 @@ fn ipc_blocked_audio_and_vocabulary_writes_are_cancelled() {
     assert_timeout(&mut process, result, start);
 
     let mut process = fake("sleep 10;");
+    process.mark_ready_for_test();
     let start = Instant::now();
     let result = process.transaction(BUDGET, |p, deadline| {
         p.set_vocabulary(&["x".repeat(500_000)], 1.0, deadline)
@@ -92,7 +95,7 @@ fn ipc_exit_is_an_error_and_is_reaped() {
         error.downcast_ref::<io::Error>().unwrap().kind(),
         io::ErrorKind::UnexpectedEof
     );
-    assert!(process.child.try_wait().unwrap().is_some());
+    assert_reaped(&mut process);
 }
 
 #[test]
@@ -106,9 +109,10 @@ fn ipc_partial_progress_does_not_reset_the_deadline() {
 #[test]
 fn ipc_header_write_to_a_full_pipe_is_bounded() {
     let mut process = fake("sleep 10;");
+    process.mark_ready_for_test();
     let bytes = [0; 4096];
     loop {
-        match process.stdin.write(&bytes) {
+        match process.live_ready_mut().unwrap().stdin.write(&bytes) {
             Ok(_) => {}
             Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
             Err(error) => panic!("{error}"),
@@ -119,6 +123,56 @@ fn ipc_header_write_to_a_full_pipe_is_bounded() {
         p.write_request(&[], 16_000, 0, deadline)
     });
     assert_timeout(&mut process, result, start);
+}
+
+#[test]
+fn ipc_protocol_error_response_terminates_reaps_and_respawns_on_next_decode() {
+    let directory = tempfile::tempdir().unwrap();
+    let marker = directory.path().join("first_failed");
+    let script = format!(
+        r#"
+use strict;
+use warnings;
+$|=1;
+alarm 5;
+sub exact {{
+    my ($count) = @_;
+    my $out = '';
+    while (length($out) < $count) {{
+        my $n = read(STDIN, my $part, $count-length($out));
+        die 'short' unless $n;
+        $out .= $part;
+    }}
+    return $out;
+}}
+sub frame {{ my ($json) = @_; print pack('V', length($json)), $json; }}
+frame('{{"kind":"ready","ok":true,"load_seconds":0.1}}');
+my ($m,$v,$len,$r) = unpack('a4VVV', exact(16));
+exact($len);
+frame('{{"kind":"vocabulary","ok":true,"vocabulary_accepted":1,"vocabulary_rejected":[]}}');
+my ($a,$av,$rate,$count) = unpack('a4VVV', exact(16));
+exact($count * 4);
+if (!-e '{}') {{
+    open my $fh, '>', '{}' or die $!;
+    close $fh;
+    frame('{{"kind":"result","ok":false,"error":"framing error"}}');
+    sleep 10;
+}} else {{
+    frame('{{"kind":"result","ok":true,"text":"Recovered.","decode_seconds":0.02,"token_spans":[]}}');
+}}
+"#,
+        marker.display(),
+        marker.display()
+    );
+    let config = config_for(&directory, &script);
+    let backend = CoreMlWorkerBackend::spawn(&config).unwrap();
+    let err = backend
+        .transcribe(&[0.25, -0.5], 16_000)
+        .expect_err("ok:false result must fail");
+    assert!(err.to_string().contains("framing error"), "{err:#}");
+    assert_eq!(backend.process.lock().phase(), WorkerPhase::Terminated);
+    let recovered = backend.transcribe(&[0.25, -0.5], 16_000).unwrap();
+    assert_eq!(recovered.text, "Recovered.");
 }
 
 // The fake checks the actual wire headers and audio bytes before replying.
@@ -202,7 +256,7 @@ fn ipc_backend_releases_lock_and_restarts_with_vocabulary() {
         io::ErrorKind::TimedOut
     );
     let mut process = backend.process.try_lock().expect("decoder lock released");
-    assert!(process.child.try_wait().unwrap().is_some());
+    assert_reaped(&mut process);
     drop(process);
     config_for(&directory, SERVER);
     assert_eq!(
@@ -214,6 +268,7 @@ fn ipc_backend_releases_lock_and_restarts_with_vocabulary() {
 #[test]
 fn ipc_request_write_and_read_share_one_budget() {
     let mut process = fake("select undef,undef,undef,0.1; while (read(STDIN, my $part, 4096)) { last if length($part) < 4096; } sleep 10;");
+    process.mark_ready_for_test();
     let start = Instant::now();
     let result = process.transaction(Duration::from_millis(250), |p, deadline| {
         p.write_request(&vec![0.25; 100_000], 16_000, 100_000, deadline)?;
@@ -230,8 +285,7 @@ fn ipc_invalid_frames_invalidate_the_process() {
         assert!(process
             .transaction(BUDGET, WorkerProcess::read_response)
             .is_err());
-        assert!(process.failed);
-        assert!(process.child.try_wait().unwrap().is_some());
+        assert_reaped(&mut process);
     }
 }
 

@@ -181,7 +181,9 @@ final class StageProfiler: @unchecked Sendable {
         // outside `decode_loop_dispatch_ms` and inflate the residual between
         // them. The placement cannot change for a loaded model, so it is read
         // once per stage.
+        lock.lock()
         let needsPlacement = observedPlacements[event.stage] == nil
+        lock.unlock()
         if Self.trace {
             FileHandle.standardError.write(
                 Data(

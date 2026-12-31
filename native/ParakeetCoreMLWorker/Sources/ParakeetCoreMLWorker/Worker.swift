@@ -553,12 +553,15 @@ private struct ParakeetCoreMLWorker {
                 }
                 continue
             }
+            var framingDesynced = false
             do {
+                framingDesynced = true
                 let request = try parseHeader(header)
                 let payloadBytes = request.sampleCount * MemoryLayout<Float>.size
                 guard let payload = try readExactly(payloadBytes, from: input) else {
                     throw WorkerError.truncatedRequest
                 }
+                framingDesynced = false
                 let samples = decodeSamples(payload, count: request.sampleCount)
 
                 let resampleStart = ContinuousClock.now
@@ -582,6 +585,14 @@ private struct ParakeetCoreMLWorker {
                 let decodeStart = ContinuousClock.now
                 let profileStart =
                     options.emitStageTimings ? StageProfiler.shared.beginUtterance() : 0
+                var profileEnded = false
+                defer {
+                    if options.emitStageTimings && !profileEnded {
+                        _ = StageProfiler.shared.endUtterance(
+                            startNanoseconds: profileStart, endNanoseconds: StageProfiler.now()
+                        )
+                    }
+                }
                 // `transcribeWithTimings` runs the same decode as
                 // `transcribe` and reads the emission frames the greedy RNNT
                 // decoder already recorded, so the token spans cost nothing
@@ -594,6 +605,7 @@ private struct ParakeetCoreMLWorker {
                         startNanoseconds: profileStart, endNanoseconds: StageProfiler.now()
                     )
                     : nil
+                profileEnded = true
                 stages?.resampleMs = resampleSeconds * 1_000
                 let decodeSeconds = seconds(since: decodeStart)
                 try writeResponse(
@@ -609,6 +621,9 @@ private struct ParakeetCoreMLWorker {
                 )
             } catch {
                 try writeResponse(WorkerResponse.failure(kind: "result", error: error))
+                if framingDesynced {
+                    break
+                }
             }
         }
     }

@@ -10,6 +10,7 @@ use hegel::generators as gs;
 use hegel::{Database, Hegel, Settings, TestCase};
 use serde_json::json;
 
+use crate::coreml_worker::{WorkerLifecycleModel, WorkerPhase};
 use crate::dictation_fsm::{
     ActiveSessionMode, DictationFsm, DictationState, HoldPressOutcome, HoldReleaseOutcome,
     InstallOutcome, ListeningVeto, SessionFinishVerdict, TapPressOutcome, TerminateKind,
@@ -2256,6 +2257,138 @@ fn planted_out_of_spec_traces_fail_everystate_conform() {
         "out-of-spec recognizer trace must fail everystate conform; stdout={}",
         String::from_utf8_lossy(&out.stdout)
     );
+
+    // 5. Desynced worker remaining Ready must fail WorkerIpcLifecycle.
+    let broken_worker = vec![
+        json!({
+            "state": {
+                "phase": "AwaitingReady",
+                "childAlive": true,
+                "pipesOpen": true,
+                "reaped": false,
+                "desynced": false,
+                "respawns": 0,
+                "ioWhileDeadBug": false
+            }
+        }),
+        json!({"action": "ReadyOk", "state": {"phase": "Ready"}}),
+        json!({
+            "state": {
+                "phase": "Ready",
+                "desynced": true
+            }
+        }),
+    ];
+    let out = run_everystate_conform(
+        "docs/tla/WorkerIpcLifecycle.tla",
+        "docs/tla/WorkerIpcLifecycle.cfg",
+        &broken_worker,
+    );
+    assert!(
+        !out.status.success(),
+        "desynced Ready worker trace must fail everystate conform; stdout={}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+}
+
+#[test]
+fn worker_ipc_randomized_traces_conform_to_tla_spec() {
+    if !require_everystate_available() {
+        eprintln!("skipping everystate conform check: `everystate` binary not on PATH");
+        return;
+    }
+
+    let phase_str = |p: WorkerPhase| match p {
+        WorkerPhase::AwaitingReady => "AwaitingReady",
+        WorkerPhase::Ready => "Ready",
+        WorkerPhase::ShuttingDown => "ShuttingDown",
+        WorkerPhase::Terminated => "Terminated",
+    };
+
+    for seed in 1_u64..=16 {
+        let mut rng = Rng64(seed.wrapping_mul(0xbf58_476d_1ce4_e5b9));
+        let mut model = WorkerLifecycleModel::spawn();
+        let mut respawns: u64 = 0;
+
+        let snapshot = |m: &WorkerLifecycleModel, respawns: u64| {
+            json!({
+                "phase": phase_str(m.phase),
+                "childAlive": m.child_alive,
+                "pipesOpen": m.pipes_open,
+                "reaped": m.reaped,
+                "desynced": m.desynced,
+                "respawns": respawns,
+                "ioWhileDeadBug": false
+            })
+        };
+
+        let mut trace = vec![json!({
+            "state": snapshot(&model, respawns)
+        })];
+
+        for _ in 0..24 {
+            let mut choices: Vec<&'static str> = Vec::new();
+            match model.phase {
+                WorkerPhase::AwaitingReady => {
+                    choices.push("ReadyOk");
+                    choices.push("ReadyErr");
+                    choices.push("RequestShutdown");
+                    choices.push("DropReap");
+                }
+                WorkerPhase::Ready => {
+                    choices.push("VocabOk");
+                    choices.push("DecodeOk");
+                    choices.push("TransactionProtocolErr");
+                    choices.push("TransactionTimeoutOrIoErr");
+                    choices.push("RequestShutdown");
+                    choices.push("DropReap");
+                }
+                WorkerPhase::ShuttingDown => {
+                    choices.push("DropReap");
+                }
+                WorkerPhase::Terminated => {
+                    if respawns < 2 {
+                        choices.push("Respawn");
+                    }
+                }
+            }
+            if choices.is_empty() {
+                break;
+            }
+            let action = choices[rng.range(choices.len())];
+            match action {
+                "ReadyOk" => assert!(model.ready_ok()),
+                "ReadyErr" => assert!(model.transaction_failed(false)),
+                "VocabOk" | "DecodeOk" => {}
+                "TransactionProtocolErr" => assert!(model.transaction_failed(true)),
+                "TransactionTimeoutOrIoErr" => assert!(model.transaction_failed(false)),
+                "RequestShutdown" => assert!(model.request_shutdown()),
+                "DropReap" => model.drop_reap(),
+                "Respawn" => {
+                    model = WorkerLifecycleModel::spawn();
+                    respawns += 1;
+                }
+                _ => unreachable!(),
+            }
+            trace.push(json!({
+                "action": action,
+                "state": snapshot(&model, respawns)
+            }));
+        }
+
+        let output = run_everystate_conform(
+            "docs/tla/WorkerIpcLifecycle.tla",
+            "docs/tla/WorkerIpcLifecycle.cfg",
+            &trace,
+        );
+        assert!(
+            output.status.success(),
+            "seed {seed} worker IPC trace failed everystate conform (code={:?}):\nstdout:\n{}\nstderr:\n{}",
+            output.status.code(),
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
 }
 
 #[test]

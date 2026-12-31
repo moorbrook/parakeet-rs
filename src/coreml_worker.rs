@@ -500,10 +500,9 @@ impl CoreMlWorkerBackend {
         let mut process = WorkerProcess::new(child, stdin, stdout)?;
         let ready = process
             .transaction(config.startup_timeout, |process, deadline| {
-                process.read_response(deadline)
+                process.read_ready_response(deadline)
             })
             .context("waiting for Core ML worker readiness")?;
-        ready.require_success("ready")?;
         let load_seconds = ready
             .load_seconds
             .ok_or_else(|| anyhow!("Core ML ready response omitted load_seconds"))?;
@@ -592,7 +591,7 @@ impl CoreMlWorkerBackend {
         let sample_count = validate_request(model_samples.len(), TARGET_SAMPLE_RATE)?;
 
         let mut process = self.process.lock();
-        if process.failed {
+        if !process.is_ready() {
             // Retry on a new request only: replaying audio after an uncertain
             // response could hide a failure. Spawn also reapplies vocabulary.
             *process = Self::spawn(&self.config)
@@ -604,11 +603,15 @@ impl CoreMlWorkerBackend {
             process
                 .write_request(&model_samples, TARGET_SAMPLE_RATE, sample_count, deadline)
                 .context("sending audio to Core ML worker")?;
-            process
+            let response = process
                 .read_response(deadline)
-                .context("reading Core ML worker result")
+                .context("reading Core ML worker result")?;
+            // Validate protocol success INSIDE the transaction so an `ok: false`
+            // response (which can leave stdin/stdout desynchronized) transitions
+            // the worker to `Terminated`, killing and reaping it immediately.
+            response.require_success("result")?;
+            Ok(response)
         })?;
-        response.require_success("result")?;
         *self.last_stages.lock() = response.stages.clone();
         drop(process);
         let decode_seconds = response
@@ -665,7 +668,11 @@ impl AsrBackend for CoreMlWorkerBackend {
     }
 
     fn auxiliary_resident_bytes(&self) -> Result<u64> {
-        let pid = self.process.lock().child.id();
+        let pid = self
+            .process
+            .lock()
+            .live_pid()
+            .ok_or_else(|| anyhow!("Core ML worker is not running"))?;
         crate::performance::resident_bytes(pid)
             .with_context(|| format!("reading Core ML worker {pid} resident set"))
     }
@@ -679,11 +686,35 @@ impl AsrBackend for CoreMlWorkerBackend {
     }
 }
 
-pub(crate) struct WorkerProcess {
+/// Explicit lifecycle phase of a [`WorkerProcess`] child and its framed IPC pipes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WorkerPhase {
+    /// Child spawned; waiting for the initial `"ready"` response.
+    AwaitingReady,
+    /// `"ready"` received; eligible for `PRKV` / `PRKT` / `VAD` transactions.
+    Ready,
+    /// Shutdown requested: pipes closed and `SIGKILL` sent; awaiting reap in `Drop`.
+    ShuttingDown,
+    /// Killed, reaped, and pipes dropped; no further I/O possible.
+    Terminated,
+}
+
+struct LiveWorker {
     child: Child,
     stdin: ChildStdin,
     stdout: ChildStdout,
-    failed: bool,
+}
+
+enum WorkerState {
+    AwaitingReady(LiveWorker),
+    Ready(LiveWorker),
+    ShuttingDown(Child),
+    Terminated,
+}
+
+pub(crate) struct WorkerProcess {
+    pid: u32,
+    state: WorkerState,
 }
 
 /// Preflight check matching the worker's `PRKV` frame limit so an oversized
@@ -705,15 +736,62 @@ pub fn validate_vocabulary_payload_size(terms: &[String], score: f32) -> Result<
 
 impl WorkerProcess {
     pub(crate) fn new(child: Child, stdin: ChildStdin, stdout: ChildStdout) -> Result<Self> {
-        let process = Self {
-            child,
-            stdin,
-            stdout,
-            failed: false,
-        };
-        set_nonblocking(process.stdin.as_raw_fd())?;
-        set_nonblocking(process.stdout.as_raw_fd())?;
-        Ok(process)
+        set_nonblocking(stdin.as_raw_fd())?;
+        set_nonblocking(stdout.as_raw_fd())?;
+        let pid = child.id();
+        Ok(Self {
+            pid,
+            state: WorkerState::AwaitingReady(LiveWorker {
+                child,
+                stdin,
+                stdout,
+            }),
+        })
+    }
+
+    pub(crate) fn phase(&self) -> WorkerPhase {
+        match self.state {
+            WorkerState::AwaitingReady(_) => WorkerPhase::AwaitingReady,
+            WorkerState::Ready(_) => WorkerPhase::Ready,
+            WorkerState::ShuttingDown(_) => WorkerPhase::ShuttingDown,
+            WorkerState::Terminated => WorkerPhase::Terminated,
+        }
+    }
+
+    pub(crate) fn is_ready(&self) -> bool {
+        matches!(self.state, WorkerState::Ready(_))
+    }
+
+    pub(crate) fn live_pid(&self) -> Option<u32> {
+        match self.state {
+            WorkerState::AwaitingReady(_) | WorkerState::Ready(_) => Some(self.pid),
+            WorkerState::ShuttingDown(_) | WorkerState::Terminated => None,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn last_pid(&self) -> u32 {
+        self.pid
+    }
+
+    #[cfg(test)]
+    pub(crate) fn mark_ready_for_test(&mut self) {
+        if let WorkerState::AwaitingReady(live) =
+            std::mem::replace(&mut self.state, WorkerState::Terminated)
+        {
+            self.state = WorkerState::Ready(live);
+        }
+    }
+
+    fn live_ready_mut(&mut self) -> Result<&mut LiveWorker> {
+        match &mut self.state {
+            WorkerState::Ready(live) => Ok(live),
+            WorkerState::AwaitingReady(_) => {
+                bail!("Core ML worker is awaiting ready handshake")
+            }
+            WorkerState::ShuttingDown(_) => bail!("Core ML worker is shutting down"),
+            WorkerState::Terminated => bail!("Core ML worker is terminated"),
+        }
     }
 
     pub(crate) fn transaction<T>(
@@ -721,28 +799,79 @@ impl WorkerProcess {
         timeout: Duration,
         operation: impl FnOnce(&mut Self, Instant) -> Result<T>,
     ) -> Result<T> {
+        if !matches!(
+            self.state,
+            WorkerState::AwaitingReady(_) | WorkerState::Ready(_)
+        ) {
+            bail!("Core ML worker is not live ({:?})", self.phase());
+        }
         let deadline = Instant::now()
             .checked_add(timeout)
             .ok_or_else(|| anyhow!("Core ML IPC timeout is too large"))?;
         let result = operation(self, deadline);
         if result.is_err() {
-            self.failed = true;
             self.terminate();
         }
         result
     }
 
     fn terminate(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        match std::mem::replace(&mut self.state, WorkerState::Terminated) {
+            WorkerState::AwaitingReady(mut live) | WorkerState::Ready(mut live) => {
+                drop(live.stdin);
+                drop(live.stdout);
+                let _ = live.child.kill();
+                let _ = live.child.wait();
+            }
+            WorkerState::ShuttingDown(mut child) => {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+            WorkerState::Terminated => {}
+        }
     }
 
+    /// Stop inference immediately by closing IPC pipes and signalling the child
+    /// without blocking the caller; `Drop` reaps the process afterwards.
     pub(crate) fn request_shutdown(&mut self) {
-        let _ = self.child.kill();
+        match std::mem::replace(&mut self.state, WorkerState::Terminated) {
+            WorkerState::AwaitingReady(mut live) | WorkerState::Ready(mut live) => {
+                drop(live.stdin);
+                drop(live.stdout);
+                let _ = live.child.kill();
+                self.state = WorkerState::ShuttingDown(live.child);
+            }
+            WorkerState::ShuttingDown(child) => {
+                self.state = WorkerState::ShuttingDown(child);
+            }
+            WorkerState::Terminated => {}
+        }
     }
 
     pub(crate) fn read_ready(&mut self, deadline: Instant) -> Result<()> {
-        self.read_response(deadline)?.require_success("ready")
+        self.read_ready_response(deadline).map(|_| ())
+    }
+
+    fn read_ready_response(&mut self, deadline: Instant) -> Result<WorkerResponse> {
+        let response = match &mut self.state {
+            WorkerState::AwaitingReady(live) => Self::read_response_from(&mut live.stdout, deadline)?,
+            other => bail!(
+                "read_ready called outside AwaitingReady (state={:?})",
+                match other {
+                    WorkerState::AwaitingReady(_) => WorkerPhase::AwaitingReady,
+                    WorkerState::Ready(_) => WorkerPhase::Ready,
+                    WorkerState::ShuttingDown(_) => WorkerPhase::ShuttingDown,
+                    WorkerState::Terminated => WorkerPhase::Terminated,
+                }
+            ),
+        };
+        response.require_success("ready")?;
+        if let WorkerState::AwaitingReady(live) =
+            std::mem::replace(&mut self.state, WorkerState::Terminated)
+        {
+            self.state = WorkerState::Ready(live);
+        }
+        Ok(response)
     }
 
     pub(crate) fn vad_probability(&mut self, samples: &[f32], deadline: Instant) -> Result<f32> {
@@ -765,8 +894,9 @@ impl WorkerProcess {
         sample_count: u32,
         deadline: Instant,
     ) -> Result<()> {
+        let live = self.live_ready_mut()?;
         let header = encode_header(sample_rate, sample_count);
-        write_before(&mut self.stdin, &header, deadline)?;
+        write_before(&mut live.stdin, &header, deadline)?;
 
         // The worker protocol is explicitly little-endian. Encoding without a
         // raw-slice cast keeps this safe and portable; IPC cost is measured by
@@ -775,7 +905,7 @@ impl WorkerProcess {
         for sample in samples {
             payload.extend_from_slice(&sample.to_le_bytes());
         }
-        write_before(&mut self.stdin, &payload, deadline)?;
+        write_before(&mut live.stdin, &payload, deadline)?;
         Ok(())
     }
 
@@ -795,9 +925,10 @@ impl WorkerProcess {
             );
         }
         let length = u32::try_from(payload.len()).context("vocabulary payload exceeds u32")?;
-        write_before(&mut self.stdin, &encode_vocabulary_header(length), deadline)?;
-        write_before(&mut self.stdin, &payload, deadline)?;
-        let response = self.read_response(deadline)?;
+        let live = self.live_ready_mut()?;
+        write_before(&mut live.stdin, &encode_vocabulary_header(length), deadline)?;
+        write_before(&mut live.stdin, &payload, deadline)?;
+        let response = Self::read_response_from(&mut live.stdout, deadline)?;
         response.require_success("vocabulary")?;
         Ok(VocabularyStatus {
             accepted: response
@@ -809,15 +940,89 @@ impl WorkerProcess {
     }
 
     fn read_response(&mut self, deadline: Instant) -> Result<WorkerResponse> {
+        let stdout = match &mut self.state {
+            WorkerState::AwaitingReady(live) | WorkerState::Ready(live) => &mut live.stdout,
+            WorkerState::ShuttingDown(_) => bail!("Core ML worker is shutting down"),
+            WorkerState::Terminated => bail!("Core ML worker is terminated"),
+        };
+        Self::read_response_from(stdout, deadline)
+    }
+
+    fn read_response_from(stdout: &mut ChildStdout, deadline: Instant) -> Result<WorkerResponse> {
         let mut length = [0_u8; 4];
-        read_before(&mut self.stdout, &mut length, deadline)?;
+        read_before(stdout, &mut length, deadline)?;
         let length = u32::from_le_bytes(length) as usize;
         if length > MAX_RESPONSE_BYTES {
             bail!("Core ML worker response is too large: {length} bytes");
         }
         let mut payload = vec![0_u8; length];
-        read_before(&mut self.stdout, &mut payload, deadline)?;
+        read_before(stdout, &mut payload, deadline)?;
         serde_json::from_slice(&payload).context("decoding Core ML worker response")
+    }
+}
+
+/// Pure, process-free mirror of [`WorkerProcess`]'s lifecycle transitions used
+/// by `state_machine_pbt` to verify every reachable transition against
+/// `docs/tla/WorkerIpcLifecycle.tla` via `everystate conform`.
+#[cfg(test)]
+pub(crate) struct WorkerLifecycleModel {
+    pub phase: WorkerPhase,
+    pub child_alive: bool,
+    pub pipes_open: bool,
+    pub reaped: bool,
+    pub desynced: bool,
+}
+
+#[cfg(test)]
+impl WorkerLifecycleModel {
+    pub(crate) fn spawn() -> Self {
+        Self {
+            phase: WorkerPhase::AwaitingReady,
+            child_alive: true,
+            pipes_open: true,
+            reaped: false,
+            desynced: false,
+        }
+    }
+
+    pub(crate) fn ready_ok(&mut self) -> bool {
+        if self.phase != WorkerPhase::AwaitingReady {
+            return false;
+        }
+        self.phase = WorkerPhase::Ready;
+        true
+    }
+
+    pub(crate) fn transaction_failed(&mut self, framing_desync: bool) -> bool {
+        if !matches!(self.phase, WorkerPhase::AwaitingReady | WorkerPhase::Ready) {
+            return false;
+        }
+        if framing_desync {
+            self.desynced = true;
+        }
+        self.terminate();
+        true
+    }
+
+    pub(crate) fn request_shutdown(&mut self) -> bool {
+        if !matches!(self.phase, WorkerPhase::AwaitingReady | WorkerPhase::Ready) {
+            return false;
+        }
+        self.pipes_open = false;
+        self.child_alive = false;
+        self.phase = WorkerPhase::ShuttingDown;
+        true
+    }
+
+    pub(crate) fn drop_reap(&mut self) {
+        self.terminate();
+    }
+
+    fn terminate(&mut self) {
+        self.pipes_open = false;
+        self.child_alive = false;
+        self.reaped = true;
+        self.phase = WorkerPhase::Terminated;
     }
 }
 
