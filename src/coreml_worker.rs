@@ -16,6 +16,7 @@ use std::io::{self, Read, Write};
 use std::os::fd::{AsRawFd, RawFd};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -408,9 +409,11 @@ fn discover_worker_path() -> Result<PathBuf> {
 }
 
 /// Start a worker and return it behind the stable app-facing ASR facade.
+/// Uses `.context(...)` so typed errors like [`VocabularyLoadError`] remain
+/// inspectable through `anyhow::Error::chain()`.
 pub fn load_coreml_worker(config: &CoreMlWorkerConfig) -> Result<(Asr, f64)> {
-    let backend = CoreMlWorkerBackend::spawn(config)
-        .map_err(|error| anyhow!("Core ML recognizer could not load: {error:#}"))?;
+    let backend =
+        CoreMlWorkerBackend::spawn(config).context("Core ML recognizer could not load")?;
     let load_seconds = backend.load_seconds;
     Ok((Asr::from_backend(Arc::new(backend)), load_seconds))
 }
@@ -576,12 +579,26 @@ impl CoreMlWorkerBackend {
 impl CoreMlWorkerBackend {
     /// One request/response round trip. Both trait entry points share it so the
     /// text a caller gets can never disagree with the spans beside it.
+    #[cfg(test)]
     fn decode(
         &self,
         samples: &[f32],
         sample_rate: u32,
         require_spans: bool,
     ) -> Result<(Decoded, Vec<TokenSpan>)> {
+        self.decode_cancellable(samples, sample_rate, require_spans, None)
+    }
+
+    fn decode_cancellable(
+        &self,
+        samples: &[f32],
+        sample_rate: u32,
+        require_spans: bool,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<(Decoded, Vec<TokenSpan>)> {
+        if cancel.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+            bail!("Core ML worker decode cancelled before dispatch");
+        }
         validate_request(samples.len(), sample_rate)?;
         // Production capture already delivers 16 kHz, so this borrows. File-fed
         // callers (the gold corpus is 48 kHz) convert here rather than leaving
@@ -591,6 +608,9 @@ impl CoreMlWorkerBackend {
         let sample_count = validate_request(model_samples.len(), TARGET_SAMPLE_RATE)?;
 
         let mut process = self.process.lock();
+        if cancel.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+            bail!("Core ML worker decode cancelled");
+        }
         if !process.is_ready() {
             // Retry on a new request only: replaying audio after an uncertain
             // response could hide a failure. Spawn also reapplies vocabulary.
@@ -599,30 +619,42 @@ impl CoreMlWorkerBackend {
                 .process
                 .into_inner();
         }
-        let response = process.transaction(self.config.request_timeout, |process, deadline| {
-            process
-                .write_request(&model_samples, TARGET_SAMPLE_RATE, sample_count, deadline)
-                .context("sending audio to Core ML worker")?;
-            let response = process
-                .read_response(deadline)
-                .context("reading Core ML worker result")?;
-            // Validate protocol success INSIDE the transaction so an `ok: false`
-            // response (which can leave stdin/stdout desynchronized) transitions
-            // the worker to `Terminated`, killing and reaping it immediately.
-            response.require_success("result")?;
-            Ok(response)
-        })?;
-        *self.last_stages.lock() = response.stages.clone();
+        let (text, decode_seconds, stages, token_spans) =
+            process.transaction(self.config.request_timeout, |process, deadline| {
+                process
+                    .write_request_cancellable(
+                        &model_samples,
+                        TARGET_SAMPLE_RATE,
+                        sample_count,
+                        deadline,
+                        cancel,
+                    )
+                    .context("sending audio to Core ML worker")?;
+                let response = process
+                    .read_response_cancellable(deadline, cancel)
+                    .context("reading Core ML worker result")?;
+                // Validate protocol success AND mandatory fields (`text`,
+                // `decode_seconds`) INSIDE the transaction so protocol errors
+                // transition the worker to `Terminated`, killing and reaping it
+                // immediately instead of leaving it `Ready`.
+                response.require_success("result")?;
+                let decode_seconds = response
+                    .decode_seconds
+                    .ok_or_else(|| anyhow!("Core ML result omitted decode_seconds"))?
+                    + response.resample_seconds.unwrap_or(0.0);
+                let text = response
+                    .text
+                    .ok_or_else(|| anyhow!("Core ML result omitted text"))?;
+                Ok((text, decode_seconds, response.stages, response.token_spans))
+            })?;
+        *self.last_stages.lock() = stages;
         drop(process);
-        let decode_seconds = response
-            .decode_seconds
-            .ok_or_else(|| anyhow!("Core ML result omitted decode_seconds"))?
-            + response.resample_seconds.unwrap_or(0.0);
+
         // Only the caller that asked for spans may fail for their absence. The
         // plain path does not read them, and it is the fallback every Hold
         // window failure lands on — making it depend on a field it ignores
         // would defeat the fallback for exactly the worker that needs it.
-        let spans = match (&response.token_spans, require_spans) {
+        let spans = match (&token_spans, require_spans) {
             (Some(spans), _) => spans.iter().map(TokenSpan::from).collect(),
             (None, false) => Vec::new(),
             (None, true) => bail!(
@@ -633,9 +665,7 @@ impl CoreMlWorkerBackend {
 
         Ok((
             Decoded {
-                text: response
-                    .text
-                    .ok_or_else(|| anyhow!("Core ML result omitted text"))?,
+                text,
                 audio_seconds: samples.len() as f32 / sample_rate as f32,
                 decode_seconds: decode_seconds as f32,
             },
@@ -651,7 +681,18 @@ impl AsrBackend for CoreMlWorkerBackend {
 
     fn transcribe(&self, samples: &[f32], sample_rate: u32) -> Result<Decoded> {
         Ok(self
-            .decode(samples, sample_rate, /* require_spans = */ false)?
+            .decode_cancellable(samples, sample_rate, /* require_spans = */ false, None)?
+            .0)
+    }
+
+    fn transcribe_cancellable(
+        &self,
+        samples: &[f32],
+        sample_rate: u32,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<Decoded> {
+        Ok(self
+            .decode_cancellable(samples, sample_rate, /* require_spans = */ false, cancel)?
             .0)
     }
 
@@ -664,7 +705,16 @@ impl AsrBackend for CoreMlWorkerBackend {
         samples: &[f32],
         sample_rate: u32,
     ) -> Result<(Decoded, Vec<TokenSpan>)> {
-        self.decode(samples, sample_rate, /* require_spans = */ true)
+        self.decode_cancellable(samples, sample_rate, /* require_spans = */ true, None)
+    }
+
+    fn transcribe_with_token_spans_cancellable(
+        &self,
+        samples: &[f32],
+        sample_rate: u32,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<(Decoded, Vec<TokenSpan>)> {
+        self.decode_cancellable(samples, sample_rate, /* require_spans = */ true, cancel)
     }
 
     fn auxiliary_resident_bytes(&self) -> Result<u64> {
@@ -753,18 +803,23 @@ pub fn validate_vocabulary_payload_size(terms: &[String], score: f32) -> Result<
 }
 
 impl WorkerProcess {
+    /// Construct `WorkerProcess` FIRST so `Drop` guarantees the child is
+    /// killed and reaped if fallible nonblocking pipe configuration fails.
     pub(crate) fn new(child: Child, stdin: ChildStdin, stdout: ChildStdout) -> Result<Self> {
-        set_nonblocking(stdin.as_raw_fd())?;
-        set_nonblocking(stdout.as_raw_fd())?;
         let pid = child.id();
-        Ok(Self {
+        let process = Self {
             pid,
             state: WorkerState::AwaitingReady(LiveWorker {
                 child,
                 stdin,
                 stdout,
             }),
-        })
+        };
+        if let WorkerState::AwaitingReady(live) = &process.state {
+            set_nonblocking(live.stdin.as_raw_fd())?;
+            set_nonblocking(live.stdout.as_raw_fd())?;
+        }
+        Ok(process)
     }
 
     pub(crate) fn phase(&self) -> WorkerPhase {
@@ -834,16 +889,32 @@ impl WorkerProcess {
     }
 
     fn terminate(&mut self) {
+        let reap_child = |mut child: Child| {
+            if let Err(err) = child.kill() {
+                if !matches!(
+                    err.kind(),
+                    io::ErrorKind::InvalidInput | io::ErrorKind::NotFound
+                ) {
+                    log::warn!("killing Core ML worker pid {} failed: {err}", child.id());
+                }
+            }
+            if let Err(err) = child.wait() {
+                if !matches!(
+                    err.kind(),
+                    io::ErrorKind::InvalidInput | io::ErrorKind::NotFound
+                ) {
+                    log::warn!("reaping Core ML worker pid {} failed: {err}", child.id());
+                }
+            }
+        };
         match std::mem::replace(&mut self.state, WorkerState::Terminated) {
-            WorkerState::AwaitingReady(mut live) | WorkerState::Ready(mut live) => {
+            WorkerState::AwaitingReady(live) | WorkerState::Ready(live) => {
                 drop(live.stdin);
                 drop(live.stdout);
-                let _ = live.child.kill();
-                let _ = live.child.wait();
+                reap_child(live.child);
             }
-            WorkerState::ShuttingDown(mut child) => {
-                let _ = child.kill();
-                let _ = child.wait();
+            WorkerState::ShuttingDown(child) => {
+                reap_child(child);
             }
             WorkerState::Terminated => {}
         }
@@ -872,7 +943,9 @@ impl WorkerProcess {
 
     fn read_ready_response(&mut self, deadline: Instant) -> Result<WorkerResponse> {
         let response = match &mut self.state {
-            WorkerState::AwaitingReady(live) => Self::read_response_from(&mut live.stdout, deadline)?,
+            WorkerState::AwaitingReady(live) => {
+                Self::read_response_from(&mut live.stdout, deadline, None)?
+            }
             other => bail!(
                 "read_ready called outside AwaitingReady (state={:?})",
                 match other {
@@ -912,9 +985,20 @@ impl WorkerProcess {
         sample_count: u32,
         deadline: Instant,
     ) -> Result<()> {
+        self.write_request_cancellable(samples, sample_rate, sample_count, deadline, None)
+    }
+
+    fn write_request_cancellable(
+        &mut self,
+        samples: &[f32],
+        sample_rate: u32,
+        sample_count: u32,
+        deadline: Instant,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<()> {
         let live = self.live_ready_mut()?;
         let header = encode_header(sample_rate, sample_count);
-        write_before(&mut live.stdin, &header, deadline)?;
+        write_before(&mut live.stdin, &header, deadline, cancel)?;
 
         // The worker protocol is explicitly little-endian. Encoding without a
         // raw-slice cast keeps this safe and portable; IPC cost is measured by
@@ -923,7 +1007,7 @@ impl WorkerProcess {
         for sample in samples {
             payload.extend_from_slice(&sample.to_le_bytes());
         }
-        write_before(&mut live.stdin, &payload, deadline)?;
+        write_before(&mut live.stdin, &payload, deadline, cancel)?;
         Ok(())
     }
 
@@ -944,9 +1028,9 @@ impl WorkerProcess {
         }
         let length = u32::try_from(payload.len()).context("vocabulary payload exceeds u32")?;
         let live = self.live_ready_mut()?;
-        write_before(&mut live.stdin, &encode_vocabulary_header(length), deadline)?;
-        write_before(&mut live.stdin, &payload, deadline)?;
-        let response = Self::read_response_from(&mut live.stdout, deadline)?;
+        write_before(&mut live.stdin, &encode_vocabulary_header(length), deadline, None)?;
+        write_before(&mut live.stdin, &payload, deadline, None)?;
+        let response = Self::read_response_from(&mut live.stdout, deadline, None)?;
         response.require_success("vocabulary")?;
         Ok(VocabularyStatus {
             accepted: response
@@ -958,23 +1042,35 @@ impl WorkerProcess {
     }
 
     fn read_response(&mut self, deadline: Instant) -> Result<WorkerResponse> {
+        self.read_response_cancellable(deadline, None)
+    }
+
+    fn read_response_cancellable(
+        &mut self,
+        deadline: Instant,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<WorkerResponse> {
         let stdout = match &mut self.state {
             WorkerState::AwaitingReady(live) | WorkerState::Ready(live) => &mut live.stdout,
             WorkerState::ShuttingDown(_) => bail!("Core ML worker is shutting down"),
             WorkerState::Terminated => bail!("Core ML worker is terminated"),
         };
-        Self::read_response_from(stdout, deadline)
+        Self::read_response_from(stdout, deadline, cancel)
     }
 
-    fn read_response_from(stdout: &mut ChildStdout, deadline: Instant) -> Result<WorkerResponse> {
+    fn read_response_from(
+        stdout: &mut ChildStdout,
+        deadline: Instant,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<WorkerResponse> {
         let mut length = [0_u8; 4];
-        read_before(stdout, &mut length, deadline)?;
+        read_before(stdout, &mut length, deadline, cancel)?;
         let length = u32::from_le_bytes(length) as usize;
         if length > MAX_RESPONSE_BYTES {
             bail!("Core ML worker response is too large: {length} bytes");
         }
         let mut payload = vec![0_u8; length];
-        read_before(stdout, &mut payload, deadline)?;
+        read_before(stdout, &mut payload, deadline, cancel)?;
         serde_json::from_slice(&payload).context("decoding Core ML worker response")
     }
 }
@@ -1065,14 +1161,30 @@ fn set_nonblocking(fd: RawFd) -> io::Result<()> {
     Ok(())
 }
 
-fn wait_before(fd: RawFd, events: libc::c_short, deadline: Instant) -> io::Result<()> {
+const CANCEL_POLL_SLICE_MS: i32 = 50;
+
+fn wait_before(
+    fd: RawFd,
+    events: libc::c_short,
+    deadline: Instant,
+    cancel: Option<&AtomicBool>,
+) -> io::Result<()> {
     loop {
+        if cancel.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+            return Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "Core ML worker IPC cancelled",
+            ));
+        }
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
             return Err(io::Error::new(io::ErrorKind::TimedOut,
                 "Core ML worker IPC deadline expired; worker stopped; retry dictation to restart it"));
         }
-        let millis = i32::try_from(remaining.as_millis().saturating_add(1)).unwrap_or(i32::MAX);
+        let mut millis = i32::try_from(remaining.as_millis().saturating_add(1)).unwrap_or(i32::MAX);
+        if cancel.is_some() {
+            millis = millis.min(CANCEL_POLL_SLICE_MS);
+        }
         let mut pollfd = libc::pollfd {
             fd,
             events,
@@ -1080,6 +1192,12 @@ fn wait_before(fd: RawFd, events: libc::c_short, deadline: Instant) -> io::Resul
         };
         // SAFETY: pollfd is valid for one descriptor and lives across this call.
         let ready = unsafe { libc::poll(&mut pollfd, 1, millis) };
+        if cancel.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+            return Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "Core ML worker IPC cancelled",
+            ));
+        }
         if ready > 0 && Instant::now() < deadline {
             return Ok(());
         } // EOF/error is reported by read/write.
@@ -1092,9 +1210,14 @@ fn wait_before(fd: RawFd, events: libc::c_short, deadline: Instant) -> io::Resul
     }
 }
 
-fn read_before(pipe: &mut ChildStdout, mut bytes: &mut [u8], deadline: Instant) -> io::Result<()> {
+fn read_before(
+    pipe: &mut ChildStdout,
+    mut bytes: &mut [u8],
+    deadline: Instant,
+    cancel: Option<&AtomicBool>,
+) -> io::Result<()> {
     while !bytes.is_empty() {
-        wait_before(pipe.as_raw_fd(), libc::POLLIN, deadline)?;
+        wait_before(pipe.as_raw_fd(), libc::POLLIN, deadline, cancel)?;
         match pipe.read(bytes) {
             Ok(0) => {
                 return Err(io::Error::new(
@@ -1114,9 +1237,14 @@ fn read_before(pipe: &mut ChildStdout, mut bytes: &mut [u8], deadline: Instant) 
     Ok(())
 }
 
-fn write_before(pipe: &mut ChildStdin, mut bytes: &[u8], deadline: Instant) -> io::Result<()> {
+fn write_before(
+    pipe: &mut ChildStdin,
+    mut bytes: &[u8],
+    deadline: Instant,
+    cancel: Option<&AtomicBool>,
+) -> io::Result<()> {
     while !bytes.is_empty() {
-        wait_before(pipe.as_raw_fd(), libc::POLLOUT, deadline)?;
+        wait_before(pipe.as_raw_fd(), libc::POLLOUT, deadline, cancel)?;
         match pipe.write(bytes) {
             Ok(0) => {
                 return Err(io::Error::new(
@@ -1273,7 +1401,7 @@ mod tests {
             CoreMlWorkerConfig::new(directory.path().join("missing-worker"), directory.path());
         let error = match load_coreml_worker(&config) {
             Ok(_) => panic!("a missing worker must fail setup"),
-            Err(error) => error.to_string(),
+            Err(error) => format!("{error:#}"),
         };
         assert!(
             error.starts_with("Core ML recognizer could not load:"),

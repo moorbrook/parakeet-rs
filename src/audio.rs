@@ -12,7 +12,7 @@
 //! 2. a `mpsc::Sender<Vec<f32>>` "tap" that hands the same 16 kHz chunks to the
 //!    VAD watcher in `streamer.rs` so it can react in real time.
 
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{channel, Sender};
 use std::sync::Arc;
 use std::thread::JoinHandle;
@@ -37,15 +37,19 @@ enum Cmd {
 }
 
 const CUTOFF_FROZEN_BIT: u64 = 1 << 63;
+const CUTOFF_IN_CALLBACK_BIT: u64 = 1 << 62;
+const CUTOFF_COUNT_MASK: u64 = !(CUTOFF_FROZEN_BIT | CUTOFF_IN_CALLBACK_BIT);
 
 /// Shared wait-free handle that lets Hold release (`Session::finalize`) freeze
 /// the audio capture cutoff immediately at the physical release edge, before
 /// the watcher thread finishes loading Hold VAD or drains queued frames.
 ///
-/// Bit 63 encodes the frozen flag and the low 63 bits hold the exact count of
-/// 16 kHz samples accepted into both the capture buffer and the VAD tap.
-/// Packing both into one atomic word makes `freeze_now()` wait-free and
-/// guarantees `buffer` and `tap` carry the exact same sample prefix.
+/// Bit 63 encodes the frozen flag, bit 62 records an in-flight pre-release
+/// callback that passed the source-acceptance fence BEFORE `freeze_now()`, and
+/// the low 62 bits hold the exact count of accepted 16 kHz samples. Fencing
+/// source input BEFORE pushing into the resampler keeps `freeze_now()` wait-free
+/// while ensuring a post-release callback can never mutate or dirty the filter
+/// state, so the pre-release resampler tail is always preserved cleanly.
 #[derive(Clone)]
 pub struct CaptureCutoffHandle {
     state: Arc<AtomicU64>,
@@ -58,11 +62,11 @@ impl CaptureCutoffHandle {
         }
     }
 
-    /// Freeze capture at the exact number of 16 kHz samples accepted so far.
-    /// Wait-free and idempotent: once frozen, no further samples are accepted.
+    /// Freeze capture so no future callback may enter the resampler or append
+    /// samples. Wait-free and idempotent.
     pub fn freeze_now(&self) -> usize {
         let prev = self.state.fetch_or(CUTOFF_FROZEN_BIT, Ordering::AcqRel);
-        (prev & !CUTOFF_FROZEN_BIT) as usize
+        (prev & CUTOFF_COUNT_MASK) as usize
     }
 
     pub(crate) fn is_frozen(&self) -> bool {
@@ -71,19 +75,20 @@ impl CaptureCutoffHandle {
 
     pub(crate) fn cutoff(&self) -> Option<usize> {
         let state = self.state.load(Ordering::Acquire);
-        ((state & CUTOFF_FROZEN_BIT) != 0).then_some((state & !CUTOFF_FROZEN_BIT) as usize)
+        ((state & CUTOFF_FROZEN_BIT) != 0).then_some((state & CUTOFF_COUNT_MASK) as usize)
     }
 
-    /// Atomically accept `sample_count` more samples iff the handle is not yet
-    /// frozen. Called under `buffer.lock()` right before extending `buffer`.
-    pub(crate) fn try_accept(&self, sample_count: usize) -> bool {
-        let add = sample_count as u64;
+    /// Source-acceptance fence called under `resampler.lock()` BEFORE pushing
+    /// into the resampler. Succeeds iff capture is not yet frozen, claiming
+    /// `CUTOFF_IN_CALLBACK_BIT` so this pre-release chunk can resample and
+    /// commit cleanly without risking post-release filter contamination.
+    pub(crate) fn try_enter_callback(&self) -> bool {
         let mut cur = self.state.load(Ordering::Acquire);
         loop {
-            if (cur & CUTOFF_FROZEN_BIT) != 0 {
+            if (cur & (CUTOFF_FROZEN_BIT | CUTOFF_IN_CALLBACK_BIT)) != 0 {
                 return false;
             }
-            let next = (cur & !CUTOFF_FROZEN_BIT).saturating_add(add) & !CUTOFF_FROZEN_BIT;
+            let next = cur | CUTOFF_IN_CALLBACK_BIT;
             match self
                 .state
                 .compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire)
@@ -92,6 +97,35 @@ impl CaptureCutoffHandle {
                 Err(observed) => cur = observed,
             }
         }
+    }
+
+    /// Complete an accepted pre-release callback, adding its emitted 16 kHz
+    /// sample count and clearing `CUTOFF_IN_CALLBACK_BIT` (preserving any
+    /// concurrent `CUTOFF_FROZEN_BIT` set while resampling ran).
+    pub(crate) fn finish_callback(&self, sample_count: usize) {
+        let add = sample_count as u64;
+        let mut cur = self.state.load(Ordering::Acquire);
+        loop {
+            let frozen = cur & CUTOFF_FROZEN_BIT;
+            let count = (cur & CUTOFF_COUNT_MASK).saturating_add(add) & CUTOFF_COUNT_MASK;
+            let next = frozen | count;
+            match self
+                .state
+                .compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire)
+            {
+                Ok(_) => return,
+                Err(observed) => cur = observed,
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn try_accept(&self, sample_count: usize) -> bool {
+        if !self.try_enter_callback() {
+            return false;
+        }
+        self.finish_callback(sample_count);
+        true
     }
 }
 
@@ -141,7 +175,6 @@ impl AudioCapture {
                 let sinks = Arc::new(CaptureSinks {
                     buffer: Mutex::new(Vec::with_capacity(TARGET_SAMPLE_RATE as usize * 30)),
                     resampler: Mutex::new(resampler),
-                    resampler_dirty: AtomicBool::new(false),
                     tap,
                     cutoff: cutoff_for_thread,
                     channels: config.channels(),
@@ -301,37 +334,46 @@ impl CallbackStats {
 
 /// Everything the realtime callback writes into, shared with the capture
 /// thread so it can flush the resampler and take the buffer after `stop()`.
-struct CaptureSinks {
+pub(crate) struct CaptureSinks {
     buffer: Mutex<Vec<f32>>,
     resampler: Mutex<Resampler>,
-    /// Set to `true` only if a callback pushed input into a non-pass-through
-    /// resampler and then lost the `cutoff.try_accept` race against `freeze_now`.
-    /// When `false`, every sample inside `resampler` came strictly from accepted
-    /// pre-release callbacks, so `drain_stopped_sinks` can safely flush the
-    /// exact pre-release filter tail (~6 samples at 44.1/48 kHz) without ever
-    /// leaking post-release audio.
-    resampler_dirty: AtomicBool,
     tap: Sender<Vec<f32>>,
     cutoff: CaptureCutoffHandle,
     channels: u16,
     callback: CallbackStats,
 }
 
+#[cfg(test)]
+impl CaptureSinks {
+    pub(crate) fn new_for_test(
+        device_rate: u32,
+        channels: u16,
+        cutoff: CaptureCutoffHandle,
+        tap: Sender<Vec<f32>>,
+    ) -> Self {
+        Self {
+            buffer: Mutex::new(Vec::new()),
+            resampler: Mutex::new(Resampler::new(device_rate).expect("resampler")),
+            tap,
+            cutoff,
+            channels,
+            callback: CallbackStats::new(),
+        }
+    }
+}
+
 /// Drain the captured buffer once the Core Audio stream is stopped (no
-/// callbacks can run). Respects any frozen cutoff while flushing the
-/// pre-release resampler tail whenever no rejected callback touched the filter.
-fn drain_stopped_sinks(sinks: &CaptureSinks) -> Vec<f32> {
+/// callbacks can run). Because `forward_samples` fences source acceptance
+/// BEFORE mutating the resampler, `resampler` only ever holds accepted
+/// pre-release filter state, so flushing always recovers the exact pre-release
+/// tail (~6 samples at 44.1/48 kHz) without ever leaking post-release audio.
+pub(crate) fn drain_stopped_sinks(sinks: &CaptureSinks) -> Vec<f32> {
     let mut buffer = sinks.buffer.lock();
     if let Some(limit) = sinks.cutoff.cutoff() {
         buffer.truncate(limit);
-        if !sinks.resampler_dirty.load(Ordering::Acquire) {
-            let tail = sinks.resampler.lock().flush();
-            buffer.extend_from_slice(&tail);
-        }
-    } else {
-        let tail = sinks.resampler.lock().flush();
-        buffer.extend_from_slice(&tail);
     }
+    let tail = sinks.resampler.lock().flush();
+    buffer.extend_from_slice(&tail);
     std::mem::take(&mut *buffer)
 }
 
@@ -358,7 +400,7 @@ fn to_mono(data: &[f32], channels: u16) -> Vec<f32> {
 ///
 /// The level meter reads the pre-resample mono chunk so the HUD keeps showing
 /// the device's own peak, independent of the filter.
-fn forward_samples(sinks: &CaptureSinks, floats: &[f32]) {
+pub(crate) fn forward_samples(sinks: &CaptureSinks, floats: &[f32]) {
     if sinks.cutoff.is_frozen() {
         return;
     }
@@ -366,12 +408,11 @@ fn forward_samples(sinks: &CaptureSinks, floats: &[f32]) {
     let mono = to_mono(floats, sinks.channels);
     crate::hud::set_audio_level(peak_amplitude(&mono));
 
-    // A device already at the target rate hands `mono` straight through rather
-    // than copying it, which is what `Resampler::push` borrowing its argument
-    // is for. Taking that branch before the borrow starts is what lets the
-    // owned `mono` move into the tap.
+    // Fence source acceptance BEFORE touching `resampler` so a callback that
+    // loses the race against `freeze_now()` never mutates filter state and
+    // can never cost the pre-release resampler tail.
     let mut resampler = sinks.resampler.lock();
-    if sinks.cutoff.is_frozen() {
+    if !sinks.cutoff.try_enter_callback() {
         return;
     }
     let is_pass_through = resampler.is_pass_through();
@@ -381,18 +422,14 @@ fn forward_samples(sinks: &CaptureSinks, floats: &[f32]) {
         resampler.push(&mono).into_owned()
     };
     if converted.is_empty() {
+        sinks.cutoff.finish_callback(0);
         drop(resampler);
         sinks.callback.record(started.elapsed().as_micros() as u64);
         return;
     }
     let mut buffer = sinks.buffer.lock();
-    if !sinks.cutoff.try_accept(converted.len()) {
-        if !is_pass_through {
-            sinks.resampler_dirty.store(true, Ordering::Release);
-        }
-        return;
-    }
     buffer.extend_from_slice(&converted);
+    sinks.cutoff.finish_callback(converted.len());
     drop(buffer);
     drop(resampler);
     let _ = sinks.tap.send(converted);
@@ -560,15 +597,7 @@ mod tests {
         let interleaved: Vec<f32> = frames.iter().flat_map(|&s| [s, s]).collect();
 
         let (tap, tap_rx) = channel::<Vec<f32>>();
-        let sinks = CaptureSinks {
-            buffer: Mutex::new(Vec::new()),
-            resampler: Mutex::new(Resampler::new(device_rate).expect("48k resampler")),
-            resampler_dirty: AtomicBool::new(false),
-            tap,
-            cutoff: CaptureCutoffHandle::new(),
-            channels: 2,
-            callback: CallbackStats::new(),
-        };
+        let sinks = CaptureSinks::new_for_test(device_rate, 2, CaptureCutoffHandle::new(), tap);
 
         let mut offset = 0;
         let mut sizes = [64_usize, 2, 1024, 7, 512].iter().copied().cycle();
@@ -603,15 +632,7 @@ mod tests {
     fn cutoff_freeze_blocks_post_release_samples_from_buffer_and_tap() {
         let (tap, tap_rx) = channel::<Vec<f32>>();
         let cutoff = CaptureCutoffHandle::new();
-        let sinks = CaptureSinks {
-            buffer: Mutex::new(Vec::new()),
-            resampler: Mutex::new(Resampler::new(TARGET_SAMPLE_RATE).expect("16k pass-through")),
-            resampler_dirty: AtomicBool::new(false),
-            tap,
-            cutoff: cutoff.clone(),
-            channels: 1,
-            callback: CallbackStats::new(),
-        };
+        let sinks = CaptureSinks::new_for_test(TARGET_SAMPLE_RATE, 1, cutoff.clone(), tap);
 
         let first = vec![0.25_f32; 512];
         let second = vec![0.5_f32; 512];
@@ -642,20 +663,17 @@ mod tests {
 
             let (tap, _tap_rx) = channel::<Vec<f32>>();
             let cutoff = CaptureCutoffHandle::new();
-            let sinks = CaptureSinks {
-                buffer: Mutex::new(Vec::new()),
-                resampler: Mutex::new(Resampler::new(device_rate).expect("resampler")),
-                resampler_dirty: AtomicBool::new(false),
-                tap,
-                cutoff: cutoff.clone(),
-                channels: 1,
-                callback: CallbackStats::new(),
-            };
+            let sinks = CaptureSinks::new_for_test(device_rate, 1, cutoff.clone(), tap);
 
             for chunk in pre_release.chunks(512) {
                 forward_samples(&sinks, chunk);
             }
+            // Interleaving check: simulate `freeze_now()` racing while a
+            // pre-release callback has entered `try_enter_callback` and then
+            // completes, followed by post-release callbacks.
+            assert!(cutoff.try_enter_callback());
             let _ = cutoff.freeze_now();
+            cutoff.finish_callback(0);
             for chunk in post_release.chunks(512) {
                 forward_samples(&sinks, chunk);
             }

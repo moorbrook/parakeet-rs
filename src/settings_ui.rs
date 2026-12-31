@@ -64,17 +64,25 @@ struct CapturedEdge {
     event_ts: f64,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct RecordingInterval {
+    start_ts: f64,
+    end_ts: f64,
+}
+
 /// Tolerance (seconds) between `NSEvent::timestamp()` and
 /// `CGEventGetTimestamp() / 1e9` for the same underlying HID event.
 const EVENT_TS_MATCH_TOLERANCE_S: f64 = 0.005;
 
-/// Maximum age (seconds) for retaining unmatched captured edges before pruning
-/// (prevents unbounded stale matches while surviving long callback stalls).
+/// Maximum age (seconds) for retaining unmatched captured edges and recent
+/// armed intervals before pruning (prevents unbounded stale matches while
+/// surviving long callback stalls).
 const CAPTURE_RETENTION_S: f64 = 15.0;
 
-/// Maximum number of recent captured edges retained concurrently so a second
-/// capture never overwrites an unprocessed first capture.
+/// Maximum number of recent captured edges / intervals retained concurrently
+/// so a second capture or idle cancel never overwrites an unprocessed one.
 const MAX_RECENT_CAPTURES: usize = 8;
+const MAX_RECENT_INTERVALS: usize = 8;
 
 /// Single source of truth for shortcut-recording armed state and native
 /// event-timestamp suppression checked across threads by the global HID tap,
@@ -83,29 +91,42 @@ const MAX_RECENT_CAPTURES: usize = 8;
 pub(crate) struct RecorderSuppressor {
     recording_started_ts: Option<f64>,
     recent_captures: Vec<CapturedEdge>,
+    recent_intervals: Vec<RecordingInterval>,
 }
 
 impl RecorderSuppressor {
-    const fn new() -> Self {
+    pub(crate) const fn new() -> Self {
         Self {
             recording_started_ts: None,
             recent_captures: Vec::new(),
+            recent_intervals: Vec::new(),
         }
     }
 
-    fn is_recording(&self) -> bool {
+    pub(crate) fn is_recording(&self) -> bool {
         self.recording_started_ts.is_some()
     }
 
-    fn arm(&mut self, now_ts: f64) {
+    pub(crate) fn arm(&mut self, now_ts: f64) {
         self.recording_started_ts = Some(now_ts);
     }
 
-    fn disarm_idle(&mut self) {
-        self.recording_started_ts = None;
+    /// Disarm without a captured shortcut, preserving `[start_ts, now_ts]` so
+    /// delayed HID/media callbacks that occurred while armed are still
+    /// classified accurately against the recording interval.
+    pub(crate) fn disarm_idle(&mut self, now_ts: f64) {
+        if let Some(start_ts) = self.recording_started_ts.take() {
+            let end_ts = now_ts.max(start_ts);
+            self.prune_older_than(end_ts - CAPTURE_RETENTION_S);
+            self.recent_intervals.push(RecordingInterval { start_ts, end_ts });
+            if self.recent_intervals.len() > MAX_RECENT_INTERVALS {
+                let excess = self.recent_intervals.len() - MAX_RECENT_INTERVALS;
+                self.recent_intervals.drain(..excess);
+            }
+        }
     }
 
-    fn record_capture(&mut self, keycode: Option<u16>, eject: bool, event_ts: f64) {
+    pub(crate) fn record_capture(&mut self, keycode: Option<u16>, eject: bool, event_ts: f64) {
         self.recording_started_ts = None;
         self.prune_older_than(event_ts - CAPTURE_RETENTION_S);
         self.recent_captures.push(CapturedEdge {
@@ -121,12 +142,22 @@ impl RecorderSuppressor {
 
     fn prune_older_than(&mut self, cutoff_ts: f64) {
         self.recent_captures.retain(|c| c.event_ts >= cutoff_ts);
+        self.recent_intervals.retain(|iv| iv.end_ts >= cutoff_ts);
     }
 
-    fn should_suppress_hid(&mut self, keycode: u16, event_ts: f64) -> bool {
-        if self.recording_started_ts.is_some() {
-            return true;
+    fn matches_active_or_recent_interval(&self, event_ts: f64) -> bool {
+        if let Some(start_ts) = self.recording_started_ts {
+            if event_ts + EVENT_TS_MATCH_TOLERANCE_S >= start_ts {
+                return true;
+            }
         }
+        self.recent_intervals.iter().any(|iv| {
+            event_ts + EVENT_TS_MATCH_TOLERANCE_S >= iv.start_ts
+                && event_ts <= iv.end_ts + EVENT_TS_MATCH_TOLERANCE_S
+        })
+    }
+
+    pub(crate) fn should_suppress_hid(&mut self, keycode: u16, event_ts: f64) -> bool {
         self.prune_older_than(event_ts - CAPTURE_RETENTION_S);
         if let Some(pos) = self.recent_captures.iter().position(|c| {
             !c.eject
@@ -136,13 +167,10 @@ impl RecorderSuppressor {
             self.recent_captures.remove(pos);
             return true;
         }
-        false
+        self.matches_active_or_recent_interval(event_ts)
     }
 
-    fn should_suppress_eject(&mut self, event_ts: f64) -> bool {
-        if self.recording_started_ts.is_some() {
-            return true;
-        }
+    pub(crate) fn should_suppress_eject(&mut self, event_ts: f64) -> bool {
         self.prune_older_than(event_ts - CAPTURE_RETENTION_S);
         if let Some(pos) = self.recent_captures.iter().position(|c| {
             c.eject && (event_ts - c.event_ts).abs() <= EVENT_TS_MATCH_TOLERANCE_S
@@ -150,7 +178,7 @@ impl RecorderSuppressor {
             self.recent_captures.remove(pos);
             return true;
         }
-        false
+        self.matches_active_or_recent_interval(event_ts)
     }
 }
 
@@ -165,7 +193,7 @@ fn arm_shortcut_recorder() {
 }
 
 fn disarm_shortcut_recorder_idle() {
-    RECORDER_STATE.lock().disarm_idle();
+    RECORDER_STATE.lock().disarm_idle(monotonic_uptime_secs());
 }
 
 fn disarm_with_captured_event(keycode: Option<u16>, eject: bool, event_ts: f64) {
@@ -1256,5 +1284,14 @@ mod tests {
         sup.record_capture(None, true, 101.000);
         assert!(sup.should_suppress_eject(101.002));
         assert!(!sup.should_suppress_eject(101.040));
+
+        // Pre-arm event delayed while armed is NOT suppressed; in-interval event IS suppressed
+        // even after idle disarm without a captured shortcut.
+        sup.arm(200.000);
+        assert!(!sup.should_suppress_hid(KeyCode::SPACE, 199.500));
+        assert!(sup.should_suppress_hid(KeyCode::SPACE, 200.100));
+        sup.disarm_idle(200.300);
+        assert!(sup.should_suppress_hid(KeyCode::SPACE, 200.200));
+        assert!(!sup.should_suppress_hid(KeyCode::SPACE, 200.400));
     }
 }

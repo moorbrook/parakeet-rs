@@ -3,6 +3,35 @@
 use std::path::Path;
 
 use anyhow::{Context, Result};
+use sha2::{Digest as _, Sha256};
+
+/// Content fingerprint of `vocabulary.txt`, computed from the exact same byte
+/// buffer parsed into active terms so revision identity and loaded terms can
+/// never diverge on concurrent edits or preserved-mtime replacements.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum VocabFingerprint {
+    Absent,
+    Unreadable,
+    Content([u8; 32]),
+}
+
+/// Read `vocabulary.txt` once into an immutable byte buffer, returning both
+/// its SHA-256 [`VocabFingerprint`] and parsed terms from that same buffer.
+pub fn read_terms_with_fingerprint(path: &Path) -> Result<(VocabFingerprint, Vec<String>)> {
+    match std::fs::read(path) {
+        Ok(bytes) => {
+            let digest: [u8; 32] = Sha256::digest(&bytes).into();
+            let raw = std::str::from_utf8(&bytes)
+                .with_context(|| format!("decoding {} as UTF-8", path.display()))?;
+            let terms = parse_terms(raw).into_iter().map(str::to_string).collect();
+            Ok((VocabFingerprint::Content(digest), terms))
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            Ok((VocabFingerprint::Absent, Vec::new()))
+        }
+        Err(error) => Err(error).with_context(|| format!("reading {}", path.display())),
+    }
+}
 
 /// Strip comments and blank lines from a raw `vocabulary.txt`, yielding
 /// the terms in file order.

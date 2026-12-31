@@ -420,6 +420,11 @@ pub struct PermissionMachine {
     /// left and returned) even when the app is active again by re-check
     /// time — the fallback must not fire then.
     input_request_activation_observed: bool,
+    /// Set once an activation refresh (or recheck) for the active Input
+    /// Monitoring request generation has already handled the grant, so a
+    /// delayed recheck timer cannot reopen a dashboard the user already
+    /// dismissed.
+    input_request_refresh_completed: bool,
 }
 
 impl PermissionMachine {
@@ -453,6 +458,10 @@ impl PermissionMachine {
 
     pub fn input_request_activation_observed(&self) -> bool {
         self.input_request_activation_observed
+    }
+
+    pub fn input_request_refresh_completed(&self) -> bool {
+        self.input_request_refresh_completed
     }
 
     pub fn primary_action(
@@ -513,8 +522,14 @@ impl PermissionMachine {
                 self.last_state = Some(state);
                 // A pending Input Monitoring re-check treats any activation as the
                 // consent alert having appeared and been handled; see
-                // `perform_input_monitoring_recheck`.
+                // `perform_input_monitoring_recheck`. If activation refreshed
+                // the dashboard (or observed Input Monitoring already granted),
+                // supersede the delayed recheck so it cannot later reopen a
+                // dismissed dashboard.
                 self.input_request_activation_observed = true;
+                if should_present || state.input_monitoring.is_granted() {
+                    self.input_request_refresh_completed = true;
+                }
                 if should_present {
                     vec![PermissionEffect::PresentDashboard(scope)]
                 } else {
@@ -587,6 +602,7 @@ impl PermissionMachine {
                 } else {
                     self.input_request_generation += 1;
                     self.input_request_activation_observed = false;
+                    self.input_request_refresh_completed = false;
                     vec![PermissionEffect::ScheduleInputRecheck {
                         permission,
                         scope,
@@ -610,7 +626,12 @@ impl PermissionMachine {
                     self.input_request_activation_observed,
                 ) {
                     InputMonitoringRecheckOutcome::Granted => {
-                        vec![PermissionEffect::ScheduleDashboard(scope)]
+                        if self.input_request_refresh_completed {
+                            Vec::new()
+                        } else {
+                            self.input_request_refresh_completed = true;
+                            vec![PermissionEffect::ScheduleDashboard(scope)]
+                        }
                     }
                     InputMonitoringRecheckOutcome::PromptLive => Vec::new(),
                     InputMonitoringRecheckOutcome::NeedsSettingsFallback => {

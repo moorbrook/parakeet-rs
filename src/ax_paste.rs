@@ -314,6 +314,8 @@ struct CFRange {
 }
 
 const K_AX_ERROR_SUCCESS: i32 = 0;
+const K_AX_ERROR_ATTRIBUTE_UNSUPPORTED: i32 = -25205;
+const K_AX_ERROR_NO_VALUE: i32 = -25212;
 const K_AX_VALUE_CF_RANGE_TYPE: u32 = 4;
 
 #[link(name = "CoreFoundation", kind = "framework")]
@@ -403,12 +405,25 @@ pub fn is_secure_event_input_enabled() -> bool {
 
 /// Fast check returning `true` if EITHER Carbon Secure Keyboard Entry OR an
 /// `AXSecureTextField` is currently active. Used by capture-time protection
-/// monitoring, pre-rewrite gates, and explicit Retry Copy safety checks.
+/// monitoring where only a positive protected signal discards audio.
 pub fn is_protected_input_active() -> bool {
     if is_secure_event_input_enabled() {
         return true;
     }
-    ax_is_secure_field_quick(0.02)
+    ax_probe_focused_element_quick(0.02).0 == ProtectionStatus::Protected
+}
+
+/// Fast 3-state probe returning `(ProtectionStatus, Option<(owner_pid, element)>)`
+/// so capture monitors and release snapshots can distinguish `Protected`,
+/// `VerifiedOrdinary`, and `Unknown` (never conflating AX IPC timeouts/errors
+/// with ordinary text fields) while tracking the focused element identity.
+pub(crate) fn probe_protection_and_element(
+    timeout_seconds: f32,
+) -> (ProtectionStatus, Option<(i32, AxElementHandle)>) {
+    if is_secure_event_input_enabled() {
+        return (ProtectionStatus::Protected, None);
+    }
+    ax_probe_focused_element_quick(timeout_seconds)
 }
 
 /// Classify the currently focused destination as `Protected`,
@@ -425,7 +440,7 @@ pub fn current_protection_status() -> ProtectionStatus {
     let Some((pid, _)) = frontmost_app() else {
         return ProtectionStatus::Unknown;
     };
-    if ax.element.is_some() && ax.owner_pid == Some(pid) {
+    if ax.subrole_verified && ax.element.is_some() && ax.owner_pid == Some(pid) {
         ProtectionStatus::VerifiedOrdinary
     } else {
         ProtectionStatus::Unknown
@@ -458,13 +473,22 @@ pub fn frontmost_app() -> Option<(i32, Option<String>)> {
 
 /// Enrich a synchronously pinned `(pinned_pid, pinned_bundle)` with AX element
 /// identity, owning PID, selection range, and protection status. If the active
-/// app switched before the async AX lookup ran (or AX ownership disagrees with
-/// `pinned_pid`), the target remains pinned to `pinned_pid` with
-/// `ProtectionStatus::Unknown` and no AX element so delivery fails closed
-/// instead of silently adopting the later app.
+/// app switched before the async AX lookup ran, if a previously observed
+/// pre-release AX element for `pinned_pid` changed to a different field, or if
+/// AX subrole/ownership could not be verified, the target remains pinned to
+/// `pinned_pid` with `ProtectionStatus::Unknown` and no AX element so delivery
+/// fails closed instead of adopting a later app or field.
 pub fn capture_focus_target_for_pinned(
     pinned_pid: i32,
     pinned_bundle: Option<String>,
+) -> FocusTarget {
+    capture_focus_target_for_pinned_with_expected(pinned_pid, pinned_bundle, None)
+}
+
+pub(crate) fn capture_focus_target_for_pinned_with_expected(
+    pinned_pid: i32,
+    pinned_bundle: Option<String>,
+    expected_element: Option<&AxElementHandle>,
 ) -> FocusTarget {
     if is_secure_event_input_enabled() {
         return FocusTarget {
@@ -488,7 +512,17 @@ pub fn capture_focus_target_for_pinned(
         };
     }
     let still_same_frontmost = frontmost_app().is_some_and(|(p, _)| p == pinned_pid);
-    if still_same_frontmost && ax.element.is_some() && ax.owner_pid == Some(pinned_pid) {
+    let matches_pre_release_field = match (expected_element, ax.element.as_ref()) {
+        (Some(pre), Some(cur)) => pre == cur,
+        (Some(_), None) => false,
+        (None, _) => true,
+    };
+    if still_same_frontmost
+        && ax.subrole_verified
+        && matches_pre_release_field
+        && ax.element.is_some()
+        && ax.owner_pid == Some(pinned_pid)
+    {
         FocusTarget {
             pid: pinned_pid,
             bundle_id: pinned_bundle,
@@ -533,11 +567,42 @@ pub fn is_safe_multiline_editor(bundle_id: &str) -> bool {
     )
 }
 
+/// True when `next_text` begins a prose sentence word after a period
+/// (`Next`, `Second.`, `I`, `I'm`, `I went`, `(note)`, `"Hello"`), as opposed
+/// to an all-caps file extension (`RS`, `TXT`, `MD`) or lowercase identifier
+/// (`rs`, `five`) or decimal digit (`5`).
+fn starts_prose_sentence(next_text: &str) -> bool {
+    let mut chars = next_text.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    if matches!(first, '(' | '[' | '{' | '"' | '\'' | '“' | '‘') {
+        return true;
+    }
+    if first.is_ascii_digit() || first.is_lowercase() {
+        return false;
+    }
+    if first.is_uppercase() {
+        return match chars.next() {
+            // Standalone single-letter pronoun `"I"` / `"A"` (or followed by space/apostrophe).
+            None => first == 'I' || first == 'A',
+            Some(second) => {
+                second.is_lowercase()
+                    || ((first == 'I' || first == 'A')
+                        && (second.is_whitespace() || matches!(second, '\'' | '’')))
+            }
+        };
+    }
+    // Non-cased scripts (CJK, Kana, Hangul, Arabic, Hebrew, etc.).
+    first.is_alphabetic()
+}
+
 /// Whether prepending a single space avoids gluing `next_text` onto the
 /// character immediately before the caret (`prev_char`), while keeping
-/// replacement selections, numeric runs (`3` + `5`), numeric commas (`3,` +
-/// `5`), decimals (`3.` + `5`), and lowercase dotted identifiers (`part.` +
-/// `rs`) intact, and separating sentences (`3.` + `Next`, `end.` + `Second.`).
+/// replacement selections, numeric/code runs (`3` + `5`, `AB` + `12`, `12` + `AB`),
+/// numeric commas (`3,` + `5`), decimals (`3.` + `5`), and dotted identifiers
+/// or extensions (`part.` + `rs`, `part.` + `RS`) intact, and separating prose
+/// sentences (`3.` + `Next`, `end.` + `Second.`, `hello` + `world`).
 pub fn needs_leading_space(
     prev_prev: Option<char>,
     prev_char: Option<char>,
@@ -559,8 +624,12 @@ pub fn needs_leading_space(
         return false;
     }
 
-    // Keep digit runs (`3` + `5` -> `35`) and numeric commas (`3,` + `5` -> `3,5`) intact.
-    if prev.is_ascii_digit() && next.is_ascii_digit() {
+    // Keep numeric runs (`3` + `5`), code tokens (`AB` + `12`, `12` + `AB`),
+    // and numeric commas (`3,` + `5`) intact.
+    if prev.is_ascii_digit() && next.is_ascii_alphanumeric() {
+        return false;
+    }
+    if prev.is_ascii_uppercase() && next.is_ascii_digit() {
         return false;
     }
     if prev == ',' && prev_prev.is_some_and(|c| c.is_ascii_digit()) && next.is_ascii_digit() {
@@ -568,18 +637,24 @@ pub fn needs_leading_space(
     }
 
     // Distinguish sentence-ending period (`3.` + `Next`, `end.` + `Second.`, `done.` + `(note)`)
-    // from decimals (`3.` + `5`, `.` + `5`) and dotted identifiers (`part.` + `rs`, `3.` + `five`).
+    // from decimals (`3.` + `5`, `.` + `5`) and dotted identifiers/extensions
+    // (`part.` + `rs`, `part.` + `RS`, `3.` + `five`).
     if prev == '.' {
-        if next.is_ascii_digit() || next.is_lowercase() {
+        return starts_prose_sentence(next_text);
+    }
+
+    // For two adjacent letters/tokens, require positive prose evidence on `prev`:
+    // lowercase/non-cased letter, sentence-ending/closing punctuation, or an
+    // isolated capital pronoun (`I`), never all-caps identifier runs (`AB` + `CD`).
+    if prev.is_ascii_uppercase() {
+        let prev_is_caps_run = prev_prev.is_some_and(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_');
+        if prev_is_caps_run {
             return false;
         }
-        return next.is_uppercase()
-            || next.is_alphabetic()
-            || matches!(next, '(' | '[' | '{' | '"' | '\'' | '“' | '‘');
+        return next.is_lowercase() || matches!(next, '(' | '[' | '{' | '"' | '\'' | '“' | '‘');
     }
 
     prev.is_alphabetic()
-        || prev.is_ascii_digit()
         || matches!(prev, '!' | '?' | ',' | ';' | ')' | ']' | '}' | '”' | '’')
 }
 
@@ -763,13 +838,17 @@ fn ax_read_char_before(focused_elem: *mut c_void, utf16_end: isize) -> Option<(c
     }
 }
 
-/// Fast subrole-only probe returning `true` when the currently focused UI
-/// element reports `AXSubrole == "AXSecureTextField"`.
-fn ax_is_secure_field_quick(timeout_seconds: f32) -> bool {
+/// Fast 3-state focused-element probe returning `(ProtectionStatus, Option<(owner_pid, element)>)`.
+/// Distinguishes `Protected` (`AXSecureTextField`), `VerifiedOrdinary`
+/// (`AXSubrole` verified non-secure or explicitly unsupported/absent), and
+/// `Unknown` (AX IPC failure/timeout or missing owning PID).
+fn ax_probe_focused_element_quick(
+    timeout_seconds: f32,
+) -> (ProtectionStatus, Option<(i32, AxElementHandle)>) {
     // SAFETY: `AXUIElementCreateSystemWide` returns an owned `AXUIElementRef`.
     let system_wide = unsafe { AXUIElementCreateSystemWide() };
     if system_wide.is_null() {
-        return false;
+        return (ProtectionStatus::Unknown, None);
     }
     let _sys_guard = CfGuard(system_wide.cast());
     // SAFETY: valid `AXUIElementRef`; bounds AX IPC latency.
@@ -786,14 +865,15 @@ fn ax_is_secure_field_quick(timeout_seconds: f32) -> bool {
         )
     };
     if err != K_AX_ERROR_SUCCESS {
-        return false;
+        return (ProtectionStatus::Unknown, None);
     }
     let Some(focused_handle) = try_wrap_ax_element(focused_ref) else {
-        return false;
+        return (ProtectionStatus::Unknown, None);
     };
     let focused_elem = focused_handle.0 as *mut c_void;
     // SAFETY: verified `AXUIElementRef`; bounds AX IPC latency.
     unsafe { AXUIElementSetMessagingTimeout(focused_elem, timeout_seconds) };
+    let owner_pid = ax_element_pid(focused_elem);
 
     let subrole_attr = CFString::new("AXSubrole");
     let mut subrole_ref: CFTypeRef = ptr::null();
@@ -805,12 +885,24 @@ fn ax_is_secure_field_quick(timeout_seconds: f32) -> bool {
             &mut subrole_ref,
         )
     };
-    if subrole_err == K_AX_ERROR_SUCCESS {
-        if let Some(subrole) = try_wrap_cf_string(subrole_ref) {
-            return subrole == "AXSecureTextField";
+    let subrole_verified = match subrole_err {
+        K_AX_ERROR_SUCCESS => match try_wrap_cf_string(subrole_ref) {
+            Some(subrole) if subrole == "AXSecureTextField" => {
+                return (ProtectionStatus::Protected, None);
+            }
+            Some(_) => true,
+            None => false,
+        },
+        K_AX_ERROR_ATTRIBUTE_UNSUPPORTED | K_AX_ERROR_NO_VALUE => true,
+        _ => false,
+    };
+
+    if subrole_verified {
+        if let Some(pid) = owner_pid {
+            return (ProtectionStatus::VerifiedOrdinary, Some((pid, focused_handle)));
         }
     }
-    false
+    (ProtectionStatus::Unknown, None)
 }
 
 /// Read-only Accessibility snapshot of the focused UI element.
@@ -818,6 +910,7 @@ fn ax_is_secure_field_quick(timeout_seconds: f32) -> bool {
 struct FocusedAxContext {
     element: Option<AxElementHandle>,
     owner_pid: Option<i32>,
+    subrole_verified: bool,
     is_secure_field: bool,
     is_multiline_text_area: bool,
     selection: Option<SelectionRange>,
@@ -872,13 +965,20 @@ fn ax_focused_context(read_context_chars: bool) -> FocusedAxContext {
             &mut subrole_ref,
         )
     };
-    if subrole_err == K_AX_ERROR_SUCCESS {
-        if let Some(subrole) = try_wrap_cf_string(subrole_ref) {
-            if subrole == "AXSecureTextField" {
-                ctx.is_secure_field = true;
-                return ctx;
+    match subrole_err {
+        K_AX_ERROR_SUCCESS => {
+            if let Some(subrole) = try_wrap_cf_string(subrole_ref) {
+                if subrole == "AXSecureTextField" {
+                    ctx.is_secure_field = true;
+                    return ctx;
+                }
+                ctx.subrole_verified = true;
             }
         }
+        K_AX_ERROR_ATTRIBUTE_UNSUPPORTED | K_AX_ERROR_NO_VALUE => {
+            ctx.subrole_verified = true;
+        }
+        _ => {}
     }
 
     let role_attr = CFString::new("AXRole");
@@ -1054,6 +1154,7 @@ fn verify_target_match<E: PartialEq>(
     current: TargetSnapshot<'_, E>,
     self_pid: i32,
     caret: Option<&mut CaretExpectation>,
+    require_selection: bool,
     unsent_text: &str,
 ) -> Result<bool, DeliveryError> {
     if current.protection == ProtectionStatus::Protected
@@ -1061,6 +1162,29 @@ fn verify_target_match<E: PartialEq>(
     {
         log::warn!("ax_paste: protected input active; withholding synthetic keystrokes");
         return Err(DeliveryError::SecureInput {
+            unsent: unsent_text.to_string(),
+        });
+    }
+
+    // Verify original target identity and protection FIRST so an unverified
+    // original destination NEVER produces clipboard-eligible `FocusChanged`,
+    // even if focus later moved to another app or to Parakeet itself.
+    let Some(expected_pid) = expected.pid else {
+        log::warn!(
+            "ax_paste: original dictation target unavailable; withholding synthetic keystrokes"
+        );
+        return Err(DeliveryError::UnverifiedTarget {
+            unsent: unsent_text.to_string(),
+        });
+    };
+    if expected.protection != ProtectionStatus::VerifiedOrdinary
+        || expected.element.is_none()
+        || expected.owner_pid != Some(expected_pid)
+    {
+        log::warn!(
+            "ax_paste: original target AX identity/protection unverified for pid {expected_pid}; withholding"
+        );
+        return Err(DeliveryError::UnverifiedTarget {
             unsent: unsent_text.to_string(),
         });
     }
@@ -1077,14 +1201,6 @@ fn verify_target_match<E: PartialEq>(
             unsent: unsent_text.to_string(),
         });
     }
-    let Some(expected_pid) = expected.pid else {
-        log::warn!(
-            "ax_paste: original dictation target unavailable; withholding synthetic keystrokes"
-        );
-        return Err(DeliveryError::UnverifiedTarget {
-            unsent: unsent_text.to_string(),
-        });
-    };
     if current_pid != expected_pid {
         log::warn!(
             "ax_paste: focus moved from pid {expected_pid} to pid {current_pid}; withholding"
@@ -1099,18 +1215,14 @@ fn verify_target_match<E: PartialEq>(
         });
     }
 
-    // Require verified AX element identity AND owning-PID consistency on both
-    // the original and current snapshots — missing AX identity never acts as a
-    // wildcard.
-    if expected.protection != ProtectionStatus::VerifiedOrdinary
-        || current.protection != ProtectionStatus::VerifiedOrdinary
-        || expected.element.is_none()
+    // Require verified AX element identity AND owning-PID consistency on the
+    // current snapshot too — missing AX identity never acts as a wildcard.
+    if current.protection != ProtectionStatus::VerifiedOrdinary
         || current.element.is_none()
-        || expected.owner_pid != Some(expected_pid)
         || current.owner_pid != Some(current_pid)
     {
         log::warn!(
-            "ax_paste: unverified AX element/ownership for pid {current_pid}; withholding"
+            "ax_paste: current AX element/ownership unverified for pid {current_pid}; withholding"
         );
         return Err(DeliveryError::UnverifiedTarget {
             unsent: unsent_text.to_string(),
@@ -1125,7 +1237,15 @@ fn verify_target_match<E: PartialEq>(
     }
 
     match (expected.selection, current.selection, caret) {
-        (None, None, _) => Ok(true),
+        (None, None, _) if !require_selection => Ok(true),
+        (None, None, _) => {
+            log::warn!(
+                "ax_paste: AXSelectedTextRange unavailable for multi-chunk post; withholding"
+            );
+            Err(DeliveryError::UnverifiedTarget {
+                unsent: unsent_text.to_string(),
+            })
+        }
         (Some(_), None, _) | (None, Some(_), _) => {
             log::warn!(
                 "ax_paste: selection availability changed from {:?} to {:?}; withholding",
@@ -1169,6 +1289,7 @@ fn verify_target_precondition(
     expected_target: Option<&FocusTarget>,
     read_context_chars: bool,
     caret: Option<&mut CaretExpectation>,
+    require_selection: bool,
     unsent_text: &str,
 ) -> Result<(Option<String>, FocusedAxContext, bool), DeliveryError> {
     // Protected status ALWAYS takes precedence over every clipboard-eligible
@@ -1192,8 +1313,13 @@ fn verify_target_precondition(
     let current = frontmost_app();
     let current_pid = current.as_ref().map(|(pid, _)| *pid);
     let current_bundle = current.and_then(|(_, bundle)| bundle);
-    let current_protection = match (current_pid, ax_ctx.element.is_some(), ax_ctx.owner_pid) {
-        (Some(pid), true, Some(owner)) if owner == pid => ProtectionStatus::VerifiedOrdinary,
+    let current_protection = match (
+        current_pid,
+        ax_ctx.subrole_verified,
+        ax_ctx.element.is_some(),
+        ax_ctx.owner_pid,
+    ) {
+        (Some(pid), true, true, Some(owner)) if owner == pid => ProtectionStatus::VerifiedOrdinary,
         _ => ProtectionStatus::Unknown,
     };
     let self_pid = std::process::id() as i32;
@@ -1215,6 +1341,7 @@ fn verify_target_precondition(
         },
         self_pid,
         caret,
+        require_selection,
         unsent_text,
     )?;
 
@@ -1275,8 +1402,13 @@ pub fn insert_text_with_target(
         .and_then(|t| t.selection)
         .map(CaretExpectation::new);
 
-    let (current_bundle, ax_ctx, _) =
-        verify_target_precondition(expected_target, true, caret_tracker.as_mut(), text)?;
+    let (current_bundle, ax_ctx, _) = verify_target_precondition(
+        expected_target,
+        true,
+        caret_tracker.as_mut(),
+        false,
+        text,
+    )?;
 
     // Preflight ALL control characters before building or posting any chunk.
     check_controls_for_target(text, current_bundle.as_deref(), ax_ctx.is_multiline_text_area)?;
@@ -1301,6 +1433,12 @@ pub fn insert_text_with_target(
             unsent: text.to_string(),
         }
     })?;
+    let require_selection = chunks.len() > 1;
+    if require_selection && expected_target.and_then(|t| t.selection).is_none() {
+        return Err(DeliveryError::UnverifiedTarget {
+            unsent: text.to_string(),
+        });
+    }
 
     // Private event source isolates synthetic insertion from physical held
     // modifiers (e.g. a lingering Command/Shift from the Hold hotkey release).
@@ -1353,6 +1491,7 @@ pub fn insert_text_with_target(
                 expected_target,
                 false,
                 caret_tracker.as_mut(),
+                require_selection,
                 unsent_slice,
             )?;
             check_controls_for_target(
@@ -1360,8 +1499,16 @@ pub fn insert_text_with_target(
                 bundle_now.as_deref(),
                 ctx_now.is_multiline_text_area,
             )?;
-            if caught_up || idx == 0 || Instant::now() >= sync_deadline {
+            if caught_up || idx == 0 {
                 break;
+            }
+            if Instant::now() >= sync_deadline {
+                log::warn!(
+                    "ax_paste: caret did not advance to expected UTF-16 position within {MAX_CARET_SYNC_WAIT:?}; withholding suffix"
+                );
+                return Err(DeliveryError::FocusChanged {
+                    unsent: unsent_slice.to_string(),
+                });
             }
             std::thread::sleep(Duration::from_millis(2));
         }
@@ -1559,13 +1706,18 @@ mod tests {
 
         // Non-empty replacement selection must not insert space.
         assert!(!needs_leading_space(Some('o'), Some('o'), true, "baz"));
-        // Numeric runs, numeric commas, decimals, and dotted lowercase identifiers stay intact.
+        // Numeric runs, code tokens, numeric commas, decimals, and dotted
+        // identifiers/extensions stay intact.
         assert!(!needs_leading_space(None, Some('3'), false, "5"));
+        assert!(!needs_leading_space(Some('A'), Some('B'), false, "12"));
+        assert!(!needs_leading_space(Some('1'), Some('2'), false, "AB"));
         assert!(!needs_leading_space(Some('3'), Some(','), false, "5"));
         assert!(!needs_leading_space(Some('3'), Some('.'), false, "5"));
         assert!(!needs_leading_space(None, Some('.'), false, "5"));
         assert!(!needs_leading_space(Some('t'), Some('.'), false, "rs"));
+        assert!(!needs_leading_space(Some('t'), Some('.'), false, "RS"));
         assert!(!needs_leading_space(Some('3'), Some('.'), false, "five"));
+        assert!(needs_leading_space(Some('d'), Some('.'), false, "I went"));
 
         // Do not add space after whitespace, opening delimiters, quotes, or unknown context.
         assert!(!needs_leading_space(None, None, false, "Hello"));
@@ -1650,6 +1802,7 @@ mod tests {
                 ),
                 999,
                 Some(&mut tracker),
+                true,
                 "hello",
             ),
             Ok(true)
@@ -1678,6 +1831,7 @@ mod tests {
                 ),
                 999,
                 Some(&mut tracker),
+                true,
                 "suffix",
             ),
             Ok(true)
@@ -1700,6 +1854,7 @@ mod tests {
                 ),
                 999,
                 Some(&mut tracker),
+                true,
                 "suffix",
             ),
             Err(DeliveryError::FocusChanged {
@@ -1707,29 +1862,52 @@ mod tests {
             })
         );
 
-        // Missing original AX identity MUST fail closed as UnverifiedTarget (never wildcard).
+        // Missing original AX identity MUST fail closed as UnverifiedTarget even
+        // if focus moved to another verified ordinary app or Parakeet itself.
         assert_eq!(
             verify_target_match(
+                snap(Some(100), None, None, None, ProtectionStatus::Unknown),
                 snap(
-                    Some(100),
-                    None,
-                    None,
-                    None,
-                    ProtectionStatus::Unknown,
-                ),
-                snap(
-                    Some(100),
-                    Some(&1_u32),
-                    Some(100),
+                    Some(200),
+                    Some(&2_u32),
+                    Some(200),
                     Some(sel_a),
                     ProtectionStatus::VerifiedOrdinary,
                 ),
                 999,
                 None,
+                false,
                 "private",
             ),
             Err(DeliveryError::UnverifiedTarget {
                 unsent: "private".into(),
+            })
+        );
+
+        // Multi-chunk post requires a readable AX selection range (both None rejected).
+        assert_eq!(
+            verify_target_match(
+                snap(
+                    Some(100),
+                    Some(&1_u32),
+                    Some(100),
+                    None,
+                    ProtectionStatus::VerifiedOrdinary,
+                ),
+                snap(
+                    Some(100),
+                    Some(&1_u32),
+                    Some(100),
+                    None,
+                    ProtectionStatus::VerifiedOrdinary,
+                ),
+                999,
+                None,
+                true,
+                "multi-chunk",
+            ),
+            Err(DeliveryError::UnverifiedTarget {
+                unsent: "multi-chunk".into(),
             })
         );
 
@@ -1752,6 +1930,7 @@ mod tests {
                 ),
                 999,
                 None,
+                false,
                 "private",
             ),
             Err(DeliveryError::UnverifiedTarget {
@@ -1769,15 +1948,10 @@ mod tests {
                     Some(sel_a),
                     ProtectionStatus::VerifiedOrdinary,
                 ),
-                snap(
-                    Some(200),
-                    None,
-                    None,
-                    None,
-                    ProtectionStatus::Protected,
-                ),
+                snap(Some(200), None, None, None, ProtectionStatus::Protected),
                 999,
                 None,
+                false,
                 "残りの文",
             ),
             Err(DeliveryError::SecureInput {

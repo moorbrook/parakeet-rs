@@ -287,28 +287,13 @@ fn install_runtime_state(mtm: MainThreadMarker) -> anyhow::Result<()> {
         effective_hotkey = fallback;
     }
 
-    let app_for_press = Arc::clone(&app);
-    let app_for_release = Arc::clone(&app);
-    let on_press: hotkey::PressFn = Arc::new(move |latch_id| {
-        if app_for_press.fsm.state() != crate::app::DictationState::Idle
-            || permissions::ensure_dictation_ready()
-        {
-            app_for_press.on_hotkey_press_with_latch(latch_id);
-        } else if let Some(id) = latch_id {
-            if let Some(handle) = app_for_press.hotkey.lock().as_ref() {
-                handle.release_unclaimed_latch(id);
-            }
-        }
-    });
-    let on_release: hotkey::ReleaseFn =
-        Arc::new(move |session_gen| app_for_release.on_hotkey_release_for(session_gen));
-    let input_monitoring_granted = match hotkey::register(&effective_hotkey, on_press, on_release, mtm)
-    {
-        Ok(handle) => {
-            let granted = handle.input_monitoring_granted_at_registration();
-            *app.hotkey.lock() = Some(handle);
-            granted
-        }
+    let initial_trigger_mode = crate::app::effective_trigger_mode(&app.settings.load());
+    let input_monitoring_granted = match app.register_global_hotkey(
+        &effective_hotkey,
+        initial_trigger_mode,
+        mtm,
+    ) {
+        Ok(granted) => granted,
         Err(err) => {
             log::error!("global hotkey detector failed ({err:#}); menu-bar dictation remains active");
             menubar::set_notice("Global shortcut unavailable — use menu bar to dictate");

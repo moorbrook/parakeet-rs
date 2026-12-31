@@ -330,12 +330,25 @@ pub fn install(mtm: MainThreadMarker) {
     });
 }
 
+/// Allocate the next monotonic HUD state sequence number. Called under
+/// `DictationFsm`'s lock at the exact authoritative state transition so a
+/// delayed announcement from an older session can never acquire a higher
+/// sequence number than a newer `Listening` session.
+pub fn next_state_seq() -> u64 {
+    HUD_STATE_SEQ.fetch_add(1, Ordering::AcqRel) + 1
+}
+
+/// Show/hide + re-label the HUD using a pre-allocated authoritative sequence
+/// number from [`next_state_seq`].
+pub fn show_state_seq(seq: u64, state: DictationState) {
+    dispatch_to_main(move || show_state_main(seq, state));
+}
+
 /// Show/hide + re-label the HUD based on the current dictation state.
 /// Safe to call from any thread; stamped with a monotonic sequence number so
 /// queued off-main dispatches never overwrite a newer main-thread update.
 pub fn show_state(state: DictationState) {
-    let seq = HUD_STATE_SEQ.fetch_add(1, Ordering::AcqRel) + 1;
-    dispatch_to_main(move || show_state_main(seq, state));
+    show_state_seq(next_state_seq(), state);
 }
 
 fn show_state_main(seq: u64, state: DictationState) {

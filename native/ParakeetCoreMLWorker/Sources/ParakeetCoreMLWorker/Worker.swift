@@ -306,16 +306,29 @@ private struct WorkerResponse: Encodable {
         )
     }
 
-    /// Upper bound on echoed diagnostic vocabulary entries so large custom
-    /// vocabularies (e.g. 100k terms within the 1 MiB request cap) never blow
-    /// past `maximumResponseBytes` while still reporting the exact
-    /// `vocabularyAccepted` count.
+    /// Upper bounds on echoed diagnostic vocabulary entries so large custom
+    /// vocabularies (including 256 multi-kilobyte terms within the 1 MiB
+    /// request cap) never blow past `maximumResponseBytes` while still
+    /// reporting the exact `vocabularyAccepted` count.
     static let maximumDiagnosticTerms = 256
+    static let maximumDiagnosticBytes = 256 * 1024
 
     static func vocabulary(_ report: ContextBiasStore.Report) -> Self {
-        let boundedRejected = Array(report.rejected.prefix(maximumDiagnosticTerms))
-        let boundedEncoded = report.encoded.prefix(maximumDiagnosticTerms).map {
-            EncodedTerm(term: $0.term, pieces: $0.pieces)
+        var remainingBytes = maximumDiagnosticBytes
+        var boundedRejected: [String] = []
+        for term in report.rejected.prefix(maximumDiagnosticTerms) {
+            let cost = term.utf8.count + 4
+            guard cost <= remainingBytes else { break }
+            remainingBytes -= cost
+            boundedRejected.append(term)
+        }
+        var boundedEncoded: [EncodedTerm] = []
+        for entry in report.encoded.prefix(maximumDiagnosticTerms) {
+            let piecesCost = entry.pieces.reduce(0) { $0 + $1.utf8.count + 4 }
+            let cost = entry.term.utf8.count + piecesCost + 32
+            guard cost <= remainingBytes else { break }
+            remainingBytes -= cost
+            boundedEncoded.append(EncodedTerm(term: entry.term, pieces: entry.pieces))
         }
         return Self(
             kind: "vocabulary",

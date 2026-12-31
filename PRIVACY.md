@@ -113,10 +113,12 @@ Two things constrain what Parakeet can do with it:
   an OS-enforced mode, not a promise about our code: a listen-only tap
   is structurally incapable of modifying or suppressing events. It
   cannot alter what you type.
-- The callback reads two fields per event — the keycode and the
-  modifier flags — compares them against your configured shortcut, and
-  returns. Nothing is accumulated across events. There is no buffer, no
-  counter, and no data structure holding keystrokes to inspect.
+- The callback reads four non-text metadata fields per event — keycode,
+  modifier flags, autorepeat flag, and monotonic event timestamp — compares
+  them against your configured shortcut (and any active Settings shortcut
+  recorder interval), and returns. No characters or typed text are read or
+  accumulated across events. There is no keystroke buffer, counter, or
+  history to inspect.
 
 One disclosure: the callback contains a `log::trace!` that prints each
 event's keycode and modifier flags, for diagnosing "I pressed my
@@ -208,9 +210,11 @@ dictate are themselves sensitive, that file is worth knowing about.
 ## The OpenCode rewrite
 
 Optional, off by default. When you turn it on, each transcript, with
-the words from `vocabulary.txt`, is sent in one HTTP request to the
-OpenCode service that is already running on this Mac, and the text it
-returns is pasted instead of the local transcript.
+the words from `vocabulary.txt`, is sent over local HTTP to the OpenCode
+service already running on this Mac (if the primary route returns HTTP
+404, Parakeet sends one retry POST to the fallback route on that same
+configured loopback server), and the text it returns is pasted instead
+of the local transcript.
 
 - Parakeet never starts OpenCode. It reads OpenCode's registration file
   (`~/.local/state/opencode/service.json`, or under `$XDG_STATE_HOME`),

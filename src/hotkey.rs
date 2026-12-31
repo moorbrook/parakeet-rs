@@ -10,7 +10,7 @@
 
 use std::ffi::c_void;
 use std::ptr::{self, NonNull};
-use std::sync::atomic::{AtomicPtr, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, OnceLock};
 use std::thread;
@@ -30,18 +30,36 @@ use objc2_app_kit::{NSEvent, NSEventMask, NSEventSubtype, NSEventType};
 use objc2_foundation::MainThreadMarker;
 use parking_lot::Mutex;
 
+use crate::dictation_fsm::ActiveSessionMode;
+use crate::settings::TriggerMode;
+
 unsafe extern "C" {
     fn CGEventTapEnable(tap: *mut c_void, enable: bool);
     fn CGEventGetTimestamp(event: *const c_void) -> u64;
 }
 
-/// Closure type fired on press edges, carrying the optional physical `latch_id`
-/// for Chord/Eject presses (`None` for Caps Lock, which has no KeyUp).
-pub type PressFn = Arc<dyn Fn(Option<u64>) + Send + Sync + 'static>;
+/// Immutable press snapshot captured atomically under `HotkeyLatchFsm`'s lock
+/// at the exact instant a physical shortcut edge matches, so a concurrent
+/// Settings rebind can never reinterpret a Hold press as Tap/CapsLock or drop
+/// an active Caps Lock session's completion gesture.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PressTrigger {
+    pub latch_id: Option<u64>,
+    pub mode: ActiveSessionMode,
+    pub trigger_mode: TriggerMode,
+    pub capslock_completion_gen: Option<u64>,
+}
+
+/// Closure type fired on press edges, carrying the atomic [`PressTrigger`].
+pub type PressFn = Arc<dyn Fn(PressTrigger) + Send + Sync + 'static>;
 
 /// Closure type fired on release edges, carrying the optional `session_gen`
 /// that owned the released physical key.
 pub type ReleaseFn = Arc<dyn Fn(Option<u64>) + Send + Sync + 'static>;
+
+fn cg_timestamp_ns_to_secs(ns: u64) -> f64 {
+    ns as f64 / 1_000_000_000.0
+}
 
 /// Read the native monotonic event timestamp (seconds since boot) from a
 /// `CGEvent`, matching `NSEvent::timestamp()` on macOS.
@@ -50,7 +68,7 @@ pub(crate) fn cg_event_timestamp_secs(event: &CGEvent) -> f64 {
     // SAFETY: `event` is a live `CGEvent`; `&**event` as `*const CGEventRef`
     // is the underlying `CGEventRef` pointer per `foreign-types` contract.
     let ns = unsafe { CGEventGetTimestamp(raw_ref.cast::<c_void>()) };
-    ns as f64 / 1_000_000_000.0
+    cg_timestamp_ns_to_secs(ns)
 }
 
 /// The hotkey can be three shapes today:
@@ -108,9 +126,7 @@ impl MediaMonitorAvailability {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum LatchAction {
     None,
-    FirePress {
-        latch_id: Option<u64>,
-    },
+    FirePress(PressTrigger),
     FireRelease {
         session_gen: Option<u64>,
     },
@@ -124,21 +140,31 @@ pub(crate) enum LatchAction {
     },
 }
 
-/// Atomic state machine unifying the active hotkey [`Binding`], the currently
-/// latched [`HeldTrigger`] (with owner generation), and [`TapHealth`] under
-/// one lock.
+/// Atomic state machine unifying the active hotkey [`Binding`], its configured
+/// [`TriggerMode`], the currently latched [`HeldTrigger`] (with owner
+/// generation), any active Caps Lock session generation (preserving its
+/// completion gesture across rebinds), and [`TapHealth`] under one lock.
 pub(crate) struct HotkeyLatchFsm {
     binding: Binding,
+    trigger_mode: TriggerMode,
     held: HeldTrigger,
+    active_capslock_gen: Option<u64>,
     next_latch_id: u64,
     tap_health: TapHealth,
 }
 
 impl HotkeyLatchFsm {
+    #[cfg(test)]
     pub(crate) fn new(binding: Binding) -> Self {
+        Self::with_mode(binding, TriggerMode::Tap)
+    }
+
+    pub(crate) fn with_mode(binding: Binding, trigger_mode: TriggerMode) -> Self {
         Self {
             binding,
+            trigger_mode,
             held: HeldTrigger::Idle,
+            active_capslock_gen: None,
             next_latch_id: 1,
             tap_health: TapHealth::Active,
         }
@@ -150,8 +176,27 @@ impl HotkeyLatchFsm {
         id
     }
 
+    fn active_mode_for_non_capslock(&self) -> ActiveSessionMode {
+        match self.trigger_mode {
+            TriggerMode::Tap | TriggerMode::TapFast => ActiveSessionMode::Tap,
+            TriggerMode::Hold => ActiveSessionMode::Hold,
+        }
+    }
+
+    #[cfg(test)]
     pub(crate) fn rebind(&mut self, binding: Binding) {
         self.binding = binding;
+    }
+
+    pub(crate) fn rebind_with_mode(&mut self, binding: Binding, trigger_mode: TriggerMode) {
+        self.binding = binding;
+        self.trigger_mode = trigger_mode;
+    }
+
+    /// Record that `owner_gen` started in Caps Lock mode so pressing Caps Lock
+    /// still completes the active session even if Settings rebinds mid-session.
+    pub(crate) fn bind_capslock_session(&mut self, owner_gen: u64) {
+        self.active_capslock_gen = Some(owner_gen);
     }
 
     /// Bind an already-latched physical key press (`latch_id`) to the
@@ -192,9 +237,15 @@ impl HotkeyLatchFsm {
         }
     }
 
-    /// Clear held state ONLY if it belongs to `owner_gen`, guaranteeing a
-    /// delayed Idle cleanup from session A can never clear session B's latch.
+    /// Clear held/active Caps Lock state ONLY if it belongs to `owner_gen`,
+    /// guaranteeing a delayed Idle cleanup from session A can never clear
+    /// session B's latch.
     pub(crate) fn clear_held_for_session(&mut self, owner_gen: u64) -> bool {
+        let mut cleared = false;
+        if self.active_capslock_gen == Some(owner_gen) {
+            self.active_capslock_gen = None;
+            cleared = true;
+        }
         let matches_owner = matches!(
             self.held,
             HeldTrigger::Chord {
@@ -207,10 +258,9 @@ impl HotkeyLatchFsm {
         );
         if matches_owner {
             self.held = HeldTrigger::Idle;
-            true
-        } else {
-            false
+            cleared = true;
         }
+        cleared
     }
 
     #[cfg(test)]
@@ -300,9 +350,12 @@ impl HotkeyLatchFsm {
                     latch_id,
                     session_gen: None,
                 };
-                LatchAction::FirePress {
+                LatchAction::FirePress(PressTrigger {
                     latch_id: Some(latch_id),
-                }
+                    mode: self.active_mode_for_non_capslock(),
+                    trigger_mode: self.trigger_mode,
+                    capslock_completion_gen: None,
+                })
             }
             _ => LatchAction::None,
         }
@@ -312,8 +365,23 @@ impl HotkeyLatchFsm {
         if self.tap_health != TapHealth::Active || suppressed || self.held != HeldTrigger::Idle {
             return LatchAction::None;
         }
+        // If a Caps Lock session is already running, pressing Caps Lock STILL
+        // completes it even if the user rebound away from Caps Lock mid-session.
+        if let Some(active_gen) = self.active_capslock_gen {
+            return LatchAction::FirePress(PressTrigger {
+                latch_id: None,
+                mode: ActiveSessionMode::CapsLock,
+                trigger_mode: TriggerMode::Hold,
+                capslock_completion_gen: Some(active_gen),
+            });
+        }
         if matches!(self.binding, Binding::CapsLockToggle) {
-            LatchAction::FirePress { latch_id: None }
+            LatchAction::FirePress(PressTrigger {
+                latch_id: None,
+                mode: ActiveSessionMode::CapsLock,
+                trigger_mode: TriggerMode::Hold,
+                capslock_completion_gen: None,
+            })
         } else {
             LatchAction::None
         }
@@ -339,9 +407,12 @@ impl HotkeyLatchFsm {
                 latch_id,
                 session_gen: None,
             };
-            LatchAction::FirePress {
+            LatchAction::FirePress(PressTrigger {
                 latch_id: Some(latch_id),
-            }
+                mode: self.active_mode_for_non_capslock(),
+                trigger_mode: self.trigger_mode,
+                capslock_completion_gen: None,
+            })
         } else {
             LatchAction::None
         }
@@ -350,22 +421,49 @@ impl HotkeyLatchFsm {
 
 pub struct HotkeyHandle {
     latch: Arc<Mutex<HotkeyLatchFsm>>,
+    on_press: PressFn,
+    on_release: ReleaseFn,
     input_monitoring_granted_at_registration: bool,
     media_availability: MediaMonitorAvailability,
 }
 
 impl HotkeyHandle {
-    /// Swap the active hotkey for a new one. Refuses to switch to `Eject` if
-    /// neither global nor local media-key monitor could be installed.
-    pub fn rebind(&self, new_spec: &str) -> Result<()> {
+    /// Swap the active hotkey and trigger mode atomically. Verifies that the
+    /// required OS detector (HID tap for chords/CapsLock, media monitor for
+    /// Eject) is actually available before accepting the rebind.
+    pub fn rebind_with_mode(&self, new_spec: &str, trigger_mode: TriggerMode) -> Result<()> {
         let new = parse(new_spec).with_context(|| format!("parsing hotkey: {new_spec}"))?;
-        if matches!(new, Binding::Eject) && !self.media_availability.any_available() {
-            return Err(anyhow!(
-                "Eject media-key monitor is unavailable on this session"
-            ));
+        match new {
+            Binding::Eject => {
+                if !self.media_availability.any_available() {
+                    return Err(anyhow!(
+                        "Eject media-key monitor is unavailable on this session"
+                    ));
+                }
+            }
+            Binding::Chord { .. } | Binding::CapsLockToggle => {
+                if !HID_TAP_READY.load(Ordering::Acquire) {
+                    ensure_hid_tap_started(
+                        Arc::clone(&self.latch),
+                        Arc::clone(&self.on_press),
+                        Arc::clone(&self.on_release),
+                    )
+                    .map_err(|err| anyhow!("HID hotkey tap is unavailable: {err}"))?;
+                }
+            }
         }
-        self.latch.lock().rebind(new);
+        self.latch.lock().rebind_with_mode(new, trigger_mode);
         Ok(())
+    }
+
+    pub fn rebind(&self, new_spec: &str) -> Result<()> {
+        let mode = self.latch.lock().trigger_mode;
+        self.rebind_with_mode(new_spec, mode)
+    }
+
+    /// Update only the configured trigger mode atomically inside the latch.
+    pub fn set_trigger_mode(&self, trigger_mode: TriggerMode) {
+        self.latch.lock().trigger_mode = trigger_mode;
     }
 
     /// Bind an accepted press's physical latch to the owning session
@@ -374,15 +472,22 @@ impl HotkeyHandle {
         self.latch.lock().bind_latch_to_session(latch_id, session_gen);
     }
 
+    /// Record an active Caps Lock session generation so Caps Lock still
+    /// completes it even after a mid-session rebind.
+    pub fn bind_capslock_session(&self, session_gen: u64) {
+        self.latch.lock().bind_capslock_session(session_gen);
+    }
+
     /// Release a press latch that was ignored/rejected before claiming a
     /// session.
     pub fn release_unclaimed_latch(&self, latch_id: u64) {
         self.latch.lock().release_unclaimed_latch(latch_id);
     }
 
-    /// Clear latched key-down state ONLY if it belongs to `session_gen` (e.g.
-    /// when a session terminates via safety cap, menu Stop, or Secure Input
-    /// interruption where macOS may have hidden physical KeyUp).
+    /// Clear latched key-down / Caps Lock state ONLY if it belongs to
+    /// `session_gen` (e.g. when a session terminates via safety cap, menu
+    /// Stop, or Secure Input interruption where macOS may have hidden
+    /// physical KeyUp).
     pub fn clear_held_for_session(&self, session_gen: u64) {
         let _ = self.latch.lock().clear_held_for_session(session_gen);
     }
@@ -395,13 +500,44 @@ impl HotkeyHandle {
 /// Process-wide shared hotkey latch so any retry/rebind uses one single state
 /// machine instead of allocating orphaned latches.
 static SHARED_LATCH: OnceLock<Arc<Mutex<HotkeyLatchFsm>>> = OnceLock::new();
-static TAP_STARTED: Mutex<bool> = Mutex::new(false);
+static TAP_START_LOCK: Mutex<()> = Mutex::new(());
+static HID_TAP_READY: AtomicBool = AtomicBool::new(false);
 static MEDIA_AVAILABILITY: Mutex<Option<MediaMonitorAvailability>> = Mutex::new(None);
 
-fn shared_latch(initial: Binding) -> Arc<Mutex<HotkeyLatchFsm>> {
-    let latch = Arc::clone(SHARED_LATCH.get_or_init(|| Arc::new(Mutex::new(HotkeyLatchFsm::new(initial)))));
-    latch.lock().rebind(initial);
+fn shared_latch(initial: Binding, trigger_mode: TriggerMode) -> Arc<Mutex<HotkeyLatchFsm>> {
+    let latch = Arc::clone(
+        SHARED_LATCH.get_or_init(|| Arc::new(Mutex::new(HotkeyLatchFsm::with_mode(initial, trigger_mode)))),
+    );
+    latch.lock().rebind_with_mode(initial, trigger_mode);
     latch
+}
+
+fn ensure_hid_tap_started(
+    latch: Arc<Mutex<HotkeyLatchFsm>>,
+    on_press: PressFn,
+    on_release: ReleaseFn,
+) -> std::result::Result<(), String> {
+    let _guard = TAP_START_LOCK.lock();
+    if HID_TAP_READY.load(Ordering::Acquire) {
+        return Ok(());
+    }
+    let (ready_tx, ready_rx) = mpsc::sync_channel::<std::result::Result<(), String>>(1);
+    match thread::Builder::new()
+        .name("hotkey-tap".into())
+        .spawn(move || {
+            crate::qos::set_user_interactive();
+            run_tap(latch, on_press, on_release, ready_tx);
+        }) {
+        Ok(_) => match ready_rx.recv_timeout(Duration::from_secs(2)) {
+            Ok(Ok(())) => {
+                HID_TAP_READY.store(true, Ordering::Release);
+                Ok(())
+            }
+            Ok(Err(reason)) => Err(reason),
+            Err(e) => Err(format!("hotkey-tap readiness wait failed: {e}")),
+        },
+        Err(e) => Err(format!("spawn hotkey-tap thread: {e}")),
+    }
 }
 
 /// Pure helper checking detector startup results so tap/runloop failures and
@@ -430,16 +566,17 @@ fn finalize_registration_status(
 }
 
 /// Install both detectors and return a handle. Waits for real `CGEventTap` +
-/// `CFRunLoopSource` readiness before marking `TAP_STARTED = true` so tap
+/// `CFRunLoopSource` readiness before marking `HID_TAP_READY = true` so tap
 /// creation failures propagate to the menu bar and remain retryable.
 pub fn register(
     spec: &str,
+    trigger_mode: TriggerMode,
     on_press: PressFn,
     on_release: ReleaseFn,
     mtm: MainThreadMarker,
 ) -> Result<HotkeyHandle> {
     let initial = parse(spec).with_context(|| format!("parsing hotkey: {spec}"))?;
-    let latch = shared_latch(initial);
+    let latch = shared_latch(initial, trigger_mode);
 
     // ---------- 0. Input Monitoring preflight ----------
     let granted = crate::permissions::input_monitoring_granted();
@@ -455,33 +592,11 @@ pub fn register(
     }
 
     // ---------- 1. CGEventTap thread with real readiness ack ----------
-    let tap_ready: Result<(), String> = {
-        let mut started = TAP_STARTED.lock();
-        if *started {
-            Ok(())
-        } else {
-            let latch_for_tap = Arc::clone(&latch);
-            let on_press_for_tap = Arc::clone(&on_press);
-            let on_release_for_tap = Arc::clone(&on_release);
-            let (ready_tx, ready_rx) = mpsc::sync_channel::<Result<(), String>>(1);
-            match thread::Builder::new()
-                .name("hotkey-tap".into())
-                .spawn(move || {
-                    crate::qos::set_user_interactive();
-                    run_tap(latch_for_tap, on_press_for_tap, on_release_for_tap, ready_tx);
-                }) {
-                Ok(_) => match ready_rx.recv_timeout(Duration::from_secs(2)) {
-                    Ok(Ok(())) => {
-                        *started = true;
-                        Ok(())
-                    }
-                    Ok(Err(reason)) => Err(reason),
-                    Err(e) => Err(format!("hotkey-tap readiness wait failed: {e}")),
-                },
-                Err(e) => Err(format!("spawn hotkey-tap thread: {e}")),
-            }
-        }
-    };
+    let tap_ready = ensure_hid_tap_started(
+        Arc::clone(&latch),
+        Arc::clone(&on_press),
+        Arc::clone(&on_release),
+    );
 
     // ---------- 2. NSEvent system-defined monitor (media keys) ----------
     let media_availability = {
@@ -489,7 +604,12 @@ pub fn register(
         if let Some(existing) = *guard {
             existing
         } else {
-            let avail = install_media_key_monitor(mtm, Arc::clone(&latch), on_press, on_release);
+            let avail = install_media_key_monitor(
+                mtm,
+                Arc::clone(&latch),
+                Arc::clone(&on_press),
+                Arc::clone(&on_release),
+            );
             if avail.any_available() {
                 *guard = Some(avail);
             }
@@ -501,6 +621,8 @@ pub fn register(
 
     Ok(HotkeyHandle {
         latch,
+        on_press,
+        on_release,
         input_monitoring_granted_at_registration: granted,
         media_availability,
     })
@@ -568,7 +690,7 @@ fn run_tap(
 
             match action {
                 LatchAction::None => {}
-                LatchAction::FirePress { latch_id } => on_press(latch_id),
+                LatchAction::FirePress(trigger) => on_press(trigger),
                 LatchAction::FireRelease { session_gen } => on_release(session_gen),
                 LatchAction::ReenableTap {
                     fire_release,
@@ -593,6 +715,7 @@ fn run_tap(
                     fire_release,
                     release_gen,
                 } => {
+                    HID_TAP_READY.store(false, Ordering::Release);
                     if fire_release {
                         on_release(release_gen);
                     }
@@ -632,7 +755,11 @@ fn run_tap(
     // is a framework-owned process-lifetime constant.
     unsafe { current.add_source(&loop_source, kCFRunLoopCommonModes) };
     tap.enable();
-    let _ = ready_tx.send(Ok(()));
+    if ready_tx.send(Ok(())).is_err() {
+        log::warn!("hotkey-tap readiness receiver timed out before ack; exiting cleanly");
+        HID_TAP_READY.store(false, Ordering::Release);
+        return;
+    }
 
     if crate::permissions::input_monitoring_granted() {
         log::info!("hotkey tap active (CGEventTap at HID level, Input Monitoring granted)");
@@ -643,7 +770,8 @@ fn run_tap(
              & Security → Input Monitoring and relaunch."
         );
     }
-    CFRunLoop::run_current(); // blocks forever
+    CFRunLoop::run_current(); // blocks until run loop exits
+    HID_TAP_READY.store(false, Ordering::Release);
 }
 
 fn handle_media_key_event(
@@ -675,7 +803,7 @@ fn handle_media_key_event(
         latch.lock().on_eject_down(is_repeat, suppressed)
     };
     match action {
-        LatchAction::FirePress { latch_id } => on_press(latch_id),
+        LatchAction::FirePress(trigger) => on_press(trigger),
         LatchAction::FireRelease { session_gen } => on_release(session_gen),
         _ => {}
     }
@@ -988,7 +1116,6 @@ pub fn key_name_for_keycode(code: CGKeyCode) -> Option<&'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use core_graphics::event_source::{CGEventSource, CGEventSourceStateID};
 
     #[test]
     fn parse_chord_with_modifiers() {
@@ -1016,9 +1143,10 @@ mod tests {
             required_mods: CGEventFlags::CGEventFlagCommand,
             main_key: KeyCode::SPACE,
         });
-        let LatchAction::FirePress {
+        let LatchAction::FirePress(PressTrigger {
             latch_id: Some(latch_b),
-        } = fsm.on_hid_key_down(
+            ..
+        }) = fsm.on_hid_key_down(
             KeyCode::SPACE,
             CGEventFlags::CGEventFlagCommand,
             false,
@@ -1056,9 +1184,10 @@ mod tests {
             required_mods: CGEventFlags::CGEventFlagCommand,
             main_key: KeyCode::SPACE,
         });
-        let LatchAction::FirePress {
+        let LatchAction::FirePress(PressTrigger {
             latch_id: Some(id1),
-        } = fsm.on_hid_key_down(
+            ..
+        }) = fsm.on_hid_key_down(
             KeyCode::SPACE,
             CGEventFlags::CGEventFlagCommand,
             false,
@@ -1109,10 +1238,31 @@ mod tests {
     }
 
     #[test]
-    fn cg_event_timestamp_reads_valid_monotonic_seconds() {
-        let source = CGEventSource::new(CGEventSourceStateID::Private).unwrap();
-        let ev = CGEvent::new_keyboard_event(source, KeyCode::SPACE, true).unwrap();
-        let ts = cg_event_timestamp_secs(&ev);
-        assert!(ts.is_finite() && ts >= 0.0);
+    fn cg_timestamp_conversion_and_capslock_rebind_completion_behave_accurately() {
+        assert!((cg_timestamp_ns_to_secs(12_345_678_900) - 12.345_678_9).abs() < 1e-9);
+        assert_eq!(cg_timestamp_ns_to_secs(1_000_000_000), 1.0);
+
+        // Press snapshots mode atomically inside HotkeyLatchFsm, and an active
+        // Caps Lock session keeps its completion gesture across rebinds.
+        let mut fsm = HotkeyLatchFsm::with_mode(Binding::CapsLockToggle, TriggerMode::Tap);
+        let LatchAction::FirePress(t1) = fsm.on_hid_capslock(false) else {
+            panic!("expected CapsLock start trigger");
+        };
+        assert_eq!(t1.mode, ActiveSessionMode::CapsLock);
+        assert_eq!(t1.capslock_completion_gen, None);
+        fsm.bind_capslock_session(7);
+
+        // Rebind away from Caps Lock to Cmd+Space (Hold) mid-session.
+        fsm.rebind_with_mode(
+            parse("CmdOrCtrl+Space").unwrap(),
+            TriggerMode::Hold,
+        );
+        // Pressing Caps Lock still delivers completion for active session 7.
+        let LatchAction::FirePress(t2) = fsm.on_hid_capslock(false) else {
+            panic!("expected CapsLock completion trigger after rebind");
+        };
+        assert_eq!(t2.capslock_completion_gen, Some(7));
+        assert!(fsm.clear_held_for_session(7));
+        assert_eq!(fsm.on_hid_capslock(false), LatchAction::None);
     }
 }

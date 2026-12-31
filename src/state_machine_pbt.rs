@@ -683,6 +683,7 @@ impl PermissionModel {
         ));
         let granted = self.platform.current_state().input_monitoring.is_granted();
         let app_active = self.platform.app_active;
+        let refresh_completed_before = self.machine.input_request_refresh_completed();
         let before_settings = self.platform.open_settings_count;
         let effects = self.dispatch(PermissionEvent::InputMonitoringRecheckFired {
             permission: req.permission,
@@ -696,11 +697,18 @@ impl PermissionModel {
                 self.stale_recheck_opened_settings = true;
             }
         } else if granted {
-            assert_eq!(
-                effects,
-                vec![PermissionEffect::ScheduleDashboard(req.scope)],
-                "granted at recheck must schedule dashboard refresh"
-            );
+            if refresh_completed_before {
+                assert!(
+                    effects.is_empty(),
+                    "superseded recheck after activation refresh must not reopen dismissed dashboard: {effects:?}"
+                );
+            } else {
+                assert_eq!(
+                    effects,
+                    vec![PermissionEffect::ScheduleDashboard(req.scope)],
+                    "granted at recheck without prior refresh must schedule dashboard refresh"
+                );
+            }
             assert_eq!(self.platform.open_settings_count, before_settings);
         } else if !app_active || activation_observed {
             assert!(
@@ -2567,7 +2575,13 @@ fn hotkey_settings_randomized_traces_conform_to_tla_spec() {
                     if suppressed {
                         assert_eq!(action, LatchAction::None);
                     } else {
-                        assert!(matches!(action, LatchAction::FirePress { latch_id: Some(_) }));
+                        assert!(matches!(
+                            action,
+                            LatchAction::FirePress(crate::hotkey::PressTrigger {
+                                latch_id: Some(_),
+                                ..
+                            })
+                        ));
                     }
                 }
                 "HidKeyUp" => {
@@ -2582,7 +2596,13 @@ fn hotkey_settings_randomized_traces_conform_to_tla_spec() {
                     if suppressed {
                         assert_eq!(action, LatchAction::None);
                     } else {
-                        assert!(matches!(action, LatchAction::FirePress { latch_id: Some(_) }));
+                        assert!(matches!(
+                            action,
+                            LatchAction::FirePress(crate::hotkey::PressTrigger {
+                                latch_id: Some(_),
+                                ..
+                            })
+                        ));
                     }
                 }
                 "EjectKeyUp" => {

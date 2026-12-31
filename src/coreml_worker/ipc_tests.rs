@@ -299,4 +299,68 @@ fn ipc_missing_text_is_not_a_successful_empty_transcript() {
         .unwrap_err()
         .to_string()
         .contains("omitted text"));
+    // Protocol-violating response must terminate and reap the worker inside
+    // the transaction rather than leaving it `Ready`.
+    assert_reaped(&mut backend.process.lock());
+}
+
+#[test]
+fn ipc_vocabulary_error_preserves_typed_error_through_public_loader() {
+    let directory = tempfile::tempdir().unwrap();
+    let script = r#"
+        $|=1;
+        sub frame { my $s = shift; print pack('V', length($s)), $s; }
+        frame('{"kind":"ready","ok":true,"load_seconds":0.01}');
+        read(STDIN, my $h, 8) == 8 or exit;
+        my ($magic, $len) = unpack('a4V', $h);
+        read(STDIN, my $body, $len);
+        frame('{"kind":"vocabulary","ok":false,"error":"too big"}');
+    "#;
+    let mut config = config_for(&directory, script);
+    config.vocabulary = vec!["Kubernetes".into()];
+    let Err(err) = load_coreml_worker(&config) else {
+        panic!("expected VocabularyLoadError");
+    };
+    assert!(
+        err.chain()
+            .any(<dyn std::error::Error + 'static>::is::<VocabularyLoadError>),
+        "load_coreml_worker must preserve VocabularyLoadError in anyhow chain, got: {err:#}"
+    );
+}
+
+#[test]
+fn ipc_cancel_flag_interrupts_stalled_decode_and_reaps_worker() {
+    let directory = tempfile::tempdir().unwrap();
+    let script = r#"
+        $|=1;
+        sub frame { my $s = shift; print pack('V', length($s)), $s; }
+        frame('{"kind":"ready","ok":true,"load_seconds":0.01}');
+        read(STDIN, my $h, 12);
+        sleep 30;
+    "#;
+    let mut config = config_for(&directory, script);
+    config.vocabulary.clear();
+    config.request_timeout = Duration::from_secs(30);
+    let backend = CoreMlWorkerBackend::spawn(&config).unwrap();
+    let cancel = Arc::new(AtomicBool::new(false));
+    let cancel_bg = Arc::clone(&cancel);
+    let killer = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(60));
+        cancel_bg.store(true, Ordering::Release);
+    });
+    let start = Instant::now();
+    let err = backend
+        .decode_cancellable(&[0.25, -0.5], 16_000, false, Some(&cancel))
+        .unwrap_err();
+    killer.join().unwrap();
+    assert!(
+        start.elapsed() < Duration::from_secs(2),
+        "cancellation must interrupt blocked IPC promptly, took {:?}",
+        start.elapsed()
+    );
+    assert!(
+        format!("{err:#}").contains("cancelled"),
+        "expected cancellation error, got: {err:#}"
+    );
+    assert_reaped(&mut backend.process.lock());
 }

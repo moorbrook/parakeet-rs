@@ -1,5 +1,6 @@
 //! Resident Core ML recognition facade, timing, and token-span handling.
 
+use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 
 use crate::windows::{words_from_tokens, TokenSpan, Word};
@@ -27,6 +28,18 @@ pub trait AsrBackend: Send + Sync {
         false
     }
 
+    /// Like [`AsrBackend::transcribe`], but aborts promptly if `cancel`
+    /// transitions to `true` while waiting on an auxiliary worker process.
+    fn transcribe_cancellable(
+        &self,
+        samples: &[f32],
+        sample_rate: u32,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<Decoded> {
+        let _ = cancel;
+        self.transcribe(samples, sample_rate)
+    }
+
     /// Decode, and additionally report the span of every RNNT emission on the
     /// clip's own timeline. Backends that cannot report them return an empty
     /// vector; callers must check [`AsrBackend::reports_token_spans`] rather
@@ -37,6 +50,18 @@ pub trait AsrBackend: Send + Sync {
         sample_rate: u32,
     ) -> Result<(Decoded, Vec<TokenSpan>)> {
         Ok((self.transcribe(samples, sample_rate)?, Vec::new()))
+    }
+
+    /// Like [`AsrBackend::transcribe_with_token_spans`], interrupting an
+    /// in-flight worker transaction promptly when `cancel` becomes `true`.
+    fn transcribe_with_token_spans_cancellable(
+        &self,
+        samples: &[f32],
+        sample_rate: u32,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<(Decoded, Vec<TokenSpan>)> {
+        let _ = cancel;
+        self.transcribe_with_token_spans(samples, sample_rate)
     }
 
     /// Resident bytes owned by helper processes outside this Rust process.
@@ -226,6 +251,23 @@ impl Asr {
         Ok(decoded.text)
     }
 
+    /// Like [`Self::recognize`], but aborts an in-flight Core ML worker IPC
+    /// wait promptly when `cancel` becomes `true`.
+    pub fn recognize_cancellable(
+        &self,
+        samples: &[f32],
+        sample_rate: u32,
+        cancel: &AtomicBool,
+    ) -> Result<String> {
+        if samples.is_empty() {
+            return Ok(String::new());
+        }
+        let decoded = self
+            .backend
+            .transcribe_cancellable(samples, sample_rate, Some(cancel))?;
+        Ok(decoded.text.trim().to_string())
+    }
+
     /// Recognize an utterance and return the metrics needed by quality and
     /// backend-comparison harnesses.
     pub fn recognize_with_metrics(&self, samples: &[f32], sample_rate: u32) -> Result<Decoded> {
@@ -259,12 +301,24 @@ impl Asr {
         sample_rate: u32,
         offset_s: f32,
     ) -> Result<Vec<Word>> {
+        self.recognize_window_cancellable(samples, sample_rate, offset_s, None)
+    }
+
+    /// Like [`Self::recognize_window`], interrupting an in-flight worker
+    /// transaction promptly if `cancel` becomes `true`.
+    pub fn recognize_window_cancellable(
+        &self,
+        samples: &[f32],
+        sample_rate: u32,
+        offset_s: f32,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<Vec<Word>> {
         if samples.is_empty() {
             return Ok(Vec::new());
         }
         let (_, spans) = self
             .backend
-            .transcribe_with_token_spans(samples, sample_rate)?;
+            .transcribe_with_token_spans_cancellable(samples, sample_rate, cancel)?;
         Ok(words_from_tokens(&spans, offset_s))
     }
 

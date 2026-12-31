@@ -43,11 +43,13 @@ pub enum TerminateKind {
 /// Unified outcome of [`DictationFsm::on_press_for_mode`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PressOutcome {
-    /// State transitioned Idle → Listening with monotonic `session_gen`.
+    /// State transitioned Idle → Listening with monotonic `session_gen` and
+    /// authoritative HUD sequence number allocated under the FSM lock.
     /// Caller MUST spawn the session starter — no other caller will.
     ClaimedListening {
         session_gen: u64,
         mode: ActiveSessionMode,
+        ui_seq: u64,
     },
     /// Active Tap session was cancelled live.
     CancelledLive,
@@ -195,8 +197,12 @@ enum DictationPhase {
         slot: ListeningSlot,
         veto: ListeningVeto,
     },
-    Transcribing,
-    Rewriting,
+    Transcribing {
+        session_gen: Option<u64>,
+    },
+    Rewriting {
+        session_gen: Option<u64>,
+    },
 }
 
 impl DictationPhase {
@@ -205,8 +211,8 @@ impl DictationPhase {
             Self::ModelLoading => DictationState::ModelLoading,
             Self::Idle => DictationState::Idle,
             Self::Listening { .. } => DictationState::Listening,
-            Self::Transcribing => DictationState::Transcribing,
-            Self::Rewriting => DictationState::Rewriting,
+            Self::Transcribing { .. } => DictationState::Transcribing,
+            Self::Rewriting { .. } => DictationState::Rewriting,
         }
     }
 
@@ -214,8 +220,8 @@ impl DictationPhase {
         match state {
             DictationState::ModelLoading => Self::ModelLoading,
             DictationState::Idle => Self::Idle,
-            DictationState::Transcribing => Self::Transcribing,
-            DictationState::Rewriting => Self::Rewriting,
+            DictationState::Transcribing => Self::Transcribing { session_gen: None },
+            DictationState::Rewriting => Self::Rewriting { session_gen: None },
             DictationState::Listening => {
                 unreachable!("Listening must be entered via on_press_*")
             }
@@ -273,10 +279,21 @@ impl DictationFsm {
         }
     }
 
+    /// Active generation while `Listening` (used by capture monitors).
     pub fn active_session_gen(&self) -> Option<u64> {
         match self.inner.lock().phase {
             DictationPhase::Listening { session_gen, .. } => Some(session_gen),
             _ => None,
+        }
+    }
+
+    /// Active generation across Listening, Transcribing, and Rewriting.
+    pub fn current_pipeline_gen(&self) -> Option<u64> {
+        match self.inner.lock().phase {
+            DictationPhase::Listening { session_gen, .. } => Some(session_gen),
+            DictationPhase::Transcribing { session_gen }
+            | DictationPhase::Rewriting { session_gen } => session_gen,
+            DictationPhase::ModelLoading | DictationPhase::Idle => None,
         }
     }
 
@@ -323,29 +340,92 @@ impl DictationFsm {
     }
 
     pub fn set_state(&self, new_state: DictationState) {
+        let _ = self.set_state_with_seq(new_state);
+    }
+
+    pub fn set_state_with_seq(&self, new_state: DictationState) -> Option<u64> {
         debug_assert!(
             !matches!(new_state, DictationState::Listening),
             "DictationFsm::set_state cannot enter Listening directly"
         );
         if matches!(new_state, DictationState::Listening) {
-            return;
+            return None;
         }
         let mut inner = self.inner.lock();
         if matches!(inner.phase, DictationPhase::Listening { .. }) {
-            return;
+            return None;
         }
         inner.phase = DictationPhase::from_non_listening(new_state);
+        Some(crate::hud::next_state_seq())
+    }
+
+    /// Transition `Transcribing(expected_gen) -> Rewriting(expected_gen)`
+    /// atomically, returning the authoritative HUD sequence number iff
+    /// `expected_gen` still owns the FSM.
+    pub fn enter_rewriting_for(&self, expected_gen: u64) -> Option<u64> {
+        let mut inner = self.inner.lock();
+        match inner.phase {
+            DictationPhase::Transcribing {
+                session_gen: Some(g),
+            } if g == expected_gen => {
+                inner.phase = DictationPhase::Rewriting {
+                    session_gen: Some(expected_gen),
+                };
+                Some(crate::hud::next_state_seq())
+            }
+            _ => None,
+        }
+    }
+
+    /// Complete `Transcribing(expected_gen)` / `Rewriting(expected_gen)` ->
+    /// `resting_state`, returning the authoritative HUD sequence number iff
+    /// `expected_gen` still owns the FSM (stale completions are ignored).
+    pub fn complete_session_for(
+        &self,
+        expected_gen: u64,
+        resting_state: DictationState,
+    ) -> Option<u64> {
+        let mut inner = self.inner.lock();
+        let owns = matches!(
+            inner.phase,
+            DictationPhase::Transcribing {
+                session_gen: Some(g),
+            } | DictationPhase::Rewriting {
+                session_gen: Some(g),
+            } if g == expected_gen
+        );
+        if !owns {
+            return None;
+        }
+        inner.phase = DictationPhase::from_non_listening(resting_state);
+        Some(crate::hud::next_state_seq())
+    }
+
+    /// Mark a model reload as deferred ONLY if the FSM is currently busy (NOT
+    /// `Idle`). Never transitions `Idle -> ModelLoading` without a worker.
+    pub fn defer_model_reload_if_busy(&self) -> bool {
+        let mut inner = self.inner.lock();
+        if matches!(inner.phase, DictationPhase::Idle) {
+            false
+        } else {
+            inner.reload_deferred = true;
+            true
+        }
     }
 
     pub fn claim_model_reload_or_defer(&self) -> bool {
+        self.claim_model_reload_or_defer_with_seq().is_some()
+    }
+
+    pub fn claim_model_reload_or_defer_with_seq(&self) -> Option<u64> {
         let mut inner = self.inner.lock();
         if !matches!(inner.phase, DictationPhase::Idle) {
             inner.reload_deferred = true;
-            return false;
+            return None;
         }
         inner.phase = DictationPhase::ModelLoading;
         inner.reload_deferred = false;
-        true
+        Some(crate::hud::next_state_seq())
     }
 
     pub fn take_deferred_reload(&self) -> bool {
@@ -373,6 +453,7 @@ impl DictationFsm {
                 DictationPhase::Idle => {
                     let session_gen = inner.next_session_gen;
                     inner.next_session_gen = inner.next_session_gen.wrapping_add(1).max(1);
+                    let ui_seq = crate::hud::next_state_seq();
                     inner.phase = DictationPhase::Listening {
                         session_gen,
                         mode: desired_start_mode,
@@ -386,6 +467,7 @@ impl DictationFsm {
                     PressOutcome::ClaimedListening {
                         session_gen,
                         mode: desired_start_mode,
+                        ui_seq,
                     }
                 }
                 DictationPhase::Listening {
@@ -479,6 +561,33 @@ impl DictationFsm {
             }
             ref other => HoldPressOutcome::Ignored(other.as_state()),
         }
+    }
+
+    /// Finalize an active Caps Lock session matching `owner_gen` even if
+    /// Settings has since rebound away from Caps Lock.
+    pub fn finalize_capslock_for(&self, owner_gen: u64) -> HoldReleaseOutcome {
+        let (outcome, trigger_target) = {
+            let mut inner = self.inner.lock();
+            let DictationPhase::Listening {
+                session_gen,
+                mode: ActiveSessionMode::CapsLock,
+                cutoff,
+                endpoint_target,
+                slot,
+                veto,
+            } = &mut inner.phase
+            else {
+                return HoldReleaseOutcome::Ignored;
+            };
+            if *session_gen != owner_gen {
+                return HoldReleaseOutcome::Ignored;
+            }
+            Self::finalize_listening_slot(slot, *veto, cutoff, endpoint_target)
+        };
+        if let Some(target_slot) = trigger_target {
+            target_slot.trigger_async_capture();
+        }
+        outcome
     }
 
     /// Release handler for hotkey key-up scoped to an optional `owner_gen`:
@@ -586,6 +695,10 @@ impl DictationFsm {
             return (HoldReleaseOutcome::Ignored, None);
         }
         let _ = cutoff.freeze_now();
+        // Synchronously pin frontmost PID inside `endpoint_target` BEFORE
+        // releasing `DictationFsm`'s lock so a concurrent app switch cannot
+        // steal the target while the async AX enrichment thread schedules.
+        endpoint_target.pin_edge_synchronously();
         match slot {
             ListeningSlot::Live(s) => {
                 s.finalize();
@@ -648,6 +761,30 @@ impl DictationFsm {
         self.install_session_for(None, session)
     }
 
+    /// Abort a failed starter worker ONLY if `expected_gen` still owns
+    /// `Listening`, returning the authoritative HUD sequence number when the
+    /// transition took effect and dropping any displaced session outside lock.
+    pub fn abort_starter_for(&self, expected_gen: u64, next_state: DictationState) -> Option<u64> {
+        let (seq, displaced) = {
+            let mut inner = self.inner.lock();
+            let owns = matches!(
+                inner.phase,
+                DictationPhase::Listening { session_gen, .. } if session_gen == expected_gen
+            );
+            if !owns {
+                return None;
+            }
+            let displaced = std::mem::replace(
+                &mut inner.phase,
+                DictationPhase::from_non_listening(next_state),
+            )
+            .into_live_session();
+            (crate::hud::next_state_seq(), displaced)
+        };
+        drop(displaced);
+        Some(seq)
+    }
+
     /// Abort a failed starter worker and drop any displaced session outside
     /// the FSM lock.
     pub fn abort_starter(&self, next_state: DictationState) {
@@ -660,6 +797,49 @@ impl DictationFsm {
             .into_live_session()
         };
         drop(displaced);
+    }
+
+    /// Generation-fenced session finish: transitions `Listening(expected_gen)`
+    /// atomically to `Transcribing(expected_gen)` or `resting_state`, allocating
+    /// the authoritative HUD sequence number under the FSM lock. Returns `None`
+    /// if `expected_gen` no longer owns `Listening` (e.g. shutdown or recovery
+    /// already removed it), preventing a stale outcome from clobbering state.
+    pub fn finish_session_checked_for(
+        &self,
+        expected_gen: u64,
+        speech_target_state: DictationState,
+        resting_state: DictationState,
+    ) -> Option<(SessionFinishVerdict, DictationState, u64)> {
+        let (result, displaced) = {
+            let mut inner = self.inner.lock();
+            let veto = match inner.phase {
+                DictationPhase::Listening {
+                    session_gen, veto, ..
+                } if session_gen == expected_gen => veto,
+                _ => return None,
+            };
+            let (verdict, next_state) = match veto {
+                ListeningVeto::SecureInterrupted => {
+                    (SessionFinishVerdict::SecureInterrupted, resting_state)
+                }
+                ListeningVeto::Cancelled => (SessionFinishVerdict::Cancelled, resting_state),
+                ListeningVeto::None => (SessionFinishVerdict::Accepted, speech_target_state),
+            };
+            let next_phase = match next_state {
+                DictationState::Transcribing => DictationPhase::Transcribing {
+                    session_gen: Some(expected_gen),
+                },
+                DictationState::Rewriting => DictationPhase::Rewriting {
+                    session_gen: Some(expected_gen),
+                },
+                other => DictationPhase::from_non_listening(other),
+            };
+            let displaced = std::mem::replace(&mut inner.phase, next_phase).into_live_session();
+            let ui_seq = crate::hud::next_state_seq();
+            ((verdict, next_state, ui_seq), displaced)
+        };
+        drop(displaced);
+        Some(result)
     }
 
     /// Atomically finalize a session while checking whether a late Tap cancel
@@ -686,11 +866,16 @@ impl DictationFsm {
                 ListeningVeto::Cancelled => (SessionFinishVerdict::Cancelled, resting_state),
                 ListeningVeto::None => (SessionFinishVerdict::Accepted, speech_target_state),
             };
-            let displaced = std::mem::replace(
-                &mut inner.phase,
-                DictationPhase::from_non_listening(next_state),
-            )
-            .into_live_session();
+            let next_phase = match next_state {
+                DictationState::Transcribing => DictationPhase::Transcribing {
+                    session_gen: finished_gen,
+                },
+                DictationState::Rewriting => DictationPhase::Rewriting {
+                    session_gen: finished_gen,
+                },
+                other => DictationPhase::from_non_listening(other),
+            };
+            let displaced = std::mem::replace(&mut inner.phase, next_phase).into_live_session();
             (verdict, finished_gen, displaced)
         };
         drop(displaced);
@@ -707,22 +892,31 @@ impl DictationFsm {
     }
 
     /// Extract any live session under the FSM lock and transition to
-    /// `next_state` so the caller (e.g. `applicationWillTerminate:` on main)
-    /// can cancel it detached without joining or dropping under lock.
-    pub fn take_for_shutdown(&self, next_state: DictationState) -> Option<Session> {
+    /// `next_state`, returning `(session, authoritative_ui_seq)`.
+    pub fn take_for_shutdown_with_seq(&self, next_state: DictationState) -> (Option<Session>, u64) {
         let mut inner = self.inner.lock();
-        std::mem::replace(
+        let displaced = std::mem::replace(
             &mut inner.phase,
             DictationPhase::from_non_listening(next_state),
         )
-        .into_live_session()
+        .into_live_session();
+        (displaced, crate::hud::next_state_seq())
+    }
+
+    pub fn take_for_shutdown(&self, next_state: DictationState) -> Option<Session> {
+        self.take_for_shutdown_with_seq(next_state).0
     }
 
     /// Worker-thread panic recovery. Clears all pieces of state under one lock
     /// and drops any displaced `Session` AFTER releasing the lock.
-    pub fn recover(&self, next_state: DictationState) {
-        let displaced = self.take_for_shutdown(next_state);
+    pub fn recover_with_seq(&self, next_state: DictationState) -> u64 {
+        let (displaced, seq) = self.take_for_shutdown_with_seq(next_state);
         drop(displaced);
+        seq
+    }
+
+    pub fn recover(&self, next_state: DictationState) {
+        let _ = self.recover_with_seq(next_state);
     }
 }
 
