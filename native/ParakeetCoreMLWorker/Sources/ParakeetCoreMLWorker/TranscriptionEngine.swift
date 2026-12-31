@@ -39,11 +39,13 @@ enum ModelVariant: String {
 /// pinned external package, and `EncoderBuckets` keeps handing back the
 /// concrete unified manager.
 enum TranscriptionEngine {
+    case nativeUnified(NativeUnifiedEngine)
     case unified(UnifiedAsrManager)
     case tdt(TdtSession)
 
     func transcribe(_ samples: [Float]) async throws -> String {
         switch self {
+        case .nativeUnified(let engine): try engine.transcribe(samples)
         case .unified(let manager): try await manager.transcribe(samples)
         case .tdt(let session): try await session.transcribe(samples)
         }
@@ -60,6 +62,8 @@ enum TranscriptionEngine {
         -> UnifiedAsrManager.TranscriptionWithTimings
     {
         switch self {
+        case .nativeUnified(let engine):
+            return try engine.transcribeWithTimings(samples)
         case .unified(let manager):
             return try await manager.transcribeWithTimings(samples)
         case .tdt(let session):

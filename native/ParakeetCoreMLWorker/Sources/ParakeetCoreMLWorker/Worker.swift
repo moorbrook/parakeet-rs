@@ -429,44 +429,70 @@ private struct ParakeetCoreMLWorker {
         // encoders each own one — so a vocabulary set once is in force
         // everywhere, whichever manager serves the next utterance.
         let bias = ContextBiasStore()
-        let shortManager = try await loadManager(
-            computeUnits: options.shortComputeUnits,
-            options: options,
-            bias: bias
-        )
-        let longManager: TranscriptionEngine?
-        if options.longComputeUnits == options.shortComputeUnits {
-            longManager = nil
-        } else {
-            longManager = try await loadManager(
-                computeUnits: options.longComputeUnits,
-                options: options,
-                bias: bias
-            )
-        }
         let modelDirectory =
             options.modelDirectory
             ?? options.modelRoot?
                 .appendingPathComponent(Repo.parakeetUnified.folderName, isDirectory: true)
+        let hasLocalUnifiedBundle =
+            modelDirectory.map {
+                FileManager.default.fileExists(
+                    atPath: $0.appendingPathComponent(ModelNames.ParakeetUnified.vocab).path)
+            } ?? false
+
+        let shortManager: TranscriptionEngine
+        let longManager: TranscriptionEngine?
         var buckets = EncoderBuckets.empty
-        // Bucket encoders are Unified-only artifacts. TDT v3's published
-        // encoder takes a fixed [1, 128, 1501] mel — the same 15 s window —
-        // so short windows would need their own conversion (kata fgzt).
-        if options.modelVariant == .unified, let modelDirectory {
-            let windows =
-                options.encoderBuckets
-                ?? EncoderBuckets.availableWindows(in: modelDirectory, precision: .int8)
-            if !windows.isEmpty {
-                // Bucket encoders are short by construction, so they follow the
-                // short regime's compute units.
-                buckets = try await EncoderBuckets.load(
-                    windows: windows,
-                    directory: modelDirectory,
-                    computeUnits: options.shortComputeUnits,
-                    precision: .int8,
-                    rnntDecoderFactory: rnntDecoderFactory(options, bias: bias)
+        let bucketDescriptions: [String]
+
+        if options.modelVariant == .unified, options.nativeRnnt,
+            let modelDirectory, hasLocalUnifiedBundle
+        {
+            let nativeEngine = try await NativeUnifiedEngine.load(
+                modelDirectory: modelDirectory,
+                requestedBuckets: options.encoderBuckets,
+                shortComputeUnits: options.shortComputeUnits,
+                longComputeUnits: options.longComputeUnits,
+                longRegimeSeconds: Int(options.longRegimeSeconds),
+                bias: bias
+            )
+            shortManager = .nativeUnified(nativeEngine)
+            longManager = nil
+            bucketDescriptions = nativeEngine.bucketDescriptions
+        } else {
+            shortManager = try await loadManager(
+                computeUnits: options.shortComputeUnits,
+                options: options,
+                bias: bias
+            )
+            if options.longComputeUnits == options.shortComputeUnits {
+                longManager = nil
+            } else {
+                longManager = try await loadManager(
+                    computeUnits: options.longComputeUnits,
+                    options: options,
+                    bias: bias
                 )
             }
+            // Bucket encoders are Unified-only artifacts. TDT v3's published
+            // encoder takes a fixed [1, 128, 1501] mel — the same 15 s window —
+            // so short windows would need their own conversion (kata fgzt).
+            if options.modelVariant == .unified, let modelDirectory {
+                let windows =
+                    options.encoderBuckets
+                    ?? EncoderBuckets.availableWindows(in: modelDirectory, precision: .int8)
+                if !windows.isEmpty {
+                    // Bucket encoders are short by construction, so they follow the
+                    // short regime's compute units.
+                    buckets = try await EncoderBuckets.load(
+                        windows: windows,
+                        directory: modelDirectory,
+                        computeUnits: options.shortComputeUnits,
+                        precision: .int8,
+                        rnntDecoderFactory: rnntDecoderFactory(options, bias: bias)
+                    )
+                }
+            }
+            bucketDescriptions = buckets.descriptions
         }
         let loadSeconds = seconds(since: loadStart)
         // Only when it is not the shipping default: every dictation launch
@@ -477,8 +503,8 @@ private struct ParakeetCoreMLWorker {
                     "parakeet-coreml-worker: model variant \(options.modelVariant.rawValue)\n"
                         .utf8))
         }
-        if !buckets.isEmpty {
-            let windows = buckets.descriptions.joined(separator: ", ")
+        if !bucketDescriptions.isEmpty {
+            let windows = bucketDescriptions.joined(separator: ", ")
             FileHandle.standardError.write(
                 Data("parakeet-coreml-worker: encoder buckets \(windows)\n".utf8))
         }
