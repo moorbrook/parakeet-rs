@@ -19,6 +19,9 @@ use crate::permissions::{
     PermissionEffect, PermissionEvent, PermissionMachine, PermissionState, PermissionStatus,
     PlatformPermissions,
 };
+use crate::recognizer_fsm::{
+    LoadedRecognizer, RecognizerFsm, RecognizerPhaseName, ReloadCheck,
+};
 use crate::streamer::{Session, TestSessionSignal};
 
 // ---------------------------------------------------------------------------
@@ -2211,4 +2214,222 @@ fn planted_out_of_spec_traces_fail_everystate_conform() {
         "out-of-spec permission trace must fail everystate conform; stdout={}",
         String::from_utf8_lossy(&out.stdout)
     );
+
+    // 4. Recognizer reporting loadedRev != 0 while Booting must fail RecognizerLifecycle.
+    let broken_recognizer = vec![
+        json!({
+            "state": {
+                "phase": "Booting",
+                "loadedRev": 0,
+                "diskRev": 1,
+                "saveGen": 0,
+                "attemptRev": 0,
+                "attemptGen": 0,
+                "failedRev": 0,
+                "failedGen": 0,
+                "reloadDeferred": false,
+                "spuriousDeferBug": false
+            }
+        }),
+        json!({
+            "state": {
+                "phase": "Booting",
+                "loadedRev": 1,
+                "diskRev": 1,
+                "saveGen": 0,
+                "attemptRev": 0,
+                "attemptGen": 0,
+                "failedRev": 0,
+                "failedGen": 0,
+                "reloadDeferred": false,
+                "spuriousDeferBug": false
+            }
+        }),
+    ];
+    let out = run_everystate_conform(
+        "docs/tla/RecognizerLifecycle.tla",
+        "docs/tla/RecognizerLifecycle.cfg",
+        &broken_recognizer,
+    );
+    assert!(
+        !out.status.success(),
+        "out-of-spec recognizer trace must fail everystate conform; stdout={}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+}
+
+#[test]
+fn recognizer_randomized_traces_conform_to_tla_spec() {
+    if !require_everystate_available() {
+        eprintln!("skipping everystate conform check: `everystate` binary not on PATH");
+        return;
+    }
+
+    let phase_str = |p: RecognizerPhaseName| match p {
+        RecognizerPhaseName::Booting => "Booting",
+        RecognizerPhaseName::BootFailed => "BootFailed",
+        RecognizerPhaseName::Ready => "Ready",
+        RecognizerPhaseName::Reloading => "Reloading",
+    };
+
+    for seed in 1_u64..=16 {
+        let mut rng = Rng64(seed.wrapping_mul(0x94d0_49bb_1331_11eb));
+        let fsm: RecognizerFsm<u64, u64> = RecognizerFsm::new();
+        let mut disk_rev: u64 = 1;
+        let mut attempt_rev: u64 = 0;
+        let mut attempt_gen: u64 = 0;
+        let mut reload_deferred = false;
+        let mut next_asr: u64 = 1;
+
+        let snapshot = |fsm: &RecognizerFsm<u64, u64>,
+                        disk_rev: u64,
+                        attempt_rev: u64,
+                        attempt_gen: u64,
+                        reload_deferred: bool| {
+            let loaded_rev = fsm.snapshot().map_or(0, |l| l.inputs);
+            let (failed_rev, failed_gen) = fsm.failed_attempt().unwrap_or((0, 0));
+            json!({
+                "phase": phase_str(fsm.phase()),
+                "loadedRev": loaded_rev,
+                "diskRev": disk_rev,
+                "saveGen": fsm.save_generation(),
+                "attemptRev": attempt_rev,
+                "attemptGen": attempt_gen,
+                "failedRev": failed_rev,
+                "failedGen": failed_gen,
+                "reloadDeferred": reload_deferred,
+                "spuriousDeferBug": false
+            })
+        };
+
+        let mut trace = vec![json!({
+            "state": snapshot(&fsm, disk_rev, attempt_rev, attempt_gen, reload_deferred)
+        })];
+
+        for _ in 0..30 {
+            let mut choices: Vec<&'static str> = Vec::new();
+            match fsm.phase() {
+                RecognizerPhaseName::Booting => {
+                    choices.push("BootOk");
+                    choices.push("BootFailed");
+                }
+                RecognizerPhaseName::BootFailed => {}
+                RecognizerPhaseName::Ready => {
+                    if matches!(fsm.check_reload(&disk_rev), ReloadCheck::Needed { .. }) {
+                        choices.push("BeginReload");
+                    }
+                    if reload_deferred {
+                        choices.push("ClearDeferredAtIdle");
+                    }
+                }
+                RecognizerPhaseName::Reloading => {
+                    choices.push("CheckWhileReloading");
+                    choices.push("FinishReloadOk");
+                    choices.push("FinishReloadErr");
+                    choices.push("AbortReloadPanic");
+                }
+            }
+            if disk_rev < 2 {
+                choices.push("EditDiskRev");
+            }
+            if fsm.save_generation() < 2 {
+                choices.push("NoteSettingsSaved");
+            }
+            if choices.is_empty() {
+                break;
+            }
+
+            let action = choices[rng.range(choices.len())];
+            match action {
+                "BootOk" => {
+                    let asr = next_asr;
+                    next_asr += 1;
+                    let prev = fsm.finish_boot_ok(
+                        LoadedRecognizer {
+                            asr,
+                            inputs: disk_rev,
+                            buckets: Some(vec![8]),
+                            terms: vec![format!("rev-{disk_rev}")],
+                        },
+                        None,
+                    );
+                    assert!(prev.is_none());
+                }
+                "BootFailed" => {
+                    fsm.finish_boot_failed();
+                }
+                "EditDiskRev" => {
+                    disk_rev += 1;
+                }
+                "NoteSettingsSaved" => {
+                    let _ = fsm.note_settings_saved();
+                }
+                "BeginReload" => {
+                    let ReloadCheck::Needed { current_gen, .. } = fsm.check_reload(&disk_rev)
+                    else {
+                        unreachable!();
+                    };
+                    assert!(fsm.begin_reload(disk_rev, current_gen));
+                    attempt_rev = disk_rev;
+                    attempt_gen = current_gen;
+                    reload_deferred = false;
+                }
+                "CheckWhileReloading" => match fsm.check_reload(&disk_rev) {
+                    ReloadCheck::AlreadyReloadingCurrent => {
+                        assert!(attempt_rev == disk_rev && attempt_gen == fsm.save_generation());
+                    }
+                    ReloadCheck::SupersededWhileReloading => {
+                        assert!(attempt_rev != disk_rev || attempt_gen != fsm.save_generation());
+                        reload_deferred = true;
+                    }
+                    other => panic!("unexpected ReloadCheck while Reloading: {other:?}"),
+                },
+                "FinishReloadOk" => {
+                    let asr = next_asr;
+                    next_asr += 1;
+                    let prev = fsm.finish_reload_ok(LoadedRecognizer {
+                        asr,
+                        inputs: attempt_rev,
+                        buckets: Some(vec![8]),
+                        terms: vec![format!("rev-{attempt_rev}")],
+                    });
+                    assert!(prev.is_some());
+                    attempt_rev = 0;
+                    attempt_gen = 0;
+                }
+                "FinishReloadErr" => {
+                    fsm.finish_reload_err();
+                    attempt_rev = 0;
+                    attempt_gen = 0;
+                }
+                "AbortReloadPanic" => {
+                    fsm.abort_reload_panic();
+                    attempt_rev = 0;
+                    attempt_gen = 0;
+                }
+                "ClearDeferredAtIdle" => {
+                    reload_deferred = false;
+                }
+                _ => unreachable!(),
+            }
+
+            trace.push(json!({
+                "action": action,
+                "state": snapshot(&fsm, disk_rev, attempt_rev, attempt_gen, reload_deferred)
+            }));
+        }
+
+        let output = run_everystate_conform(
+            "docs/tla/RecognizerLifecycle.tla",
+            "docs/tla/RecognizerLifecycle.cfg",
+            &trace,
+        );
+        assert!(
+            output.status.success(),
+            "seed {seed} recognizer trace failed everystate conform (code={:?}):\nstdout:\n{}\nstderr:\n{}",
+            output.status.code(),
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
 }

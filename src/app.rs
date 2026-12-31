@@ -7,7 +7,6 @@
 //! the `AppHandle` global so the AppKit menu-action selectors (which can't
 //! carry Rust state through the Objective-C runtime) can reach back into it.
 
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::sync::OnceLock;
 
@@ -25,6 +24,7 @@ use crate::hud;
 use crate::menubar;
 use crate::model_fetch::{self, Progress};
 use crate::performance::PhaseTimer;
+use crate::recognizer_fsm::{LoadedRecognizer, RecognizerFsm, ReloadCheck};
 use crate::settings::{Settings, SettingsStore, TriggerMode};
 use crate::streamer::{self, Mode as StreamerMode, Outcome, OutcomeRx};
 use crate::{paste, rewrite, warmup};
@@ -37,53 +37,21 @@ pub struct App {
     /// protocol rationale.
     pub fsm: DictationFsm,
     pub settings: SettingsStore,
-    /// Set once the model is downloaded and the recogniser is warm.
-    pub asr: Mutex<Option<Arc<Asr>>>,
+    /// Single-lock state machine owning the active recogniser, loaded inputs,
+    /// loaded encoder buckets, loaded vocabulary snapshot, approved encoder
+    /// buckets, save generation, and failure cooldown atomically.
+    recognizer: RecognizerFsm<Arc<Asr>, BuildInputs>,
     /// Lives for the program's lifetime; held here so the Settings UI can
     /// rebind it after the user records a new hotkey combo.
     pub hotkey: Mutex<Option<HotkeyHandle>>,
-    /// What the **currently loaded** recogniser was actually built
-    /// against. `None` until the first successful build.
-    ///
-    /// Recording what was loaded (rather than what settings said at
-    /// Save time) is what makes staleness detection self-correcting: a
-    /// failed or superseded build simply doesn't update this, so the
-    /// next check still sees a mismatch and retries.
-    loaded_inputs: Mutex<Option<BuildInputs>>,
-    /// The last `(BuildInputs, save_generation)` whose reload failed. Tracking
-    /// the Save generation ensures an explicit Save arriving during a failing
-    /// reload still retries once even when the older failure completes later.
-    failed_reload_inputs: Mutex<Option<(BuildInputs, u64)>>,
-    /// Monotonic counter incremented on every explicit `apply_settings` call.
-    save_generation: AtomicU64,
-    /// Snapshot of custom vocabulary terms loaded by the currently active
-    /// recogniser so OpenCode rewrites stay consistent with ASR biasing even
-    /// if `vocabulary.txt` temporarily becomes unreadable on disk.
-    loaded_vocabulary: Mutex<Vec<String>>,
     /// Unsent transcript retained in volatile memory when both synthetic
     /// insertion AND clipboard rescue fail, exposed via "Retry Copy Last
     /// Transcript" / "Discard Unsent Transcript" in the menu bar until copied,
     /// discarded, or superseded by a newer transcript.
     pending_rescue_text: Mutex<Option<String>>,
-    /// The encoder buckets a recogniser may load. Empty at boot, so startup
-    /// never waits on a bucket's plan compile: Core ML's plan cache is keyed
-    /// by the worker's executable name and the model directory's path, so a
-    /// first install or a moved model directory compiles cold (42.0 s with
-    /// 2/5/8 against 12.0 s without, M5 Pro). It changes
-    /// only once a pre-warm has compiled a set, so no load ever pays a cold
-    /// compile for a bucket, whether it landed mid-download or was on disk.
-    approved_encoder_buckets: Mutex<Vec<u32>>,
     /// The tuning profile read at launch, and the buckets to keep and the
     /// Hold window it chose (every bucket and 6 s without one; kata 4s2q).
     tuning: RuntimeTuning,
-    /// Encoder buckets the resident Core ML recogniser actually loaded, or
-    /// `None` while the recogniser is absent. The tuned Hold window
-    /// was gated only together with its bucket set, so it applies only while
-    /// exactly that set is loaded.
-    loaded_encoder_buckets: Mutex<Option<Vec<u32>>>,
-    /// Set when a rebuild was needed but the app was busy. Drained by
-    /// `on_session_finished`. Without it a vocabulary edit saved during
-    /// a dictation stayed unapplied until the *next* Settings Save.
     /// Wakes the Neural Engine at hotkey-down so the endpoint decode does not
     /// pay its idle re-wake. See `warmup::EnginePrimer`.
     engine_primer: warmup::EnginePrimer,
@@ -153,15 +121,9 @@ impl App {
             fsm: DictationFsm::new(),
             tuning,
             settings,
-            asr: Mutex::new(None),
+            recognizer: RecognizerFsm::new(),
             hotkey: Mutex::new(None),
-            loaded_inputs: Mutex::new(None),
-            failed_reload_inputs: Mutex::new(None),
-            save_generation: AtomicU64::new(0),
-            loaded_vocabulary: Mutex::new(Vec::new()),
             pending_rescue_text: Mutex::new(None),
-            approved_encoder_buckets: Mutex::new(Vec::new()),
-            loaded_encoder_buckets: Mutex::new(None),
             engine_primer: warmup::EnginePrimer::new(),
         }
     }
@@ -181,7 +143,7 @@ impl App {
         if !self.settings.load().prime_engine_on_keydown {
             return;
         }
-        let Some(asr) = self.asr.lock().clone() else {
+        let Some(asr) = self.recognizer.active_asr() else {
             return;
         };
         self.engine_primer.prime_in_background(asr);
@@ -418,7 +380,7 @@ impl App {
         }
         let vad_path = self.settings.vad_path();
         let hold_windows = self.tuning.window_plan.hold_windows(
-            self.loaded_encoder_buckets.lock().as_deref(),
+            self.recognizer.loaded_buckets().as_deref(),
             self.settings.load().hold_windows_enabled,
         );
         self.spawn_supervised(
@@ -441,7 +403,7 @@ impl App {
         vad_path: std::path::PathBuf,
         hold_windows: crate::windows::HoldWindowConfig,
     ) {
-        let Some(asr) = self.asr.lock().clone() else {
+        let Some(asr) = self.recognizer.active_asr() else {
             log::error!("start session failed: recognizer unavailable");
             let next = self.resting_state();
             self.fsm.abort_starter(next);
@@ -580,7 +542,7 @@ impl App {
                 let raw = match early_transcript {
                     Some(text) => text,
                     None => {
-                        let Some(asr) = app.asr.lock().clone() else {
+                        let Some(asr) = app.recognizer.active_asr() else {
                             log::error!("transcribe: model gone");
                             menubar::set_notice("Recognition unavailable — model not loaded");
                             app.on_session_finished();
@@ -620,7 +582,7 @@ impl App {
                 let settings = app.settings.load();
                 let (text, rewrite_fell_back) = if settings.rewrite_enabled {
                     app.set_state(DictationState::Rewriting);
-                    let vocab = app.loaded_vocabulary.lock().clone();
+                    let vocab = app.recognizer.loaded_terms();
                     rewrite_transcript(&raw, &settings, &vocab)
                 } else {
                     (raw, false)
@@ -662,6 +624,9 @@ impl App {
     /// Called from `catch_unwind` handlers around each worker body.
     fn recover_from_panic(self: &Arc<Self>, source: &str, msg: &str) {
         log::warn!("recovering app state after {source} panic: {msg}");
+        if source == "asr-reload" {
+            self.recognizer.abort_reload_panic();
+        }
         let next_state = self.resting_state();
         // Atomically clear session + pending_terminate + state under
         // the FSM lock so a concurrent hotkey press observes a clean
@@ -677,12 +642,9 @@ impl App {
     }
 
     /// The post-session resting state: `Idle` if the recogniser is
-    /// loaded, `ModelLoading` otherwise. Used by every code path that
-    /// has to compute "where do we go after this session/transcribe/
-    /// recovery completes" — extracted so the answer is consistent and
-    /// the asr lock is taken exactly once per decision.
+    /// loaded, `ModelLoading` otherwise.
     fn resting_state(&self) -> DictationState {
-        if self.asr.lock().is_some() {
+        if self.recognizer.is_ready() {
             DictationState::Idle
         } else {
             DictationState::ModelLoading
@@ -757,7 +719,7 @@ impl App {
 
     pub fn refresh_menu(&self) {
         let current = self.fsm.state();
-        let asr_ready = self.asr.lock().is_some();
+        let asr_ready = self.recognizer.is_ready();
         let s = self.settings.load();
         let shortcut = glyphs_for_shortcut(&s.hotkey);
         let is_capslock = is_capslock_token(&s.hotkey);
@@ -794,10 +756,9 @@ impl App {
                 }
             }
         }
-        // Advance Save generation so an explicit Save during a failing reload
-        // always retries once even if the older failure finishes after Save.
-        self.save_generation.fetch_add(1, Ordering::AcqRel);
-        *self.failed_reload_inputs.lock() = None;
+        // Advance Save generation and clear failure cooldown atomically so an
+        // explicit Save during a failing reload always retries once.
+        let _ = self.recognizer.note_settings_saved();
         let _ = prev;
         self.reload_asr_if_stale();
         self.refresh_menu();
@@ -808,42 +769,40 @@ impl App {
     /// score, or the installed encoder buckets differ from what the loaded
     /// one was built against.
     fn reload_asr_if_stale(self: &Arc<Self>) {
-        let loaded = self.loaded_inputs.lock().clone();
-        let Some(loaded) = loaded else {
-            return;
-        };
         let current = self.current_build_inputs();
-        if loaded == current {
-            return;
+        match self.recognizer.check_reload(&current) {
+            ReloadCheck::NotReady | ReloadCheck::UpToDate => {}
+            ReloadCheck::CooldownBlocked => {
+                log::debug!("skipping reload for previously failed inputs until edited or saved");
+            }
+            ReloadCheck::AlreadyReloadingCurrent => {
+                log::debug!("reload for current inputs already in flight; skipping duplicate defer");
+            }
+            ReloadCheck::SupersededWhileReloading => {
+                let _ = self.fsm.claim_model_reload_or_defer();
+            }
+            ReloadCheck::Needed {
+                loaded_inputs,
+                current_gen,
+            } => {
+                let reason = if loaded_inputs.same_vocabulary(&current) {
+                    ReloadReason::EncoderBuckets
+                } else {
+                    ReloadReason::Vocabulary
+                };
+                self.reload_asr(reason, current, current_gen);
+            }
         }
-        let current_gen = self.save_generation.load(Ordering::Acquire);
-        if self
-            .failed_reload_inputs
-            .lock()
-            .as_ref()
-            .is_some_and(|(failed_inputs, failed_gen)| {
-                *failed_inputs == current && *failed_gen == current_gen
-            })
-        {
-            log::debug!("skipping reload for previously failed inputs until edited or saved");
-            return;
-        }
-        let reason = if loaded.same_vocabulary(&current) {
-            ReloadReason::EncoderBuckets
-        } else {
-            ReloadReason::Vocabulary
-        };
-        self.reload_asr(reason);
     }
 
     fn current_build_inputs(&self) -> BuildInputs {
-        BuildInputs::sample(&self.settings, self.approved_encoder_buckets.lock().clone())
+        BuildInputs::sample(&self.settings, self.recognizer.approved_buckets())
     }
 
     /// Rebuild the recogniser in the background so a vocabulary edit
     /// applies without relaunching.
-    fn reload_asr(self: &Arc<Self>, reason: ReloadReason) {
-        if self.asr.lock().is_none() {
+    fn reload_asr(self: &Arc<Self>, reason: ReloadReason, inputs: BuildInputs, attempt_gen: u64) {
+        if !self.recognizer.is_ready() {
             return;
         }
         if !self.fsm.claim_model_reload_or_defer() {
@@ -856,34 +815,45 @@ impl App {
             }
             return;
         }
-        let attempt_gen = self.save_generation.load(Ordering::Acquire);
+        if !self.recognizer.begin_reload(inputs.clone(), attempt_gen) {
+            let resting = self.resting_state();
+            self.fsm.set_state(resting);
+            self.announce_state(resting);
+            return;
+        }
         self.announce_state(DictationState::ModelLoading);
         self.spawn_supervised(
             "asr-reload",
             WorkerPanicPolicy::ResetDictationFsm,
             move |app| {
-                let inputs = app.current_build_inputs();
-                match load_asr_blocking(&app.settings, &app.tuning, inputs.clone(), true) {
+                match load_asr_blocking(&app.settings, &app.tuning, inputs, true) {
                     Ok(loaded) => {
-                        let previous = app.asr.lock().replace(loaded.asr);
+                        let previous = app.recognizer.finish_reload_ok(LoadedRecognizer {
+                            asr: loaded.asr,
+                            inputs: loaded.inputs,
+                            buckets: loaded.buckets,
+                            terms: loaded.terms,
+                        });
+                        // Drop the replaced recognizer outside the lock.
                         drop(previous);
-                        *app.loaded_encoder_buckets.lock() = loaded.buckets;
-                        *app.loaded_inputs.lock() = Some(loaded.inputs);
-                        *app.loaded_vocabulary.lock() = loaded.terms;
-                        *app.failed_reload_inputs.lock() = None;
                         log::info!("recogniser reloaded: {}", reason.applied());
                         menubar::set_maintenance_notice(reason.applied());
                     }
                     Err(e) => {
-                        // Record `(inputs, attempt_gen)` so an explicit Save
-                        // that bumped `save_generation` mid-reload still retries
-                        // once, while identical unedited revisions don't spin.
+                        // Record `(inputs, attempt_gen)` inside RecognizerFsm so
+                        // an explicit Save that bumped `save_generation` mid-reload
+                        // still retries once, while unedited revisions don't spin.
                         log::error!("recogniser reload failed, keeping the previous one: {e:#}");
-                        *app.failed_reload_inputs.lock() = Some((inputs, attempt_gen));
+                        app.recognizer.finish_reload_err();
                         menubar::set_maintenance_notice(reason.failed());
                     }
                 }
-                app.set_state(app.resting_state());
+                let resting = app.resting_state();
+                app.fsm.set_state(resting);
+                // Clear any deferred flag before announce_state so we do one
+                // single staleness check right below instead of double-triggering.
+                let _ = app.fsm.take_deferred_reload();
+                app.announce_state(resting);
                 app.reload_asr_if_stale();
             },
         );
@@ -918,7 +888,7 @@ impl App {
                 runtime.block_on(model_fetch::remove_encoder_buckets_except(
                     &directory, wanted,
                 ));
-                let approved = app.approved_encoder_buckets.lock().clone();
+                let approved = app.recognizer.approved_buckets();
                 if approved == *wanted {
                     return;
                 }
@@ -948,8 +918,9 @@ impl App {
                     );
                     return;
                 }
-                *app.approved_encoder_buckets.lock() = installed;
-                app.reload_asr_if_stale();
+                if app.recognizer.set_approved_buckets(installed) {
+                    app.reload_asr_if_stale();
+                }
             },
         );
     }
@@ -963,6 +934,7 @@ impl App {
             model_fetch::ensure_vad_model(&self.settings.data_dir().join("models"), on_progress)
                 .await
         {
+            self.recognizer.finish_boot_failed();
             menubar::set_status_text(&format!("VAD setup failed: {error}"));
             log::error!("VAD setup failed: {error:#}");
             return;
@@ -971,7 +943,7 @@ impl App {
         let tuning = self.tuning.clone();
         let inputs = self.current_build_inputs();
         let inputs_for_fallback = inputs.clone();
-        let boot_gen = self.save_generation.load(Ordering::Acquire);
+        let boot_gen = self.recognizer.save_generation();
         let result = tokio::task::spawn_blocking(move || {
             load_asr_blocking(&settings, &tuning, inputs, false)
         })
@@ -979,28 +951,36 @@ impl App {
 
         match result {
             Ok(Ok(loaded)) => {
-                // Same reason as the reload path: never drop the old
-                // recognizer while the lock the press path takes is held.
-                let previous = self.asr.lock().replace(loaded.asr);
-                drop(previous);
-                *self.loaded_encoder_buckets.lock() = loaded.buckets;
-                *self.loaded_vocabulary.lock() = loaded.terms;
-                if loaded.inputs.vocab != inputs_for_fallback.vocab {
+                let failed_fallback = if loaded.inputs.vocab != inputs_for_fallback.vocab {
                     // Vocabulary was unreadable or oversized at boot; suppress
                     // auto-spin on that exact revision until edited or saved.
-                    *self.failed_reload_inputs.lock() = Some((inputs_for_fallback, boot_gen));
-                }
-                *self.loaded_inputs.lock() = Some(loaded.inputs);
+                    Some((inputs_for_fallback, boot_gen))
+                } else {
+                    None
+                };
+                // Drop any prior recognizer outside the lock.
+                let previous = self.recognizer.finish_boot_ok(
+                    LoadedRecognizer {
+                        asr: loaded.asr,
+                        inputs: loaded.inputs,
+                        buckets: loaded.buckets,
+                        terms: loaded.terms,
+                    },
+                    failed_fallback,
+                );
+                drop(previous);
                 self.set_state(DictationState::Idle);
                 // Pick up any vocabulary edit saved while the first load ran.
                 self.reload_asr_if_stale();
                 self.spawn_encoder_bucket_upgrade();
             }
             Ok(Err(e)) => {
+                self.recognizer.finish_boot_failed();
                 log::error!("model setup failed: {e:#}");
                 menubar::set_status_text(&format!("Setup failed: {e}"));
             }
             Err(e) => {
+                self.recognizer.finish_boot_failed();
                 log::error!("setup task panicked: {e}");
                 menubar::set_status_text(&format!("Setup panicked: {e}"));
             }

@@ -20,6 +20,7 @@ pub mod endpointing;
 pub mod objc_util;
 pub mod performance;
 pub mod permissions;
+pub mod recognizer_fsm;
 pub mod resample;
 pub mod settings;
 pub mod vocabulary;
