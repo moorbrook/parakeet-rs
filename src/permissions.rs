@@ -567,6 +567,7 @@ impl PermissionMachine {
                 },
             },
             PermissionEvent::OpenSettingsFailed { scope } => {
+                self.refresh_when_active = false;
                 vec![PermissionEffect::ScheduleDashboard(scope)]
             }
             PermissionEvent::AccessibilityRequestReturned { granted, scope } => {
@@ -814,11 +815,14 @@ fn present_dashboard(mtm: MainThreadMarker, scope: DashboardScope) {
     let ns_app = NSApplication::sharedApplication(mtm);
     ns_app.activate();
     let response = alert.runModal();
+    let dismissed_state = SystemPermissionService.current_state();
 
     UI_STATE.with(|slot| {
         let _ = slot
             .borrow_mut()
-            .step(PermissionEvent::DashboardDismissed { state });
+            .step(PermissionEvent::DashboardDismissed {
+                state: dismissed_state,
+            });
     });
 
     let index = response - 1000;
@@ -830,7 +834,7 @@ fn present_dashboard(mtm: MainThreadMarker, scope: DashboardScope) {
     else {
         return;
     };
-    perform_action(permission, state.status(permission), scope);
+    perform_action(permission, dismissed_state.status(permission), scope);
 }
 
 fn perform_action(permission: Permission, status: PermissionStatus, scope: DashboardScope) {

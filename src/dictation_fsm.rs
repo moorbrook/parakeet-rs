@@ -171,13 +171,66 @@ pub enum SessionFinishVerdict {
     SecureInterrupted,
 }
 
+/// Slot ownership while in `DictationPhase::Listening`.
+///
+/// Encoding the cold-start `pending_terminate` queue strictly inside `Starting`
+/// and the live [`Session`] strictly inside `Live` makes it unrepresentable to
+/// hold a session outside `Listening` or retain a stale terminate edge after
+/// install.
+enum ListeningSlot {
+    Starting {
+        pending_terminate: Option<TerminateKind>,
+    },
+    Live(Session),
+}
+
+/// Latched veto that can race with `Outcome::Speech` while `Listening`.
+/// `SecureInterrupted` strictly dominates `Cancelled`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ListeningVeto {
+    None,
+    Cancelled,
+    SecureInterrupted,
+}
+
+enum DictationPhase {
+    ModelLoading,
+    Idle,
+    Listening {
+        mode: ActiveSessionMode,
+        slot: ListeningSlot,
+        veto: ListeningVeto,
+    },
+    Transcribing,
+    Rewriting,
+}
+
+impl DictationPhase {
+    fn as_state(&self) -> DictationState {
+        match self {
+            Self::ModelLoading => DictationState::ModelLoading,
+            Self::Idle => DictationState::Idle,
+            Self::Listening { .. } => DictationState::Listening,
+            Self::Transcribing => DictationState::Transcribing,
+            Self::Rewriting => DictationState::Rewriting,
+        }
+    }
+
+    fn from_non_listening(state: DictationState) -> Self {
+        match state {
+            DictationState::ModelLoading => Self::ModelLoading,
+            DictationState::Idle => Self::Idle,
+            DictationState::Transcribing => Self::Transcribing,
+            DictationState::Rewriting => Self::Rewriting,
+            DictationState::Listening => {
+                unreachable!("Listening must be entered via on_press_tap or on_press_hold")
+            }
+        }
+    }
+}
+
 struct Inner {
-    state: DictationState,
-    session: Option<Session>,
-    pending_terminate: Option<TerminateKind>,
-    active_mode: Option<ActiveSessionMode>,
-    cancel_latched: bool,
-    secure_interrupted: bool,
+    phase: DictationPhase,
     /// A recogniser reload was requested while the app was busy. Set by the
     /// failed claim under this lock and taken under it at the next `Idle`,
     /// so no return to `Idle` can run between "busy" and "recorded".
@@ -188,12 +241,7 @@ impl DictationFsm {
     pub fn new() -> Self {
         Self {
             inner: Mutex::new(Inner {
-                state: DictationState::ModelLoading,
-                session: None,
-                pending_terminate: None,
-                active_mode: None,
-                cancel_latched: false,
-                secure_interrupted: false,
+                phase: DictationPhase::ModelLoading,
                 reload_deferred: false,
             }),
         }
@@ -202,25 +250,71 @@ impl DictationFsm {
     /// Snapshot the current user-facing state. Used by the menubar
     /// refresh path that has to render a state label.
     pub fn state(&self) -> DictationState {
-        self.inner.lock().state
+        self.inner.lock().phase.as_state()
     }
 
     /// True iff a live session slot is populated. Doesn't mean the
     /// session is healthy — only that some watcher hasn't cleared it
     /// yet.
     pub fn has_live_session(&self) -> bool {
-        self.inner.lock().session.is_some()
+        matches!(
+            self.inner.lock().phase,
+            DictationPhase::Listening {
+                slot: ListeningSlot::Live(_),
+                ..
+            }
+        )
     }
 
-    /// Force-set the state without touching session/pending_terminate.
-    /// Used by:
-    /// - Boot transition `ModelLoading → Idle` once the ASR is warm.
-    /// - `Transcribing → Rewriting` while the OpenCode rewrite runs (no
-    ///   session involved at that point).
-    /// - `on_session_finished` to return to Idle/ModelLoading after
-    ///   the transcribe worker completes.
+    /// Active trigger mode pinned to the current `Listening` session, if any.
+    pub fn active_mode(&self) -> Option<ActiveSessionMode> {
+        match self.inner.lock().phase {
+            DictationPhase::Listening { mode, .. } => Some(mode),
+            _ => None,
+        }
+    }
+
+    /// Cold-start terminate edge queued before `install_session`, if any.
+    pub fn pending_terminate(&self) -> Option<TerminateKind> {
+        match self.inner.lock().phase {
+            DictationPhase::Listening {
+                slot: ListeningSlot::Starting { pending_terminate },
+                ..
+            } => pending_terminate,
+            _ => None,
+        }
+    }
+
+    /// Current veto latch while `Listening`, or `ListeningVeto::None` outside.
+    pub fn listening_veto(&self) -> ListeningVeto {
+        match self.inner.lock().phase {
+            DictationPhase::Listening { veto, .. } => veto,
+            _ => ListeningVeto::None,
+        }
+    }
+
+    /// Whether a deferred recognizer reload is currently recorded.
+    pub fn reload_deferred(&self) -> bool {
+        self.inner.lock().reload_deferred
+    }
+
+    /// Transition between non-listening phases (`ModelLoading`, `Idle`,
+    /// `Transcribing`, `Rewriting`). Refuses to enter `Listening` directly
+    /// (which requires an explicit `on_press_tap` / `on_press_hold` mode).
     pub fn set_state(&self, new_state: DictationState) {
-        self.inner.lock().state = new_state;
+        debug_assert!(
+            !matches!(new_state, DictationState::Listening),
+            "DictationFsm::set_state cannot enter Listening directly"
+        );
+        if matches!(new_state, DictationState::Listening) {
+            return;
+        }
+        let mut inner = self.inner.lock();
+        if matches!(inner.phase, DictationPhase::Listening { .. }) {
+            // Never silently leak a live session if called unexpectedly.
+            return;
+        }
+        inner.phase = DictationPhase::from_non_listening(new_state);
     }
 
     /// Atomically take the app out of `Idle` and into `ModelLoading` so
@@ -240,11 +334,11 @@ impl DictationFsm {
     /// the recogniser we're about to drop.
     pub fn claim_model_reload_or_defer(&self) -> bool {
         let mut inner = self.inner.lock();
-        if inner.state != DictationState::Idle {
+        if !matches!(inner.phase, DictationPhase::Idle) {
             inner.reload_deferred = true;
             return false;
         }
-        inner.state = DictationState::ModelLoading;
+        inner.phase = DictationPhase::ModelLoading;
         inner.reload_deferred = false;
         true
     }
@@ -254,7 +348,7 @@ impl DictationFsm {
     /// request for a later `Idle`.
     pub fn take_deferred_reload(&self) -> bool {
         let mut inner = self.inner.lock();
-        if inner.state == DictationState::Idle && inner.reload_deferred {
+        if matches!(inner.phase, DictationPhase::Idle) && inner.reload_deferred {
             inner.reload_deferred = false;
             return true;
         }
@@ -269,60 +363,66 @@ impl DictationFsm {
     /// starter, or nothing).
     pub fn on_press_tap(&self) -> TapPressOutcome {
         let mut inner = self.inner.lock();
-        if inner.state == DictationState::Listening {
-            inner.cancel_latched = true;
-            if inner.session.is_some() {
-                // SAFETY: just checked is_some. Send Cancel through
-                // the live session under the FSM lock so a concurrent
-                // hotkey edge sees a consistent view.
-                if let Some(s) = inner.session.as_ref() {
-                    s.cancel();
+        match &mut inner.phase {
+            DictationPhase::Listening { slot, veto, .. } => {
+                if *veto == ListeningVeto::None {
+                    *veto = ListeningVeto::Cancelled;
                 }
-                return TapPressOutcome::CancelledLive;
+                match slot {
+                    ListeningSlot::Live(s) => {
+                        s.cancel();
+                        TapPressOutcome::CancelledLive
+                    }
+                    ListeningSlot::Starting { pending_terminate } => {
+                        *pending_terminate = Some(TerminateKind::Cancel);
+                        TapPressOutcome::QueuedCancel
+                    }
+                }
             }
-            inner.pending_terminate = Some(TerminateKind::Cancel);
-            return TapPressOutcome::QueuedCancel;
+            DictationPhase::Idle => {
+                inner.phase = DictationPhase::Listening {
+                    mode: ActiveSessionMode::Tap,
+                    slot: ListeningSlot::Starting {
+                        pending_terminate: None,
+                    },
+                    veto: ListeningVeto::None,
+                };
+                TapPressOutcome::ClaimedListening
+            }
+            other => TapPressOutcome::Ignored(other.as_state()),
         }
-        if inner.state != DictationState::Idle {
-            return TapPressOutcome::Ignored(inner.state);
-        }
-        inner.state = DictationState::Listening;
-        inner.active_mode = Some(ActiveSessionMode::Tap);
-        inner.cancel_latched = false;
-        inner.secure_interrupted = false;
-        TapPressOutcome::ClaimedListening
     }
 
     /// Hold-mode press handler. Only ever claims a fresh session —
     /// release is the commit edge, not a second press.
     pub fn on_press_hold(&self) -> HoldPressOutcome {
         let mut inner = self.inner.lock();
-        if inner.state != DictationState::Idle {
-            return HoldPressOutcome::Ignored(inner.state);
+        match inner.phase {
+            DictationPhase::Idle => {
+                inner.phase = DictationPhase::Listening {
+                    mode: ActiveSessionMode::Hold,
+                    slot: ListeningSlot::Starting {
+                        pending_terminate: None,
+                    },
+                    veto: ListeningVeto::None,
+                };
+                HoldPressOutcome::ClaimedListening
+            }
+            ref other => HoldPressOutcome::Ignored(other.as_state()),
         }
-        inner.state = DictationState::Listening;
-        inner.active_mode = Some(ActiveSessionMode::Hold);
-        inner.cancel_latched = false;
-        inner.secure_interrupted = false;
-        HoldPressOutcome::ClaimedListening
     }
 
     /// Release handler for hotkey key-up: only finalizes when the active
     /// session was started in Hold mode, immune to mid-session Settings edits.
     pub fn on_release_active_hold(&self) -> HoldReleaseOutcome {
         let mut inner = self.inner.lock();
-        if inner.active_mode != Some(ActiveSessionMode::Hold) {
+        let DictationPhase::Listening { mode, slot, veto } = &mut inner.phase else {
+            return HoldReleaseOutcome::Ignored;
+        };
+        if *mode != ActiveSessionMode::Hold {
             return HoldReleaseOutcome::Ignored;
         }
-        if let Some(s) = inner.session.as_ref() {
-            s.finalize();
-            return HoldReleaseOutcome::Finalised;
-        }
-        if inner.state == DictationState::Listening {
-            inner.pending_terminate = Some(TerminateKind::Finalize);
-            return HoldReleaseOutcome::QueuedFinalize;
-        }
-        HoldReleaseOutcome::Ignored
+        Self::finalize_listening_slot(slot, *veto)
     }
 
     /// Cancel an active or starting session because macOS Secure Keyboard
@@ -330,15 +430,15 @@ impl DictationFsm {
     /// is vetoed atomically.
     pub fn cancel_for_secure_input(&self) -> bool {
         let mut inner = self.inner.lock();
-        if inner.state != DictationState::Listening {
+        let DictationPhase::Listening { slot, veto, .. } = &mut inner.phase else {
             return false;
-        }
-        inner.cancel_latched = true;
-        inner.secure_interrupted = true;
-        if let Some(s) = inner.session.as_ref() {
-            s.cancel();
-        } else {
-            inner.pending_terminate = Some(TerminateKind::Cancel);
+        };
+        *veto = ListeningVeto::SecureInterrupted;
+        match slot {
+            ListeningSlot::Live(s) => s.cancel(),
+            ListeningSlot::Starting { pending_terminate } => {
+                *pending_terminate = Some(TerminateKind::Cancel);
+            }
         }
         true
     }
@@ -348,15 +448,29 @@ impl DictationFsm {
     /// if we're in the cold-start gap.
     pub fn on_release_hold(&self) -> HoldReleaseOutcome {
         let mut inner = self.inner.lock();
-        if let Some(s) = inner.session.as_ref() {
-            s.finalize();
-            return HoldReleaseOutcome::Finalised;
+        let DictationPhase::Listening { slot, veto, .. } = &mut inner.phase else {
+            return HoldReleaseOutcome::Ignored;
+        };
+        Self::finalize_listening_slot(slot, *veto)
+    }
+
+    fn finalize_listening_slot(slot: &mut ListeningSlot, veto: ListeningVeto) -> HoldReleaseOutcome {
+        // Cancel / SecureInterrupted strictly dominates Finalize.
+        if veto != ListeningVeto::None {
+            return HoldReleaseOutcome::Ignored;
         }
-        if inner.state == DictationState::Listening {
-            inner.pending_terminate = Some(TerminateKind::Finalize);
-            return HoldReleaseOutcome::QueuedFinalize;
+        match slot {
+            ListeningSlot::Live(s) => {
+                s.finalize();
+                HoldReleaseOutcome::Finalised
+            }
+            ListeningSlot::Starting { pending_terminate } => {
+                if *pending_terminate != Some(TerminateKind::Cancel) {
+                    *pending_terminate = Some(TerminateKind::Finalize);
+                }
+                HoldReleaseOutcome::QueuedFinalize
+            }
         }
-        HoldReleaseOutcome::Ignored
     }
 
     /// The starter worker finished creating the session. Atomically
@@ -369,20 +483,27 @@ impl DictationFsm {
     /// already holds a live session before the starter finished.
     pub fn install_session(&self, session: Session) -> InstallOutcome {
         let mut inner = self.inner.lock();
-        if inner.state != DictationState::Listening || inner.session.is_some() {
-            let state = inner.state;
+        let DictationPhase::Listening { slot, .. } = &mut inner.phase else {
+            let state = inner.phase.as_state();
             drop(inner);
             session.cancel();
             return InstallOutcome::Rejected(state);
-        }
-        inner.session = Some(session);
-        let drained = inner.pending_terminate.take();
-        if let (Some(kind), Some(s)) = (drained, inner.session.as_ref()) {
+        };
+        let drained = match slot {
+            ListeningSlot::Starting { pending_terminate } => *pending_terminate,
+            ListeningSlot::Live(_) => {
+                drop(inner);
+                session.cancel();
+                return InstallOutcome::Rejected(DictationState::Listening);
+            }
+        };
+        if let Some(kind) = drained {
             match kind {
-                TerminateKind::Cancel => s.cancel(),
-                TerminateKind::Finalize => s.finalize(),
+                TerminateKind::Cancel => session.cancel(),
+                TerminateKind::Finalize => session.finalize(),
             }
         }
+        *slot = ListeningSlot::Live(session);
         InstallOutcome::Installed(drained)
     }
 
@@ -392,24 +513,7 @@ impl DictationFsm {
     /// terminate so the next session doesn't inherit it.
     pub fn abort_starter(&self, next_state: DictationState) {
         let mut inner = self.inner.lock();
-        inner.pending_terminate = None;
-        inner.active_mode = None;
-        inner.cancel_latched = false;
-        inner.secure_interrupted = false;
-        inner.state = next_state;
-    }
-
-    /// The watcher received the session outcome. Atomically transitions
-    /// state out of Listening AND clears the session slot under one
-    /// lock so a concurrent hotkey claim can't observe "state=Idle ∧
-    /// session=Some".
-    pub fn finish_session(&self, next_state: DictationState) {
-        let mut inner = self.inner.lock();
-        inner.state = next_state;
-        inner.session = None;
-        inner.active_mode = None;
-        inner.cancel_latched = false;
-        inner.secure_interrupted = false;
+        inner.phase = DictationPhase::from_non_listening(next_state);
     }
 
     /// Atomically finalize a session while checking whether a late Tap cancel
@@ -420,22 +524,23 @@ impl DictationFsm {
         resting_state: DictationState,
     ) -> SessionFinishVerdict {
         let mut inner = self.inner.lock();
-        let secure_interrupted = inner.secure_interrupted;
-        let cancel_latched = inner.cancel_latched;
-        inner.session = None;
-        inner.pending_terminate = None;
-        inner.active_mode = None;
-        inner.cancel_latched = false;
-        inner.secure_interrupted = false;
-        if secure_interrupted {
-            inner.state = resting_state;
-            SessionFinishVerdict::SecureInterrupted
-        } else if cancel_latched {
-            inner.state = resting_state;
-            SessionFinishVerdict::Cancelled
-        } else {
-            inner.state = speech_target_state;
-            SessionFinishVerdict::Accepted
+        let veto = match inner.phase {
+            DictationPhase::Listening { veto, .. } => veto,
+            _ => ListeningVeto::None,
+        };
+        match veto {
+            ListeningVeto::SecureInterrupted => {
+                inner.phase = DictationPhase::from_non_listening(resting_state);
+                SessionFinishVerdict::SecureInterrupted
+            }
+            ListeningVeto::Cancelled => {
+                inner.phase = DictationPhase::from_non_listening(resting_state);
+                SessionFinishVerdict::Cancelled
+            }
+            ListeningVeto::None => {
+                inner.phase = DictationPhase::from_non_listening(speech_target_state);
+                SessionFinishVerdict::Accepted
+            }
         }
     }
 
@@ -443,12 +548,7 @@ impl DictationFsm {
     /// under one lock so the next hotkey press sees a clean baseline.
     pub fn recover(&self, next_state: DictationState) {
         let mut inner = self.inner.lock();
-        inner.state = next_state;
-        inner.session = None;
-        inner.pending_terminate = None;
-        inner.active_mode = None;
-        inner.cancel_latched = false;
-        inner.secure_interrupted = false;
+        inner.phase = DictationPhase::from_non_listening(next_state);
     }
 }
 

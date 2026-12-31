@@ -1798,13 +1798,19 @@ mod tests {
     fn announcing_idle_drains_a_reload_deferred_while_busy() {
         let dir = tempfile::tempdir().unwrap();
         let app = Arc::new(App::new(SettingsStore::with_data_root(dir.path()).unwrap()));
-        app.fsm.set_state(DictationState::Listening);
+        app.fsm.set_state(DictationState::Idle);
+        assert!(matches!(
+            app.fsm.on_press_tap(),
+            TapPressOutcome::ClaimedListening
+        ));
         assert!(!app.fsm.claim_model_reload_or_defer());
         app.announce_state(DictationState::Listening);
 
         // A cancelled or silent session goes Listening -> Idle without
         // transcribing; announcing Idle is where the request is taken.
-        app.fsm.set_state(DictationState::Idle);
+        let _ = app
+            .fsm
+            .finish_session_checked(DictationState::Idle, DictationState::Idle);
         app.announce_state(DictationState::Idle);
         assert!(
             !app.fsm.take_deferred_reload(),
@@ -1816,7 +1822,11 @@ mod tests {
     fn background_worker_panic_does_not_reset_active_dictation_fsm() {
         let dir = tempfile::tempdir().unwrap();
         let app = Arc::new(App::new(SettingsStore::with_data_root(dir.path()).unwrap()));
-        app.fsm.set_state(DictationState::Listening);
+        app.fsm.set_state(DictationState::Idle);
+        assert!(matches!(
+            app.fsm.on_press_tap(),
+            TapPressOutcome::ClaimedListening
+        ));
         assert!(matches!(
             app.fsm.on_press_tap(),
             TapPressOutcome::QueuedCancel
@@ -1848,7 +1858,11 @@ mod tests {
     fn dictation_worker_panic_resets_active_dictation_fsm() {
         let dir = tempfile::tempdir().unwrap();
         let app = Arc::new(App::new(SettingsStore::with_data_root(dir.path()).unwrap()));
-        app.fsm.set_state(DictationState::Listening);
+        app.fsm.set_state(DictationState::Idle);
+        assert!(matches!(
+            app.fsm.on_press_tap(),
+            TapPressOutcome::ClaimedListening
+        ));
         assert!(matches!(
             app.fsm.on_press_tap(),
             TapPressOutcome::QueuedCancel
@@ -1877,7 +1891,11 @@ mod tests {
         let app = Arc::new(App::new(SettingsStore::with_data_root(dir.path()).unwrap()));
         // Default settings use Tap mode.
         assert_eq!(app.settings.load().trigger_mode, TriggerMode::Tap);
-        app.fsm.set_state(DictationState::Listening);
+        app.fsm.set_state(DictationState::Idle);
+        assert!(matches!(
+            app.fsm.on_press_tap(),
+            TapPressOutcome::ClaimedListening
+        ));
         let (session, signals) = crate::streamer::Session::test_stub();
         assert_eq!(
             app.fsm.install_session(session),
@@ -1906,7 +1924,11 @@ mod tests {
         assert_eq!(app.fsm.state(), DictationState::Transcribing);
 
         // While Listening, Caps Lock finalizes the live session directly.
-        app.fsm.set_state(DictationState::Listening);
+        app.fsm.set_state(DictationState::Idle);
+        assert!(matches!(
+            app.fsm.on_press_hold(),
+            HoldPressOutcome::ClaimedListening
+        ));
         let (session, signals) = crate::streamer::Session::test_stub();
         assert_eq!(
             app.fsm.install_session(session),
@@ -1966,7 +1988,9 @@ mod tests {
             signals.recv_timeout(std::time::Duration::from_secs(1)),
             Ok(crate::streamer::TestSessionSignal::Finalize)
         ));
-        app.fsm.finish_session(DictationState::Idle);
+        let _ = app
+            .fsm
+            .finish_session_checked(DictationState::Idle, DictationState::Idle);
 
         // Case 2: Tap started -> user saves Hold before release -> release is ignored.
         assert!(matches!(

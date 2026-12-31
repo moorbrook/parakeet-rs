@@ -11,8 +11,8 @@ use hegel::{Database, Hegel, Settings, TestCase};
 use serde_json::json;
 
 use crate::dictation_fsm::{
-    DictationFsm, DictationState, HoldPressOutcome, HoldReleaseOutcome, InstallOutcome,
-    TapPressOutcome, TerminateKind,
+    ActiveSessionMode, DictationFsm, DictationState, HoldPressOutcome, HoldReleaseOutcome,
+    InstallOutcome, ListeningVeto, SessionFinishVerdict, TapPressOutcome, TerminateKind,
 };
 use crate::permissions::{
     primary_action_for, run_permission_event, DashboardScope, Permission, PermissionAction,
@@ -798,6 +798,8 @@ struct DictationModel {
     retired_sessions: Vec<LiveSessionRecord>,
     asr_ready: bool,
     hold_pressed: bool,
+    expected_mode: Option<ActiveSessionMode>,
+    expected_veto: ListeningVeto,
     expected_pending_terminate: Option<TerminateKind>,
     deferred_reload_expected: bool,
     double_session_observed: bool,
@@ -825,6 +827,8 @@ impl DictationModel {
             retired_sessions: Vec::new(),
             asr_ready: false,
             hold_pressed: false,
+            expected_mode: None,
+            expected_veto: ListeningVeto::None,
             expected_pending_terminate: None,
             deferred_reload_expected: false,
             double_session_observed: false,
@@ -894,6 +898,8 @@ impl DictationModel {
                 let id = self.next_id;
                 self.next_id += 1;
                 self.in_flight_starter = Some(id);
+                self.expected_mode = Some(ActiveSessionMode::Tap);
+                self.expected_veto = ListeningVeto::None;
                 self.expected_pending_terminate = None;
             }
             (DictationState::Listening, true) => {
@@ -903,6 +909,9 @@ impl DictationModel {
                 );
                 if !outcome.primes_engine() {
                     self.primes_invariant_violated = true;
+                }
+                if self.expected_veto == ListeningVeto::None {
+                    self.expected_veto = ListeningVeto::Cancelled;
                 }
                 let rec = self
                     .active_session
@@ -922,6 +931,9 @@ impl DictationModel {
                 );
                 if !outcome.primes_engine() {
                     self.primes_invariant_violated = true;
+                }
+                if self.expected_veto == ListeningVeto::None {
+                    self.expected_veto = ListeningVeto::Cancelled;
                 }
                 self.expected_pending_terminate = Some(TerminateKind::Cancel);
             }
@@ -970,6 +982,8 @@ impl DictationModel {
                 self.next_id += 1;
                 self.in_flight_starter = Some(id);
                 self.hold_pressed = true;
+                self.expected_mode = Some(ActiveSessionMode::Hold);
+                self.expected_veto = ListeningVeto::None;
                 self.expected_pending_terminate = None;
             }
             state => {
@@ -995,11 +1009,12 @@ impl DictationModel {
         let before_live = self.fsm.has_live_session();
         let outcome = self.fsm.on_release_hold();
         tc.note(&format!(
-            "release_hold from {before_state:?} -> {outcome:?}"
+            "release_hold from {before_state:?} (veto={:?}) -> {outcome:?}",
+            self.expected_veto
         ));
         self.hold_pressed = false;
-        match (before_state, before_live) {
-            (DictationState::Listening, true) => {
+        if before_state == DictationState::Listening && self.expected_veto == ListeningVeto::None {
+            if before_live {
                 assert!(
                     matches!(outcome, HoldReleaseOutcome::Finalised),
                     "expected Finalised with live session, got {outcome:?}"
@@ -1014,23 +1029,85 @@ impl DictationModel {
                     "Finalised must emit TestSessionSignal::Finalize, got {}",
                     Self::signal_name(sig)
                 );
-            }
-            (DictationState::Listening, false) => {
+            } else {
                 assert!(
                     matches!(outcome, HoldReleaseOutcome::QueuedFinalize),
                     "expected QueuedFinalize during cold-start gap, got {outcome:?}"
                 );
-                self.expected_pending_terminate = Some(TerminateKind::Finalize);
-            }
-            _ => {
-                assert!(
-                    matches!(outcome, HoldReleaseOutcome::Ignored),
-                    "expected HoldReleaseOutcome::Ignored from {before_state:?}, got {outcome:?}"
-                );
-                if self.fsm.state() != before_state || self.fsm.has_live_session() != before_live {
-                    self.ignored_mutated_state = true;
+                if self.expected_pending_terminate != Some(TerminateKind::Cancel) {
+                    self.expected_pending_terminate = Some(TerminateKind::Finalize);
                 }
             }
+        } else {
+            assert!(
+                matches!(outcome, HoldReleaseOutcome::Ignored),
+                "expected HoldReleaseOutcome::Ignored from {before_state:?} (veto={:?}), got {outcome:?}",
+                self.expected_veto
+            );
+            if self.fsm.state() != before_state || self.fsm.has_live_session() != before_live {
+                self.ignored_mutated_state = true;
+            }
+        }
+    }
+
+    #[rule(weight = 2)]
+    fn release_active_hold(&mut self, tc: TestCase) {
+        let before_state = self.fsm.state();
+        let before_live = self.fsm.has_live_session();
+        let outcome = self.fsm.on_release_active_hold();
+        tc.note(&format!(
+            "release_active_hold from {before_state:?} (mode={:?}, veto={:?}) -> {outcome:?}",
+            self.expected_mode, self.expected_veto
+        ));
+        if before_state == DictationState::Listening
+            && self.expected_mode == Some(ActiveSessionMode::Hold)
+            && self.expected_veto == ListeningVeto::None
+        {
+            if before_live {
+                assert!(matches!(outcome, HoldReleaseOutcome::Finalised));
+                let rec = self
+                    .active_session
+                    .as_mut()
+                    .expect("Finalised requires active session");
+                let sig = Self::expect_signal(rec);
+                assert!(matches!(sig, Some(TestSessionSignal::Finalize)));
+            } else {
+                assert!(matches!(outcome, HoldReleaseOutcome::QueuedFinalize));
+                if self.expected_pending_terminate != Some(TerminateKind::Cancel) {
+                    self.expected_pending_terminate = Some(TerminateKind::Finalize);
+                }
+            }
+        } else {
+            assert!(matches!(outcome, HoldReleaseOutcome::Ignored));
+            if self.fsm.state() != before_state || self.fsm.has_live_session() != before_live {
+                self.ignored_mutated_state = true;
+            }
+        }
+    }
+
+    #[rule]
+    fn secure_interrupt(&mut self, tc: TestCase) {
+        let before_state = self.fsm.state();
+        let before_live = self.fsm.has_live_session();
+        let interrupted = self.fsm.cancel_for_secure_input();
+        tc.note(&format!(
+            "secure_interrupt from {before_state:?} -> {interrupted}"
+        ));
+        if before_state == DictationState::Listening {
+            assert!(interrupted);
+            self.expected_veto = ListeningVeto::SecureInterrupted;
+            if before_live {
+                let rec = self
+                    .active_session
+                    .as_mut()
+                    .expect("live session expected");
+                let sig = Self::expect_signal(rec);
+                assert!(matches!(sig, Some(TestSessionSignal::Cancel)));
+            } else {
+                self.expected_pending_terminate = Some(TerminateKind::Cancel);
+            }
+        } else {
+            assert!(!interrupted);
         }
     }
 
@@ -1139,6 +1216,8 @@ impl DictationModel {
         };
         tc.note(&format!("starter_abort(id={id}) -> {next:?}"));
         self.fsm.abort_starter(next);
+        self.expected_mode = None;
+        self.expected_veto = ListeningVeto::None;
         self.expected_pending_terminate = None;
         assert_eq!(self.fsm.state(), next);
     }
@@ -1157,15 +1236,30 @@ impl DictationModel {
         rec.cancelled_or_finalized = true;
         self.retired_sessions.push(rec);
 
-        if go_to_transcribing {
-            tc.note("watcher_finish_speech(Transcribing)");
-            self.fsm.finish_session(DictationState::Transcribing);
-            assert_eq!(self.fsm.state(), DictationState::Transcribing);
+        let speech_target = if go_to_transcribing {
+            DictationState::Transcribing
         } else {
-            tc.note(&format!("watcher_finish_cancel(next={baseline:?})"));
-            self.fsm.finish_session(baseline);
-            assert_eq!(self.fsm.state(), baseline);
-        }
+            baseline
+        };
+        let expected_verdict = match self.expected_veto {
+            ListeningVeto::SecureInterrupted => SessionFinishVerdict::SecureInterrupted,
+            ListeningVeto::Cancelled => SessionFinishVerdict::Cancelled,
+            ListeningVeto::None => SessionFinishVerdict::Accepted,
+        };
+        let expected_next = match expected_verdict {
+            SessionFinishVerdict::Accepted => speech_target,
+            SessionFinishVerdict::Cancelled | SessionFinishVerdict::SecureInterrupted => baseline,
+        };
+        tc.note(&format!(
+            "watcher_finish_checked(speech_target={speech_target:?}, veto={:?}) -> {expected_verdict:?}",
+            self.expected_veto
+        ));
+        let verdict = self.fsm.finish_session_checked(speech_target, baseline);
+        assert_eq!(verdict, expected_verdict);
+        assert_eq!(self.fsm.state(), expected_next);
+        self.expected_mode = None;
+        self.expected_veto = ListeningVeto::None;
+        self.expected_pending_terminate = None;
         assert!(!self.fsm.has_live_session());
     }
 
@@ -1207,6 +1301,8 @@ impl DictationModel {
         };
         tc.note(&format!("worker_panic_recover({next:?})"));
         self.in_flight_starter = None;
+        self.expected_mode = None;
+        self.expected_veto = ListeningVeto::None;
         self.expected_pending_terminate = None;
         if let Some(mut rec) = self.active_session.take() {
             rec.cancelled_or_finalized = true;
@@ -1275,6 +1371,12 @@ impl DictationModel {
                 "live session cannot exist outside Listening state"
             );
         }
+        assert_eq!(self.fsm.active_mode(), self.expected_mode);
+        assert_eq!(self.fsm.listening_veto(), self.expected_veto);
+        assert_eq!(
+            self.fsm.pending_terminate(),
+            self.expected_pending_terminate
+        );
         for rec in &self.retired_sessions {
             assert!(
                 rec.cancelled_or_finalized,
@@ -1390,86 +1492,170 @@ fn dictation_randomized_traces_conform_to_tla_spec() {
         return;
     }
 
+    let fsm_str = |s: DictationState| match s {
+        DictationState::Idle => "Idle",
+        DictationState::Listening => "Listening",
+        DictationState::ModelLoading => "ModelLoading",
+        DictationState::Transcribing => "Transcribing",
+        DictationState::Rewriting => "Rewriting",
+    };
+    let mode_str = |m: Option<ActiveSessionMode>| match m {
+        None => "none",
+        Some(ActiveSessionMode::Tap) => "Tap",
+        Some(ActiveSessionMode::Hold) => "Hold",
+    };
+    let term_str = |t: Option<TerminateKind>| match t {
+        None => "none",
+        Some(TerminateKind::Cancel) => "cancel",
+        Some(TerminateKind::Finalize) => "finalize",
+    };
+    let veto_str = |v: ListeningVeto| match v {
+        ListeningVeto::None => "none",
+        ListeningVeto::Cancelled => "cancel",
+        ListeningVeto::SecureInterrupted => "secure",
+    };
+
     for seed in 1_u64..=16 {
         let mut rng = Rng64(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15));
         let fsm = DictationFsm::new();
-        fsm.set_state(DictationState::Idle);
         let mut starter_running = [false; 3];
         let mut watcher_running = [false; 3];
         let mut used = [false; 3];
         let mut active_slot: usize = 0;
-        let mut pending_term = "none";
         let mut pending_session: Option<(usize, Session, Receiver<TestSessionSignal>)> = None;
         let mut live_session: Option<(usize, Receiver<TestSessionSignal>)> = None;
 
+        let snapshot = |fsm: &DictationFsm, active_slot: usize| {
+            json!({
+                "fsmState": fsm_str(fsm.state()),
+                "activeMode": mode_str(fsm.active_mode()),
+                "sessionSlot": active_slot,
+                "pendingTerm": term_str(fsm.pending_terminate()),
+                "veto": veto_str(fsm.listening_veto()),
+                "reloadDeferred": fsm.reload_deferred(),
+                "overwriteBug": false,
+                "vetoBypassBug": false
+            })
+        };
+
         let mut trace = vec![json!({
-            "state": {
-                "fsmState": "Idle",
-                "sessionSlot": 0,
-                "pendingTerm": "none",
-                "overwriteBug": false
-            }
+            "state": snapshot(&fsm, active_slot)
         })];
 
-        for _step in 0..32 {
+        for _step in 0..36 {
             let mut choices: Vec<&'static str> = Vec::new();
-            if fsm.state() == DictationState::Idle && (!used[1] || !used[2]) {
-                choices.push("PressTapStart");
-            }
-            if fsm.state() == DictationState::Listening {
-                choices.push("PressTapCancel");
+            match fsm.state() {
+                DictationState::ModelLoading => {
+                    choices.push("ModelReady");
+                    choices.push("ClaimReloadOrDefer");
+                }
+                DictationState::Idle => {
+                    if !used[1] || !used[2] {
+                        choices.push("PressTapStart");
+                        choices.push("PressHoldStart");
+                    }
+                    choices.push("ClaimReloadOrDefer");
+                    if fsm.reload_deferred() {
+                        choices.push("TakeDeferredReload");
+                    }
+                }
+                DictationState::Listening => {
+                    choices.push("PressTapCancel");
+                    if fsm.active_mode() == Some(ActiveSessionMode::Hold)
+                        && fsm.listening_veto() == ListeningVeto::None
+                    {
+                        choices.push("ReleaseActiveHold");
+                    }
+                    if fsm.listening_veto() == ListeningVeto::None {
+                        choices.push("MenuStopFinalize");
+                    }
+                    choices.push("SecureInterruptListening");
+                    choices.push("ClaimReloadOrDefer");
+                }
+                DictationState::Transcribing => {
+                    choices.push("EnterRewriting");
+                    choices.push("FinishPostCapture");
+                    choices.push("ClaimReloadOrDefer");
+                }
+                DictationState::Rewriting => {
+                    choices.push("FinishPostCapture");
+                    choices.push("ClaimReloadOrDefer");
+                }
             }
             if starter_running[1] || starter_running[2] {
                 choices.push("StarterInstall");
                 choices.push("StarterAbortOrPanic");
             }
             if watcher_running[1] || watcher_running[2] {
-                choices.push("WatcherFinish");
+                choices.push("WatcherFinishSpeech");
+                choices.push("WatcherFinishNoSpeech");
                 choices.push("WatcherPanic");
             }
             if choices.is_empty() {
                 break;
             }
             let action = choices[rng.range(choices.len())];
-            let fsm_str = |s: DictationState| match s {
-                DictationState::Idle => "Idle",
-                DictationState::Listening => "Listening",
-                DictationState::ModelLoading => "ModelLoading",
-                DictationState::Transcribing => "Transcribing",
-                DictationState::Rewriting => "Rewriting",
-            };
 
             match action {
+                "ModelReady" => {
+                    fsm.set_state(DictationState::Idle);
+                    trace.push(json!({
+                        "action": "ModelReady",
+                        "state": snapshot(&fsm, active_slot)
+                    }));
+                }
                 "PressTapStart" => {
                     let k = if !used[1] { 1 } else { 2 };
                     used[k] = true;
-                    let outcome = fsm.on_press_tap();
-                    assert!(matches!(outcome, TapPressOutcome::ClaimedListening));
+                    assert!(matches!(fsm.on_press_tap(), TapPressOutcome::ClaimedListening));
                     starter_running[k] = true;
                     let (session, rx) = Session::test_stub();
                     pending_session = Some((k, session, rx));
                     trace.push(json!({
                         "action": "PressTapStart",
                         "params": [k],
-                        "state": {
-                            "fsmState": fsm_str(fsm.state()),
-                            "sessionSlot": active_slot,
-                            "pendingTerm": pending_term
-                        }
+                        "state": snapshot(&fsm, active_slot)
+                    }));
+                }
+                "PressHoldStart" => {
+                    let k = if !used[1] { 1 } else { 2 };
+                    used[k] = true;
+                    assert!(matches!(fsm.on_press_hold(), HoldPressOutcome::ClaimedListening));
+                    starter_running[k] = true;
+                    let (session, rx) = Session::test_stub();
+                    pending_session = Some((k, session, rx));
+                    trace.push(json!({
+                        "action": "PressHoldStart",
+                        "params": [k],
+                        "state": snapshot(&fsm, active_slot)
                     }));
                 }
                 "PressTapCancel" => {
-                    let outcome = fsm.on_press_tap();
-                    if matches!(outcome, TapPressOutcome::QueuedCancel) {
-                        pending_term = "cancel";
-                    }
+                    let _ = fsm.on_press_tap();
                     trace.push(json!({
                         "action": "PressTapCancel",
-                        "state": {
-                            "fsmState": fsm_str(fsm.state()),
-                            "sessionSlot": active_slot,
-                            "pendingTerm": pending_term
-                        }
+                        "state": snapshot(&fsm, active_slot)
+                    }));
+                }
+                "ReleaseActiveHold" => {
+                    let _ = fsm.on_release_active_hold();
+                    trace.push(json!({
+                        "action": "ReleaseActiveHold",
+                        "state": snapshot(&fsm, active_slot)
+                    }));
+                }
+                "MenuStopFinalize" => {
+                    let _ = fsm.on_release_hold();
+                    trace.push(json!({
+                        "action": "MenuStopFinalize",
+                        "state": snapshot(&fsm, active_slot)
+                    }));
+                }
+                "SecureInterruptListening" => {
+                    assert!(fsm.cancel_for_secure_input());
+                    trace.push(json!({
+                        "action": "SecureInterruptListening",
+                        "state": snapshot(&fsm, active_slot)
                     }));
                 }
                 "StarterInstall" => {
@@ -1477,19 +1663,13 @@ fn dictation_randomized_traces_conform_to_tla_spec() {
                     starter_running[k] = false;
                     if let InstallOutcome::Installed(_) = fsm.install_session(session) {
                         active_slot = k;
-                        pending_term = "none";
                         watcher_running[k] = true;
                         live_session = Some((k, rx));
                     }
                     trace.push(json!({
                         "action": "StarterInstall",
                         "params": [k],
-                        "state": {
-                            "fsmState": fsm_str(fsm.state()),
-                            "sessionSlot": active_slot,
-                            "pendingTerm": pending_term,
-                            "overwriteBug": false
-                        }
+                        "state": snapshot(&fsm, active_slot)
                     }));
                 }
                 "StarterAbortOrPanic" => {
@@ -1497,32 +1677,39 @@ fn dictation_randomized_traces_conform_to_tla_spec() {
                     starter_running[k] = false;
                     fsm.abort_starter(DictationState::Idle);
                     active_slot = 0;
-                    pending_term = "none";
                     trace.push(json!({
                         "action": "StarterAbortOrPanic",
                         "params": [k],
-                        "state": {
-                            "fsmState": fsm_str(fsm.state()),
-                            "sessionSlot": active_slot,
-                            "pendingTerm": pending_term
-                        }
+                        "state": snapshot(&fsm, active_slot)
                     }));
                 }
-                "WatcherFinish" => {
+                "WatcherFinishSpeech" => {
                     let (k, _rx) = live_session.take().unwrap();
                     watcher_running[k] = false;
-                    fsm.finish_session(DictationState::Idle);
+                    let _ = fsm.finish_session_checked(
+                        DictationState::Transcribing,
+                        DictationState::Idle,
+                    );
                     if active_slot == k {
                         active_slot = 0;
                     }
                     trace.push(json!({
-                        "action": "WatcherFinish",
+                        "action": "WatcherFinishSpeech",
                         "params": [k],
-                        "state": {
-                            "fsmState": fsm_str(fsm.state()),
-                            "sessionSlot": active_slot,
-                            "pendingTerm": pending_term
-                        }
+                        "state": snapshot(&fsm, active_slot)
+                    }));
+                }
+                "WatcherFinishNoSpeech" => {
+                    let (k, _rx) = live_session.take().unwrap();
+                    watcher_running[k] = false;
+                    let _ = fsm.finish_session_checked(DictationState::Idle, DictationState::Idle);
+                    if active_slot == k {
+                        active_slot = 0;
+                    }
+                    trace.push(json!({
+                        "action": "WatcherFinishNoSpeech",
+                        "params": [k],
+                        "state": snapshot(&fsm, active_slot)
                     }));
                 }
                 "WatcherPanic" => {
@@ -1530,15 +1717,38 @@ fn dictation_randomized_traces_conform_to_tla_spec() {
                     watcher_running[k] = false;
                     fsm.recover(DictationState::Idle);
                     active_slot = 0;
-                    pending_term = "none";
                     trace.push(json!({
                         "action": "WatcherPanic",
                         "params": [k],
-                        "state": {
-                            "fsmState": fsm_str(fsm.state()),
-                            "sessionSlot": active_slot,
-                            "pendingTerm": pending_term
-                        }
+                        "state": snapshot(&fsm, active_slot)
+                    }));
+                }
+                "EnterRewriting" => {
+                    fsm.set_state(DictationState::Rewriting);
+                    trace.push(json!({
+                        "action": "EnterRewriting",
+                        "state": snapshot(&fsm, active_slot)
+                    }));
+                }
+                "FinishPostCapture" => {
+                    fsm.set_state(DictationState::Idle);
+                    trace.push(json!({
+                        "action": "FinishPostCapture",
+                        "state": snapshot(&fsm, active_slot)
+                    }));
+                }
+                "ClaimReloadOrDefer" => {
+                    let _ = fsm.claim_model_reload_or_defer();
+                    trace.push(json!({
+                        "action": "ClaimReloadOrDefer",
+                        "state": snapshot(&fsm, active_slot)
+                    }));
+                }
+                "TakeDeferredReload" => {
+                    assert!(fsm.take_deferred_reload());
+                    trace.push(json!({
+                        "action": "TakeDeferredReload",
+                        "state": snapshot(&fsm, active_slot)
                     }));
                 }
                 _ => unreachable!(),
@@ -1572,12 +1782,12 @@ fn permission_randomized_traces_conform_to_tla_spec() {
         let mut machine = PermissionMachine::new();
         let mut platform = FakePlatformPermissions::new();
         let mut installed = false;
-        let mut pending_recheck: u64 = 0;
+        let mut pending_rechecks: Vec<u64> = Vec::new();
 
         let snapshot = |installed: bool,
                         machine: &PermissionMachine,
                         platform: &FakePlatformPermissions,
-                        pending_recheck: u64| {
+                        pending_rechecks: &[u64]| {
             json!({
                 "installed": installed,
                 "activeId": platform.current_identity,
@@ -1586,14 +1796,14 @@ fn permission_randomized_traces_conform_to_tla_spec() {
                 "appActive": platform.app_active,
                 "promptLive": platform.consent_prompt_showing.is_some(),
                 "recheckGen": machine.input_request_generation(),
-                "pendingRecheck": pending_recheck,
+                "pendingRechecks": pending_rechecks,
                 "activationObserved": machine.input_request_activation_observed(),
                 "openSettingsWhilePrompt": platform.settings_opened_while_prompt_showing
             })
         };
 
         let mut trace = vec![json!({
-            "state": snapshot(installed, &machine, &platform, pending_recheck)
+            "state": snapshot(installed, &machine, &platform, &pending_rechecks)
         })];
 
         installed = true;
@@ -1608,12 +1818,13 @@ fn permission_randomized_traces_conform_to_tla_spec() {
         );
         trace.push(json!({
             "action": "Install",
-            "state": snapshot(installed, &machine, &platform, pending_recheck)
+            "state": snapshot(installed, &machine, &platform, &pending_rechecks)
         }));
 
         for _ in 0..24 {
             let mut choices: Vec<&'static str> = Vec::new();
             let prompt_live = platform.consent_prompt_showing.is_some();
+            let cur_gen = machine.input_request_generation();
             if !machine.dialog_visible() && !prompt_live && platform.app_active {
                 choices.push("ShowDashboard");
             }
@@ -1623,7 +1834,7 @@ fn permission_randomized_traces_conform_to_tla_spec() {
             if machine.dialog_visible()
                 && !prompt_live
                 && !platform.current_state().input_monitoring.is_granted()
-                && machine.input_request_generation() < 2
+                && cur_gen < 2
             {
                 choices.push("ClickGrant");
             }
@@ -1632,6 +1843,7 @@ fn permission_randomized_traces_conform_to_tla_spec() {
                 && platform.current_state().input_monitoring.is_granted()
             {
                 choices.push("ClickOpenSettings");
+                choices.push("ClickOpenSettingsFailed");
             }
             if prompt_live {
                 choices.push("PromptRespondGrant");
@@ -1649,8 +1861,11 @@ fn permission_randomized_traces_conform_to_tla_spec() {
             if !platform.app_active && !prompt_live {
                 choices.push("AppReactivate");
             }
-            if pending_recheck != 0 && pending_recheck == machine.input_request_generation() {
+            if cur_gen > 0 && pending_rechecks.contains(&cur_gen) {
                 choices.push("RecheckFireCurrent");
+            }
+            if pending_rechecks.iter().any(|&g| g != cur_gen) {
+                choices.push("RecheckFireStale");
             }
             if !prompt_live {
                 choices.push("TccReset");
@@ -1661,14 +1876,14 @@ fn permission_randomized_traces_conform_to_tla_spec() {
             }
 
             let picked = choices[rng.range(choices.len())];
-            let tla_action = match picked {
+            let (tla_action, params): (&'static str, Option<serde_json::Value>) = match picked {
                 "ShowDashboard" => {
                     run_permission_event(
                         &mut machine,
                         &mut platform,
                         PermissionEvent::ShowDashboard,
                     );
-                    "ShowDashboard"
+                    ("ShowDashboard", None)
                 }
                 "DismissDashboard" => {
                     let s = platform.current_state();
@@ -1677,7 +1892,7 @@ fn permission_randomized_traces_conform_to_tla_spec() {
                         &mut platform,
                         PermissionEvent::DashboardDismissed { state: s },
                     );
-                    "DismissDashboard"
+                    ("DismissDashboard", None)
                 }
                 "ClickGrant" => {
                     let s = platform.current_state();
@@ -1702,16 +1917,20 @@ fn permission_randomized_traces_conform_to_tla_spec() {
                     );
                     for ef in effects {
                         if let PermissionEffect::ScheduleInputRecheck { generation, .. } = ef {
-                            pending_recheck = generation;
+                            if !pending_rechecks.contains(&generation) {
+                                pending_rechecks.push(generation);
+                                pending_rechecks.sort_unstable();
+                            }
                         }
                     }
                     if suppressed {
-                        "ClickGrantPromptSuppressed"
+                        ("ClickGrantPromptSuppressed", None)
                     } else {
-                        "ClickGrantPromptAppears"
+                        ("ClickGrantPromptAppears", None)
                     }
                 }
                 "ClickOpenSettings" => {
+                    platform.open_settings_succeeds = true;
                     let s = platform.current_state();
                     run_permission_event(
                         &mut machine,
@@ -1727,7 +1946,27 @@ fn permission_randomized_traces_conform_to_tla_spec() {
                             scope: DashboardScope::All,
                         },
                     );
-                    "ClickOpenSettings"
+                    ("ClickOpenSettings", None)
+                }
+                "ClickOpenSettingsFailed" => {
+                    platform.open_settings_succeeds = false;
+                    let s = platform.current_state();
+                    run_permission_event(
+                        &mut machine,
+                        &mut platform,
+                        PermissionEvent::DashboardDismissed { state: s },
+                    );
+                    run_permission_event(
+                        &mut machine,
+                        &mut platform,
+                        PermissionEvent::DashboardActionClicked {
+                            permission: Permission::InputMonitoring,
+                            status: PermissionStatus::Granted,
+                            scope: DashboardScope::All,
+                        },
+                    );
+                    platform.open_settings_succeeds = true;
+                    ("ClickOpenSettingsFailed", None)
                 }
                 "PromptRespondGrant" => {
                     platform.consent_prompt_showing = None;
@@ -1738,7 +1977,7 @@ fn permission_randomized_traces_conform_to_tla_spec() {
                     platform
                         .suppressed_input_prompt_by_identity
                         .insert(platform.current_identity, false);
-                    "PromptRespondGrant"
+                    ("PromptRespondGrant", None)
                 }
                 "PromptRespondDeny" => {
                     platform.consent_prompt_showing = None;
@@ -1749,7 +1988,7 @@ fn permission_randomized_traces_conform_to_tla_spec() {
                     platform
                         .suppressed_input_prompt_by_identity
                         .insert(platform.current_identity, true);
-                    "PromptRespondDeny"
+                    ("PromptRespondDeny", None)
                 }
                 "UserGrantInSettings" => {
                     platform.set_permission_status(
@@ -1759,11 +1998,11 @@ fn permission_randomized_traces_conform_to_tla_spec() {
                     platform
                         .suppressed_input_prompt_by_identity
                         .insert(platform.current_identity, false);
-                    "UserGrantInSettings"
+                    ("UserGrantInSettings", None)
                 }
                 "AppDeactivate" => {
                     platform.app_active = false;
-                    "AppDeactivate"
+                    ("AppDeactivate", None)
                 }
                 "AppReactivate" => {
                     platform.app_active = true;
@@ -1773,11 +2012,11 @@ fn permission_randomized_traces_conform_to_tla_spec() {
                         &mut platform,
                         PermissionEvent::AppDidBecomeActive { state: s },
                     );
-                    "AppReactivate"
+                    ("AppReactivate", None)
                 }
                 "RecheckFireCurrent" => {
-                    let gen = pending_recheck;
-                    pending_recheck = 0;
+                    let gen = cur_gen;
+                    pending_rechecks.retain(|&g| g != gen);
                     let granted = platform.current_state().input_monitoring.is_granted();
                     let active = platform.app_active;
                     run_permission_event(
@@ -1791,7 +2030,25 @@ fn permission_randomized_traces_conform_to_tla_spec() {
                             app_active: active,
                         },
                     );
-                    "RecheckFireCurrent"
+                    ("RecheckFireCurrent", None)
+                }
+                "RecheckFireStale" => {
+                    let stale_gen = *pending_rechecks.iter().find(|&&g| g != cur_gen).unwrap();
+                    pending_rechecks.retain(|&g| g != stale_gen);
+                    let granted = platform.current_state().input_monitoring.is_granted();
+                    let active = platform.app_active;
+                    run_permission_event(
+                        &mut machine,
+                        &mut platform,
+                        PermissionEvent::InputMonitoringRecheckFired {
+                            permission: Permission::InputMonitoring,
+                            scope: DashboardScope::All,
+                            generation: stale_gen,
+                            granted,
+                            app_active: active,
+                        },
+                    );
+                    ("RecheckFireStale", Some(json!([stale_gen])))
                 }
                 "TccReset" => {
                     let id = platform.current_identity;
@@ -1802,19 +2059,23 @@ fn permission_randomized_traces_conform_to_tla_spec() {
                     platform
                         .suppressed_input_prompt_by_identity
                         .insert(id, false);
-                    "TccReset"
+                    ("TccReset", None)
                 }
                 "RebuildNewIdentity" => {
                     platform.current_identity = if platform.current_identity == 1 { 2 } else { 1 };
-                    "RebuildNewIdentity"
+                    ("RebuildNewIdentity", None)
                 }
                 _ => unreachable!(),
             };
 
-            trace.push(json!({
+            let mut entry = json!({
                 "action": tla_action,
-                "state": snapshot(installed, &machine, &platform, pending_recheck)
-            }));
+                "state": snapshot(installed, &machine, &platform, &pending_rechecks)
+            });
+            if let Some(p) = params {
+                entry["params"] = p;
+            }
+            trace.push(entry);
         }
 
         let output = run_everystate_conform(
@@ -1839,21 +2100,30 @@ fn planted_out_of_spec_traces_fail_everystate_conform() {
         return;
     }
 
+    // 1. Live session outside Listening must fail DictationLifecycle.
     let broken_dictation = vec![
         json!({
             "state": {
-                "fsmState": "Idle",
+                "fsmState": "ModelLoading",
+                "activeMode": "none",
                 "sessionSlot": 0,
                 "pendingTerm": "none",
-                "overwriteBug": false
+                "veto": "none",
+                "reloadDeferred": false,
+                "overwriteBug": false,
+                "vetoBypassBug": false
             }
         }),
         json!({
             "state": {
                 "fsmState": "Idle",
+                "activeMode": "none",
                 "sessionSlot": 1,
                 "pendingTerm": "none",
-                "overwriteBug": false
+                "veto": "none",
+                "reloadDeferred": false,
+                "overwriteBug": false,
+                "vetoBypassBug": false
             }
         }),
     ];
@@ -1868,6 +2138,38 @@ fn planted_out_of_spec_traces_fail_everystate_conform() {
         String::from_utf8_lossy(&out.stdout)
     );
 
+    // 2. Vetoed session jumping to Transcribing must fail DictationLifecycle.
+    let broken_veto = vec![
+        json!({
+            "state": {
+                "fsmState": "ModelLoading",
+                "activeMode": "none",
+                "sessionSlot": 0,
+                "pendingTerm": "none",
+                "veto": "none",
+                "reloadDeferred": false,
+                "overwriteBug": false,
+                "vetoBypassBug": false
+            }
+        }),
+        json!({"action": "ModelReady", "state": {"fsmState": "Idle"}}),
+        json!({"action": "PressTapStart", "params": [1], "state": {"fsmState": "Listening", "activeMode": "Tap"}}),
+        json!({"action": "StarterInstall", "params": [1], "state": {"fsmState": "Listening", "sessionSlot": 1}}),
+        json!({"action": "PressTapCancel", "state": {"fsmState": "Listening", "veto": "cancel"}}),
+        json!({"action": "WatcherFinishSpeech", "params": [1], "state": {"fsmState": "Transcribing", "sessionSlot": 0, "veto": "none"}}),
+    ];
+    let out = run_everystate_conform(
+        "docs/tla/DictationLifecycle.tla",
+        "docs/tla/DictationLifecycle.cfg",
+        &broken_veto,
+    );
+    assert!(
+        !out.status.success(),
+        "veto bypass trace must fail everystate conform; stdout={}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+
+    // 3. Opening System Settings while consent prompt is live must fail PermissionLifecycle.
     let broken_permission = vec![
         json!({
             "state": {
@@ -1878,7 +2180,7 @@ fn planted_out_of_spec_traces_fail_everystate_conform() {
                 "appActive": true,
                 "promptLive": false,
                 "recheckGen": 0,
-                "pendingRecheck": 0,
+                "pendingRechecks": [],
                 "activationObserved": false,
                 "openSettingsWhilePrompt": false
             }
