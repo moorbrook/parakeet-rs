@@ -681,6 +681,66 @@ pub fn chunk_for_cgevent(
     Ok(chunks)
 }
 
+struct TargetSnapshot<'a, E> {
+    pid: Option<i32>,
+    element: Option<&'a E>,
+    selection: Option<SelectionRange>,
+}
+
+fn verify_target_match<E: PartialEq>(
+    expected: TargetSnapshot<'_, E>,
+    current: TargetSnapshot<'_, E>,
+    self_pid: i32,
+    check_selection: bool,
+    unsent_text: &str,
+) -> Result<(), DeliveryError> {
+    let Some(current_pid) = current.pid else {
+        log::warn!("ax_paste: foreground application unknown; withholding synthetic keystrokes");
+        return Err(DeliveryError::FocusChanged {
+            unsent: unsent_text.to_string(),
+        });
+    };
+    if current_pid == self_pid {
+        log::warn!("ax_paste: Parakeet itself is frontmost; withholding synthetic keystrokes");
+        return Err(DeliveryError::FocusChanged {
+            unsent: unsent_text.to_string(),
+        });
+    }
+    let Some(expected_pid) = expected.pid else {
+        log::warn!(
+            "ax_paste: original dictation target unavailable; withholding synthetic keystrokes"
+        );
+        return Err(DeliveryError::FocusChanged {
+            unsent: unsent_text.to_string(),
+        });
+    };
+    if current_pid != expected_pid {
+        log::warn!(
+            "ax_paste: focus moved from pid {expected_pid} to pid {current_pid}; withholding"
+        );
+        return Err(DeliveryError::FocusChanged {
+            unsent: unsent_text.to_string(),
+        });
+    }
+    if expected.element.is_some() && current.element != expected.element {
+        log::warn!("ax_paste: focused AX element changed within pid {current_pid}; withholding");
+        return Err(DeliveryError::FocusChanged {
+            unsent: unsent_text.to_string(),
+        });
+    }
+    if check_selection && expected.selection.is_some() && current.selection != expected.selection {
+        log::warn!(
+            "ax_paste: focused selection moved from {:?} to {:?}; withholding",
+            expected.selection,
+            current.selection
+        );
+        return Err(DeliveryError::FocusChanged {
+            unsent: unsent_text.to_string(),
+        });
+    }
+    Ok(())
+}
+
 fn verify_target_precondition(
     expected_target: Option<&FocusTarget>,
     check_selection: bool,
@@ -700,56 +760,26 @@ fn verify_target_precondition(
         return Err(DeliveryError::SecureInput);
     }
 
-    // Fail closed when the foreground application cannot be identified.
-    let Some((current_pid, current_bundle)) = frontmost_app() else {
-        log::warn!("ax_paste: foreground application unknown; withholding synthetic keystrokes");
-        return Err(DeliveryError::FocusChanged {
-            unsent: unsent_text.to_string(),
-        });
-    };
-
+    let current = frontmost_app();
+    let current_pid = current.as_ref().map(|(pid, _)| *pid);
+    let current_bundle = current.and_then(|(_, bundle)| bundle);
     let self_pid = std::process::id() as i32;
-    if current_pid == self_pid {
-        log::warn!("ax_paste: Parakeet itself is frontmost; withholding synthetic keystrokes");
-        return Err(DeliveryError::FocusChanged {
-            unsent: unsent_text.to_string(),
-        });
-    }
 
-    if let Some(expected) = expected_target {
-        if current_pid != expected.pid {
-            log::warn!(
-                "ax_paste: focus moved from pid {} ({:?}) to pid {} ({:?}); withholding",
-                expected.pid,
-                expected.bundle_id,
-                current_pid,
-                current_bundle
-            );
-            return Err(DeliveryError::FocusChanged {
-                unsent: unsent_text.to_string(),
-            });
-        }
-        if let (Some(exp_elem), Some(cur_elem)) = (&expected.ax_element, &ax_ctx.element) {
-            if exp_elem != cur_elem {
-                log::warn!("ax_paste: focused AX element changed within pid {current_pid}; withholding");
-                return Err(DeliveryError::FocusChanged {
-                    unsent: unsent_text.to_string(),
-                });
-            }
-        }
-        if check_selection {
-            if let (Some(exp_sel), Some(cur_sel)) = (expected.selection, ax_ctx.selection) {
-                if exp_sel != cur_sel {
-                    log::warn!(
-                        "ax_paste: focused selection moved from {exp_sel:?} to {cur_sel:?}; withholding"
-                    );
-                    return Err(DeliveryError::FocusChanged {
-                        unsent: unsent_text.to_string(),
-                    });
-                }
-            }
-        }
-    }
+    verify_target_match(
+        TargetSnapshot {
+            pid: expected_target.map(|t| t.pid),
+            element: expected_target.and_then(|t| t.ax_element.as_ref()),
+            selection: expected_target.and_then(|t| t.selection),
+        },
+        TargetSnapshot {
+            pid: current_pid,
+            element: ax_ctx.element.as_ref(),
+            selection: ax_ctx.selection,
+        },
+        self_pid,
+        check_selection,
+        unsent_text,
+    )?;
 
     if !has_post_event_access() {
         log::warn!("ax_paste: CGPreflightPostEventAccess returned false; routing to clipboard rescue");
@@ -1015,5 +1045,117 @@ mod tests {
             unsent: "remaining suffix".into(),
         };
         assert_eq!(err.unsent_for_clipboard(), Some("remaining suffix"));
+    }
+
+    #[test]
+    fn target_match_fails_closed_on_missing_target_pid_element_or_selection_drift() {
+        let sel_a = SelectionRange {
+            location: 10,
+            length: 0,
+        };
+        let sel_b = SelectionRange {
+            location: 12,
+            length: 0,
+        };
+        let snap = |pid, element: Option<&'static u32>, selection| TargetSnapshot {
+            pid,
+            element,
+            selection,
+        };
+        // Exact match passes.
+        assert!(verify_target_match(
+            snap(Some(100), Some(&1_u32), Some(sel_a)),
+            snap(Some(100), Some(&1_u32), Some(sel_a)),
+            999,
+            true,
+            "hello",
+        )
+        .is_ok());
+
+        // Missing original target fails closed (never skips check).
+        assert_eq!(
+            verify_target_match(
+                snap(None, None, None),
+                snap(Some(100), None, None),
+                999,
+                true,
+                "hello",
+            ),
+            Err(DeliveryError::FocusChanged {
+                unsent: "hello".into()
+            })
+        );
+
+        // Missing current foreground app fails closed.
+        assert_eq!(
+            verify_target_match(
+                snap(Some(100), None, None),
+                snap(None, None, None),
+                999,
+                true,
+                "hello",
+            ),
+            Err(DeliveryError::FocusChanged {
+                unsent: "hello".into()
+            })
+        );
+
+        // Self PID fails closed.
+        assert!(verify_target_match(
+            snap(Some(999), None, None),
+            snap(Some(999), None, None),
+            999,
+            true,
+            "hello",
+        )
+        .is_err());
+
+        // PID switch fails closed.
+        assert!(verify_target_match(
+            snap(Some(100), None, None),
+            snap(Some(200), None, None),
+            999,
+            true,
+            "hello",
+        )
+        .is_err());
+
+        // AX element change or loss within same PID fails closed.
+        assert!(verify_target_match(
+            snap(Some(100), Some(&1_u32), Some(sel_a)),
+            snap(Some(100), Some(&2_u32), Some(sel_a)),
+            999,
+            true,
+            "hello",
+        )
+        .is_err());
+        assert!(verify_target_match(
+            snap(Some(100), Some(&1_u32), Some(sel_a)),
+            snap(Some(100), None, Some(sel_a)),
+            999,
+            true,
+            "hello",
+        )
+        .is_err());
+
+        // Selection move fails initial check (`check_selection=true`), but is
+        // allowed on subsequent chunks (`check_selection=false`) because our
+        // own prior chunk advances the caret.
+        assert!(verify_target_match(
+            snap(Some(100), Some(&1_u32), Some(sel_a)),
+            snap(Some(100), Some(&1_u32), Some(sel_b)),
+            999,
+            true,
+            "hello",
+        )
+        .is_err());
+        assert!(verify_target_match(
+            snap(Some(100), Some(&1_u32), Some(sel_a)),
+            snap(Some(100), Some(&1_u32), Some(sel_b)),
+            999,
+            false,
+            "suffix",
+        )
+        .is_ok());
     }
 }

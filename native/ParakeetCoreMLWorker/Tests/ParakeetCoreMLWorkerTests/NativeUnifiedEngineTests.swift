@@ -196,304 +196,267 @@ struct NativeUnifiedEngineTests {
         #expect(original == mil)
     }
 
-    @Test("Multi-window merge deduplicates overlapping tokens and collapses seam-only case duplicates")
-    func mergesOverlapAndCollapsesSeamDuplicates() {
-        let vocab: [Int: String] = [
-            1: "\u{2581}the",
-            2: "\u{2581}quick",
-            3: "\u{2581}brown",
-            4: "\u{2581}fox",
-            5: "\u{2581}Fox",
-            6: "\u{2581}jumps",
+    @Test("Multi-window whole-word merge passes every audit & review counterexample")
+    func mergesOverlapAcrossAllAuditAndReviewCases() {
+        let pieces: [String] = [
+            "\u{2581}", "\u{2581}the", "\u{2581}quick", "\u{2581}brown", "\u{2581}fox",
+            "\u{2581}Fox", "\u{2581}jumps",
+            "\u{2581}Very", ",", "\u{2581}very", "\u{2581}good", ".", "\u{2581}No", "\u{2581}no",
+            "\u{2581}later", "\u{2581}words", "\u{2581}end",
+            "3", "5", "4", "6", "1", "/", "2",
+            "\u{2581}we", "\u{2581}can", "\u{2581}not", "\u{2581}go", "\u{2581}now",
+            "\u{2581}Go", "\u{2581}all", "\u{2581}a", "ll", "\u{2581}yes", "\u{2581}two",
+            "\u{2581}w", "alk", "ing", "ed",
+            "\u{2581}ar", "ch", "it", "ect", "ure", "\u{2581}dec", "is", "ion",
+            "\u{2581}rec", "ord", "\u{2581}Ar", "\u{2581}De", "c", "\u{2581}Re",
+            "\u{2581}u", "nder",
+            "\u{2581}for", "\u{2581}For", "\u{2581}wee", "ke", "nd", "\u{2581}I", "\u{2581}will",
+            "\u{2581}verify",
         ]
+        var vocab: [Int: String] = [:]
+        var idOf: [String: Int] = [:]
+        for (idx, p) in pieces.enumerated() {
+            let id = idx + 1
+            vocab[id] = p
+            idOf[p] = id
+        }
         let starts = NativeUnifiedEngine.makeWordStartTokenIds(vocabulary: vocab)
-        let lex = NativeUnifiedEngine.makeLexicalTokenIds(vocabulary: vocab)
         let caseMap = NativeUnifiedEngine.makeCaseVariantCanonicalIds(vocabulary: vocab)
 
-        let left = [
-            NativeUnifiedEngine.TokenEmission(token: 1, frame: 100, confidence: 0.9),
-            NativeUnifiedEngine.TokenEmission(token: 2, frame: 105, confidence: 0.9),
-            NativeUnifiedEngine.TokenEmission(token: 3, frame: 110, confidence: 0.9),
-            NativeUnifiedEngine.TokenEmission(token: 4, frame: 115, confidence: 0.9),
-        ]
-        let right = [
-            NativeUnifiedEngine.TokenEmission(token: 2, frame: 106, confidence: 0.9),
-            NativeUnifiedEngine.TokenEmission(token: 3, frame: 111, confidence: 0.9),
-            NativeUnifiedEngine.TokenEmission(token: 5, frame: 116, confidence: 0.9),
-            NativeUnifiedEngine.TokenEmission(token: 6, frame: 122, confidence: 0.9),
-        ]
-
-        let merged = NativeUnifiedEngine.mergeChunks(
-            left, right,
-            frameDuration: 0.08,
-            overlapSeconds: 2.0,
-            wordStartTokenIds: starts,
-            lexicalTokenIds: lex,
-            caseVariantIds: caseMap,
-            vocabulary: vocab
-        )
-        #expect(merged.map(\.token) == [1, 2, 3, 4, 6])
-
-        // Seam-only case duplicate ("Fox" at end of left + "fox" at start of right) collapses.
-        let leftSeam = [
-            NativeUnifiedEngine.TokenEmission(token: 3, frame: 110, confidence: 0.9),
-            NativeUnifiedEngine.TokenEmission(token: 5, frame: 115, confidence: 0.9),
-        ]
-        let rightSeam = [
-            NativeUnifiedEngine.TokenEmission(token: 4, frame: 117, confidence: 0.9),
-            NativeUnifiedEngine.TokenEmission(token: 6, frame: 122, confidence: 0.9),
-        ]
-        let collapsed = NativeUnifiedEngine.joinWithSeamOnlyDedup(
-            left: leftSeam, right: rightSeam, vocabulary: vocab, overlapFrames: 25)
-        #expect(collapsed.map(\.token) == [3, 4, 6])
-    }
-
-    @Test("N1: Intentional single-window repeats survive multi-window merge")
-    func preservesSingleWindowRepeatsAcrossMultiWindowMerge() {
-        let vocab: [Int: String] = [
-            1: "\u{2581}Very",
-            2: ",",
-            3: "\u{2581}very",
-            4: "\u{2581}good",
-            5: ".",
-            6: "\u{2581}No",
-            7: "\u{2581}no",
-            8: "\u{2581}later",
-            9: "\u{2581}words",
-            10: "\u{2581}end",
-        ]
-        let starts = NativeUnifiedEngine.makeWordStartTokenIds(vocabulary: vocab)
-        let lex = NativeUnifiedEngine.makeLexicalTokenIds(vocabulary: vocab)
-        let caseMap = NativeUnifiedEngine.makeCaseVariantCanonicalIds(vocabulary: vocab)
-
-        let left = [
-            NativeUnifiedEngine.TokenEmission(token: 1, frame: 2, confidence: 0.9),
-            NativeUnifiedEngine.TokenEmission(token: 2, frame: 3, confidence: 0.9),
-            NativeUnifiedEngine.TokenEmission(token: 3, frame: 5, confidence: 0.9),
-            NativeUnifiedEngine.TokenEmission(token: 4, frame: 8, confidence: 0.9),
-            NativeUnifiedEngine.TokenEmission(token: 5, frame: 9, confidence: 0.9),
-            NativeUnifiedEngine.TokenEmission(token: 6, frame: 12, confidence: 0.9),
-            NativeUnifiedEngine.TokenEmission(token: 2, frame: 13, confidence: 0.9),
-            NativeUnifiedEngine.TokenEmission(token: 7, frame: 15, confidence: 0.9),
-            NativeUnifiedEngine.TokenEmission(token: 8, frame: 170, confidence: 0.9),
-            NativeUnifiedEngine.TokenEmission(token: 9, frame: 175, confidence: 0.9),
-        ]
-        let right = [
-            NativeUnifiedEngine.TokenEmission(token: 8, frame: 170, confidence: 0.9),
-            NativeUnifiedEngine.TokenEmission(token: 9, frame: 175, confidence: 0.9),
-            NativeUnifiedEngine.TokenEmission(token: 10, frame: 185, confidence: 0.9),
-        ]
-
-        var merged = NativeUnifiedEngine.mergeChunks(
-            left, right,
-            frameDuration: 0.08,
-            overlapSeconds: 2.0,
-            wordStartTokenIds: starts,
-            lexicalTokenIds: lex,
-            caseVariantIds: caseMap,
-            vocabulary: vocab
-        )
-        NativeUnifiedEngine.enforceMonotonicFrames(&merged)
-        // Both "Very, very" and "No, no" at the start of window 1 must survive intact.
-        #expect(merged.map(\.token) == [1, 2, 3, 4, 5, 6, 2, 7, 8, 9, 10])
-    }
-
-    @Test("N2: Punctuation inside decimals and dates never splices into synthetic numbers")
-    func decimalAndDateNeverSpliceIntoSyntheticNumber() {
-        let vocab: [Int: String] = [
-            1: "\u{2581}3", 2: ".", 3: "5",
-            4: "\u{2581}4", 5: "6",
-            6: "\u{2581}1", 7: "/", 8: "\u{2581}2",
-        ]
-        let starts = NativeUnifiedEngine.makeWordStartTokenIds(vocabulary: vocab)
-        let lex = NativeUnifiedEngine.makeLexicalTokenIds(vocabulary: vocab)
-
-        let leftDec = [
-            NativeUnifiedEngine.TokenEmission(token: 1, frame: 174, confidence: 0.9),
-            NativeUnifiedEngine.TokenEmission(token: 2, frame: 175, confidence: 0.9),
-            NativeUnifiedEngine.TokenEmission(token: 3, frame: 176, confidence: 0.9),
-        ]
-        let rightDec = [
-            NativeUnifiedEngine.TokenEmission(token: 4, frame: 174, confidence: 0.9),
-            NativeUnifiedEngine.TokenEmission(token: 2, frame: 175, confidence: 0.9),
-            NativeUnifiedEngine.TokenEmission(token: 5, frame: 176, confidence: 0.9),
-        ]
-        let mergedDec = NativeUnifiedEngine.mergeChunks(
-            leftDec, rightDec,
-            frameDuration: 0.08, overlapSeconds: 2.0,
-            wordStartTokenIds: starts, lexicalTokenIds: lex, caseVariantIds: nil, vocabulary: vocab
-        )
-        let decText = mergedDec.map { vocab[$0.token]! }.joined()
-        #expect(decText != "\u{2581}3.6")
-        #expect(decText == "\u{2581}3.5" || decText == "\u{2581}4.6")
-
-        let leftDate = [
-            NativeUnifiedEngine.TokenEmission(token: 6, frame: 174, confidence: 0.9),
-            NativeUnifiedEngine.TokenEmission(token: 7, frame: 175, confidence: 0.9),
-            NativeUnifiedEngine.TokenEmission(token: 3, frame: 176, confidence: 0.9),
-        ]
-        let rightDate = [
-            NativeUnifiedEngine.TokenEmission(token: 8, frame: 174, confidence: 0.9),
-            NativeUnifiedEngine.TokenEmission(token: 7, frame: 175, confidence: 0.9),
-            NativeUnifiedEngine.TokenEmission(token: 5, frame: 176, confidence: 0.9),
-        ]
-        let mergedDate = NativeUnifiedEngine.mergeChunks(
-            leftDate, rightDate,
-            frameDuration: 0.08, overlapSeconds: 2.0,
-            wordStartTokenIds: starts, lexicalTokenIds: lex, caseVariantIds: nil, vocabulary: vocab
-        )
-        let dateText = mergedDate.map { vocab[$0.token]! }.joined()
-        #expect(dateText != "\u{2581}1/6")
-        #expect(dateText == "\u{2581}1/5" || dateText == "\u{2581}2/6")
-    }
-
-    @Test("N3/N4/J1/J2/J3/J4/J5: Overlap merge edge cases from audit counterexamples")
-    func handlesAllOverlapCounterexamples() {
-        let vocab: [Int: String] = [
-            1: "\u{2581}we", 2: "\u{2581}can", 3: "\u{2581}not",
-            4: "\u{2581}go", 5: "\u{2581}now", 6: ".",
-            7: "\u{2581}Go", 8: "\u{2581}no",
-            9: "\u{2581}all", 10: "\u{2581}a", 11: "ll",
-            12: "\u{2581}w", 13: "alk", 14: "ing", 15: "ed",
-        ]
-        let starts = NativeUnifiedEngine.makeWordStartTokenIds(vocabulary: vocab)
-        let lex = NativeUnifiedEngine.makeLexicalTokenIds(vocabulary: vocab)
-        let caseMap = NativeUnifiedEngine.makeCaseVariantCanonicalIds(vocabulary: vocab)
-        func render(_ ts: [NativeUnifiedEngine.TokenEmission]) -> String {
-            ts.map { vocab[$0.token]! }.joined().replacingOccurrences(of: "\u{2581}", with: " ")
+        func seq(_ pairs: [(String, Int)]) -> [NativeUnifiedEngine.TokenEmission] {
+            pairs.map { .init(token: idOf[$0.0]!, frame: $0.1, confidence: 0.9) }
+        }
+        func mergeAndRender(
+            _ left: [(String, Int)],
+            _ right: [(String, Int)],
+            overlapStartFrame: Int? = nil
+        ) -> String {
+            var merged = NativeUnifiedEngine.mergeChunks(
+                seq(left), seq(right),
+                frameDuration: 0.08,
+                overlapSeconds: 2.0,
+                wordStartTokenIds: starts,
+                caseVariantIds: caseMap,
+                vocabulary: vocab,
+                overlapStartFrame: overlapStartFrame
+            )
+            NativeUnifiedEngine.enforceMonotonicFrames(&merged)
+            return merged.map { vocab[$0.token]! }.joined()
+                .replacingOccurrences(of: "\u{2581}", with: " ")
                 .trimmingCharacters(in: .whitespaces)
         }
 
-        // N4: Earlier emission frame on right punctuation never reorders "we can. Go" -> "we. can Go".
-        var n4 = NativeUnifiedEngine.mergeChunks(
-            [
-                .init(token: 1, frame: 170, confidence: 0.9),
-                .init(token: 2, frame: 176, confidence: 0.9),
-            ],
-            [
-                .init(token: 1, frame: 170, confidence: 0.9),
-                .init(token: 2, frame: 176, confidence: 0.9),
-                .init(token: 6, frame: 175, confidence: 0.9),
-                .init(token: 7, frame: 178, confidence: 0.9),
-            ],
-            frameDuration: 0.08, overlapSeconds: 2.0,
-            wordStartTokenIds: starts, lexicalTokenIds: lex, caseVariantIds: caseMap, vocabulary: vocab
+        // Standard overlap + case-variant matching
+        #expect(
+            mergeAndRender(
+                [("\u{2581}the", 100), ("\u{2581}quick", 105), ("\u{2581}brown", 110), ("\u{2581}fox", 115)],
+                [("\u{2581}quick", 106), ("\u{2581}brown", 111), ("\u{2581}Fox", 116), ("\u{2581}jumps", 122)]
+            ) == "the quick brown fox jumps"
         )
-        NativeUnifiedEngine.enforceMonotonicFrames(&n4)
-        #expect(render(n4) == "we can. Go")
-        #expect(n4[2].frame >= n4[1].frame)
 
-        // N3: Midpoint fallback never returns empty for non-empty left "no"@180 + right "go"@174.
-        let n3Single = NativeUnifiedEngine.mergeChunks(
-            [.init(token: 8, frame: 180, confidence: 0.9)],
-            [.init(token: 4, frame: 174, confidence: 0.9)],
-            frameDuration: 0.08, overlapSeconds: 2.0,
-            wordStartTokenIds: starts, lexicalTokenIds: lex, caseVariantIds: caseMap, vocabulary: vocab
+        // N1: single-window repeats survive multi-window merge
+        #expect(
+            mergeAndRender(
+                [
+                    ("\u{2581}Very", 2), (",", 3), ("\u{2581}very", 5), ("\u{2581}good", 8),
+                    (".", 9), ("\u{2581}No", 12), (",", 13), ("\u{2581}no", 15),
+                    ("\u{2581}later", 170), ("\u{2581}words", 175),
+                ],
+                [("\u{2581}later", 170), ("\u{2581}words", 175), ("\u{2581}end", 185)]
+            ) == "Very, very good. No, no later words end"
         )
-        #expect(!n3Single.isEmpty)
 
-        // J1: 1-frame boundary offset (179 vs 180) deduplicates "can" -> "we can go".
-        let j1 = NativeUnifiedEngine.mergeChunks(
-            [
-                .init(token: 1, frame: 175, confidence: 0.9),
-                .init(token: 2, frame: 179, confidence: 0.9),
-            ],
-            [
-                .init(token: 2, frame: 180, confidence: 0.9),
-                .init(token: 4, frame: 183, confidence: 0.9),
-            ],
-            frameDuration: 0.08, overlapSeconds: 2.0,
-            wordStartTokenIds: starts, lexicalTokenIds: lex, caseVariantIds: caseMap, vocabulary: vocab
+        // swift-14 & swift-16 (repeat-loss): anchored "No," + right "No, no go" keeps both occurrences
+        #expect(
+            mergeAndRender(
+                [("\u{2581}No", 170), (",", 171)],
+                [("\u{2581}No", 170), (",", 171), ("\u{2581}no", 177), ("\u{2581}go", 181)]
+            ) == "No, no go"
         )
-        #expect(render(j1) == "we can go")
+        #expect(
+            mergeAndRender(
+                [("\u{2581}No", 184), (",", 185)],
+                [("\u{2581}No", 184), (",", 185), ("\u{2581}no", 193), ("\u{2581}go", 201)]
+            ) == "No, no go"
+        )
 
-        // J2: Unmatched trailing left word "not" before right's later "go" survives.
-        let j2 = NativeUnifiedEngine.mergeChunks(
-            [
-                .init(token: 1, frame: 170, confidence: 0.9),
-                .init(token: 2, frame: 172, confidence: 0.9),
-                .init(token: 3, frame: 175, confidence: 0.9),
-            ],
-            [
-                .init(token: 1, frame: 170, confidence: 0.9),
-                .init(token: 2, frame: 172, confidence: 0.9),
-                .init(token: 4, frame: 178, confidence: 0.9),
-            ],
-            frameDuration: 0.08, overlapSeconds: 2.0,
-            wordStartTokenIds: starts, lexicalTokenIds: lex, caseVariantIds: caseMap, vocabulary: vocab
+        // swift-00 / swift-01 / swift-10 / swift-11 / swift-13 / swift-34 (N2 inside-word):
+        // decimals, dates, and multi-digit numbers never splice into synthetic values.
+        let s00 = mergeAndRender(
+            [("\u{2581}", 168), ("3", 169), (".", 172), ("5", 174)],
+            [("\u{2581}", 168), ("4", 169), (".", 172), ("6", 174)]
         )
-        #expect(render(j2) == "we can not go")
+        #expect(s00 == "3.5" || s00 == "4.6")
 
-        // J3: Gap choice is invariant to BPE split ("▁all" vs "▁a"+"ll").
-        let leftJ3: [NativeUnifiedEngine.TokenEmission] = [
-            .init(token: 1, frame: 170, confidence: 0.9),
-            .init(token: 2, frame: 172, confidence: 0.9),
-            .init(token: 3, frame: 175, confidence: 0.9),
-            .init(token: 4, frame: 178, confidence: 0.9),
-            .init(token: 5, frame: 180, confidence: 0.9),
-            .init(token: 6, frame: 181, confidence: 0.9),
-        ]
-        let rightSingleTok: [NativeUnifiedEngine.TokenEmission] = [
-            .init(token: 1, frame: 170, confidence: 0.9),
-            .init(token: 2, frame: 172, confidence: 0.9),
-            .init(token: 9, frame: 175, confidence: 0.9),
-            .init(token: 4, frame: 178, confidence: 0.9),
-            .init(token: 5, frame: 180, confidence: 0.9),
-            .init(token: 6, frame: 181, confidence: 0.9),
-        ]
-        let rightSplitTok: [NativeUnifiedEngine.TokenEmission] = [
-            .init(token: 1, frame: 170, confidence: 0.9),
-            .init(token: 2, frame: 172, confidence: 0.9),
-            .init(token: 10, frame: 175, confidence: 0.9),
-            .init(token: 11, frame: 175, confidence: 0.9),
-            .init(token: 4, frame: 178, confidence: 0.9),
-            .init(token: 5, frame: 180, confidence: 0.9),
-            .init(token: 6, frame: 181, confidence: 0.9),
-        ]
-        let mSingle = NativeUnifiedEngine.mergeChunks(
-            leftJ3, rightSingleTok,
-            frameDuration: 0.08, overlapSeconds: 2.0,
-            wordStartTokenIds: starts, lexicalTokenIds: lex, caseVariantIds: caseMap, vocabulary: vocab
+        let s01 = mergeAndRender(
+            [("\u{2581}", 168), ("1", 169), ("/", 172), ("5", 174)],
+            [("\u{2581}", 168), ("2", 169), ("/", 172), ("6", 174)]
         )
-        let mSplit = NativeUnifiedEngine.mergeChunks(
-            leftJ3, rightSplitTok,
-            frameDuration: 0.08, overlapSeconds: 2.0,
-            wordStartTokenIds: starts, lexicalTokenIds: lex, caseVariantIds: caseMap, vocabulary: vocab
-        )
-        #expect(render(mSingle) == render(mSplit))
+        #expect(s01 == "1/5" || s01 == "2/6")
 
-        // J4: Equal-length run tie-break picks frame-aligned seam-closest "go now" (keeps both).
-        let j4 = NativeUnifiedEngine.mergeChunks(
-            [
-                .init(token: 4, frame: 164, confidence: 0.9),
-                .init(token: 5, frame: 167, confidence: 0.9),
-                .init(token: 4, frame: 173, confidence: 0.9),
-                .init(token: 5, frame: 176, confidence: 0.9),
-            ],
-            [
-                .init(token: 4, frame: 173, confidence: 0.9),
-                .init(token: 5, frame: 176, confidence: 0.9),
-            ],
-            frameDuration: 0.08, overlapSeconds: 2.0,
-            wordStartTokenIds: starts, lexicalTokenIds: lex, caseVariantIds: caseMap, vocabulary: vocab
+        let s10 = mergeAndRender(
+            [("\u{2581}", 168), ("3", 169), (".", 172), ("5", 174), ("\u{2581}go", 176)],
+            [("\u{2581}", 168), ("4", 169), (".", 172), ("6", 174), ("\u{2581}go", 176)]
         )
-        #expect(render(j4) == "go now go now")
+        #expect(s10 == "3.5 go" || s10 == "4.6 go")
 
-        // J5: Mid-word right start with no next word boundary retains completed "walking" (not "walkinged").
-        let j5 = NativeUnifiedEngine.mergeChunks(
-            [
-                .init(token: 12, frame: 170, confidence: 0.9),
-                .init(token: 13, frame: 172, confidence: 0.9),
-                .init(token: 14, frame: 174, confidence: 0.9),
-            ],
-            [
-                .init(token: 13, frame: 172, confidence: 0.9),
-                .init(token: 15, frame: 174, confidence: 0.9),
-            ],
-            frameDuration: 0.08, overlapSeconds: 2.0,
-            wordStartTokenIds: starts, lexicalTokenIds: lex, caseVariantIds: caseMap, vocabulary: vocab
+        let s11 = mergeAndRender(
+            [("\u{2581}", 168), ("1", 169), ("/", 172), ("5", 174), ("\u{2581}go", 176)],
+            [("\u{2581}", 168), ("2", 169), ("/", 172), ("6", 174), ("\u{2581}go", 176)]
         )
-        #expect(render(j5) == "walking")
+        #expect(s11 == "1/5 go" || s11 == "2/6 go")
+
+        let s13 = mergeAndRender(
+            [("\u{2581}", 168), ("3", 169), (".", 172), ("5", 174), ("\u{2581}go", 176)],
+            [("\u{2581}", 168), ("4", 170), (".", 172), ("6", 174), ("\u{2581}go", 176)]
+        )
+        #expect(s13 == "3.5 go" || s13 == "4.6 go")
+
+        let s34 = mergeAndRender(
+            [("\u{2581}", 168), ("3", 170), ("5", 175)],
+            [("\u{2581}", 173), ("4", 174), ("5", 175)]
+        )
+        #expect(s34 == "35" || s34 == "45")
+
+        // Real-audio regressions: audio-decision ("dec Decision Record") & audio-weekend ("weekend.,")
+        #expect(
+            mergeAndRender(
+                [
+                    ("\u{2581}ar", 163), ("ch", 163), ("it", 164), ("ect", 164), ("ure", 165),
+                    (",", 173), ("\u{2581}dec", 174), ("is", 175), ("ion", 175),
+                    ("\u{2581}rec", 181), ("ord", 182),
+                ],
+                [
+                    ("\u{2581}Ar", 168), ("ch", 168), ("it", 169), ("ect", 169), ("ure", 170),
+                    ("\u{2581}De", 175), ("c", 176), ("is", 176), ("ion", 177),
+                    ("\u{2581}Re", 181), ("c", 182), ("ord", 182), ("\u{2581}u", 189), ("nder", 189),
+                ]
+            ) == "architecture, decision record under"
+        )
+        #expect(
+            mergeAndRender(
+                [
+                    ("\u{2581}for", 166), ("\u{2581}the", 167),
+                    ("\u{2581}wee", 168), ("ke", 168), ("nd", 169), (".", 178),
+                    ("\u{2581}I", 180), ("\u{2581}will", 181), ("\u{2581}verify", 183),
+                ],
+                [
+                    ("\u{2581}For", 169), ("\u{2581}the", 170),
+                    ("\u{2581}wee", 171), ("ke", 171), ("nd", 171), (",", 179),
+                    ("\u{2581}I", 181), ("\u{2581}will", 182), ("\u{2581}verify", 183),
+                ]
+            ) == "for the weekend. I will verify"
+        )
+
+        // N4 (swift-03): right punctuation with earlier frame stays in lexical order
+        #expect(
+            mergeAndRender(
+                [("\u{2581}we", 170), ("\u{2581}can", 176)],
+                [("\u{2581}we", 169), ("\u{2581}can", 175), (".", 175), ("\u{2581}Go", 189)]
+            ) == "we can. Go"
+        )
+
+        // N3 (swift-02, swift-17): never empty and never drops negation
+        #expect(mergeAndRender([("\u{2581}no", 180)], [("\u{2581}go", 174)]) == "go no")
+        #expect(
+            mergeAndRender(
+                [("\u{2581}we", 170), ("\u{2581}can", 172), ("\u{2581}not", 177)],
+                [("\u{2581}go", 175), ("\u{2581}now", 178)]
+            ) == "we can go not now"
+        )
+
+        // J1 (swift-04, swift-31, swift-32): exact 1-frame tolerance
+        #expect(
+            mergeAndRender(
+                [("\u{2581}we", 172), ("\u{2581}can", 179)],
+                [("\u{2581}can", 180), ("\u{2581}go", 190)]
+            ) == "we can go"
+        )
+        #expect(mergeAndRender([("\u{2581}go", 179)], [("\u{2581}go", 181)]) == "go go")
+        #expect(mergeAndRender([("\u{2581}go", 179)], [("\u{2581}go", 182)]) == "go go")
+
+        // J2 (swift-05, swift-20, swift-21, swift-22): adjacent and prefixed disjoint words survive
+        #expect(
+            mergeAndRender(
+                [("\u{2581}we", 164), ("\u{2581}can", 168), ("\u{2581}not", 177)],
+                [("\u{2581}we", 165), ("\u{2581}can", 169), ("\u{2581}go", 192)]
+            ) == "we can not go"
+        )
+        #expect(
+            mergeAndRender(
+                [("\u{2581}we", 170), ("\u{2581}can", 172), ("\u{2581}not", 175)],
+                [("\u{2581}we", 170), ("\u{2581}can", 172), ("\u{2581}go", 176)]
+            ) == "we can not go"
+        )
+        #expect(
+            mergeAndRender(
+                [("\u{2581}we", 170), ("\u{2581}can", 172), ("\u{2581}not", 175)],
+                [("\u{2581}we", 170), ("\u{2581}can", 172), (",", 173), ("\u{2581}go", 181)]
+            ) == "we can not go"
+        )
+        #expect(
+            mergeAndRender(
+                [("\u{2581}we", 170), ("\u{2581}go", 178), ("\u{2581}now", 183)],
+                [("\u{2581}not", 172), ("\u{2581}go", 178), ("\u{2581}now", 183)]
+            ) == "we not go now"
+        )
+
+        // J3 (swift-06, swift-07, swift-23, swift-24, swift-25): invariant to BPE split on EITHER side
+        // and preserves uncontested gap neighbors.
+        let s06 = mergeAndRender(
+            [("\u{2581}we", 163), ("\u{2581}can", 166), ("\u{2581}not", 174), ("\u{2581}go", 178), ("\u{2581}now", 182), (".", 183)],
+            [("\u{2581}we", 163), ("\u{2581}can", 166), ("\u{2581}all", 168), ("\u{2581}go", 178), ("\u{2581}now", 182), ("\u{2581}yes", 192)]
+        )
+        let s07 = mergeAndRender(
+            [("\u{2581}we", 163), ("\u{2581}can", 166), ("\u{2581}not", 174), ("\u{2581}go", 178), ("\u{2581}now", 182), (".", 183)],
+            [("\u{2581}we", 163), ("\u{2581}can", 166), ("\u{2581}a", 168), ("ll", 168), ("\u{2581}go", 178), ("\u{2581}now", 182), ("\u{2581}yes", 192)]
+        )
+        #expect(s06 == "we can all not go now. yes")
+        #expect(s07 == s06)
+
+        let s23 = mergeAndRender(
+            [("\u{2581}we", 163), ("\u{2581}can", 166), ("\u{2581}all", 175), ("\u{2581}go", 178), ("\u{2581}now", 180)],
+            [("\u{2581}we", 163), ("\u{2581}can", 166), ("\u{2581}not", 175), ("\u{2581}go", 178), ("\u{2581}now", 180)]
+        )
+        let s24 = mergeAndRender(
+            [("\u{2581}we", 163), ("\u{2581}can", 166), ("\u{2581}a", 175), ("ll", 175), ("\u{2581}go", 178), ("\u{2581}now", 180)],
+            [("\u{2581}we", 163), ("\u{2581}can", 166), ("\u{2581}not", 175), ("\u{2581}go", 178), ("\u{2581}now", 180)]
+        )
+        #expect(s23 == s24)
+
+        let s25 = mergeAndRender(
+            [("\u{2581}we", 163), ("\u{2581}can", 166), ("\u{2581}not", 169), ("\u{2581}all", 175), ("\u{2581}go", 178), ("\u{2581}now", 180)],
+            [("\u{2581}we", 163), ("\u{2581}can", 166), ("\u{2581}two", 175), ("\u{2581}go", 178), ("\u{2581}now", 180)]
+        )
+        #expect(s25 == "we can not two go now" || s25 == "we can not all go now")
+
+        // J4 (swift-08): equal-length run tie-break picks frame-aligned seam-closest copy
+        #expect(
+            mergeAndRender(
+                [("\u{2581}go", 164), ("\u{2581}now", 167), ("\u{2581}go", 173), ("\u{2581}now", 176)],
+                [("\u{2581}go", 173), ("\u{2581}now", 176), ("\u{2581}yes", 190)]
+            ) == "go now go now yes"
+        )
+
+        // J5 + fragment-fallback (swift-09, swift-28, swift-36): unanchored right fragments dropped
+        #expect(
+            mergeAndRender(
+                [("\u{2581}w", 170), ("alk", 171), ("ing", 172)],
+                [("alk", 171), ("ed", 172)]
+            ) == "walking"
+        )
+        #expect(
+            mergeAndRender(
+                [("\u{2581}w", 170), ("alk", 171), ("ing", 172)],
+                [("ed", 174), ("\u{2581}go", 180)]
+            ) == "walking go"
+        )
+        #expect(
+            mergeAndRender(
+                [("\u{2581}w", 170), ("alk", 171), ("ing", 172)],
+                [("ed", 173)]
+            ) == "walking"
+        )
     }
 
     private func makeBlob(records: [(offset: Int, dataType: UInt32, bytes: [UInt8])]) -> Data {

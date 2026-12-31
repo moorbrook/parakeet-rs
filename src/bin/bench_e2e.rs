@@ -506,11 +506,13 @@ fn run_one(
         samples,
         sample_rate,
         early_transcript,
+        focus_target: _,
         mut timer,
     } = outcome
     else {
         return match outcome {
             Outcome::Cancelled => bail!("repetition {rep} was cancelled"),
+            Outcome::SecureInterrupted => bail!("repetition {rep} interrupted by secure input"),
             Outcome::NoSpeech => bail!("repetition {rep} detected no speech"),
             Outcome::Error(error) => Err(error).context(format!("repetition {rep}")),
             Outcome::Speech { .. } => unreachable!("matched above"),

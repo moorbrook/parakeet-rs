@@ -36,12 +36,75 @@ enum Cmd {
     Stop(Sender<Result<Recording>>),
 }
 
+const CUTOFF_FROZEN_BIT: u64 = 1 << 63;
+
+/// Shared wait-free handle that lets Hold release (`Session::finalize`) freeze
+/// the audio capture cutoff immediately at the physical release edge, before
+/// the watcher thread finishes loading Hold VAD or drains queued frames.
+///
+/// Bit 63 encodes the frozen flag and the low 63 bits hold the exact count of
+/// 16 kHz samples accepted into both the capture buffer and the VAD tap.
+/// Packing both into one atomic word makes `freeze_now()` wait-free and
+/// guarantees `buffer` and `tap` carry the exact same sample prefix.
+#[derive(Clone)]
+pub struct CaptureCutoffHandle {
+    state: Arc<AtomicU64>,
+}
+
+impl CaptureCutoffHandle {
+    fn new() -> Self {
+        Self {
+            state: Arc::new(AtomicU64::new(0)),
+        }
+    }
+
+    /// Freeze capture at the exact number of 16 kHz samples accepted so far.
+    /// Wait-free and idempotent: once frozen, no further samples are accepted.
+    pub fn freeze_now(&self) -> usize {
+        let prev = self.state.fetch_or(CUTOFF_FROZEN_BIT, Ordering::AcqRel);
+        (prev & !CUTOFF_FROZEN_BIT) as usize
+    }
+
+    fn is_frozen(&self) -> bool {
+        (self.state.load(Ordering::Acquire) & CUTOFF_FROZEN_BIT) != 0
+    }
+
+    fn cutoff(&self) -> Option<usize> {
+        let state = self.state.load(Ordering::Acquire);
+        ((state & CUTOFF_FROZEN_BIT) != 0).then_some((state & !CUTOFF_FROZEN_BIT) as usize)
+    }
+
+    /// Atomically accept `sample_count` more samples iff the handle is not yet
+    /// frozen. Called under `buffer.lock()` right before extending `buffer`.
+    fn try_accept(&self, sample_count: usize) -> bool {
+        let add = sample_count as u64;
+        let mut cur = self.state.load(Ordering::Acquire);
+        loop {
+            if (cur & CUTOFF_FROZEN_BIT) != 0 {
+                return false;
+            }
+            let next = (cur & !CUTOFF_FROZEN_BIT).saturating_add(add) & !CUTOFF_FROZEN_BIT;
+            match self
+                .state
+                .compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire)
+            {
+                Ok(_) => return true,
+                Err(observed) => cur = observed,
+            }
+        }
+    }
+}
+
 pub struct AudioCapture {
     tx: Sender<Cmd>,
+    cutoff: CaptureCutoffHandle,
     join: Option<JoinHandle<()>>,
 }
 
 impl AudioCapture {
+    pub fn cutoff_handle(&self) -> CaptureCutoffHandle {
+        self.cutoff.clone()
+    }
     /// Start a capture with a streaming tap. Every cpal callback chunk is
     /// folded to mono, resampled, and forwarded over `tap`; if the receiver is
     /// dropped the send fails silently and capture continues for the buffered
@@ -60,6 +123,8 @@ impl AudioCapture {
         let (tx, rx) = channel::<Cmd>();
         let (ready_tx, ready_rx) = channel::<Result<u32>>();
         let device_name = device_name.map(str::to_owned);
+        let cutoff = CaptureCutoffHandle::new();
+        let cutoff_for_thread = cutoff.clone();
 
         let join = std::thread::Builder::new()
             .name("audio-capture".into())
@@ -88,6 +153,7 @@ impl AudioCapture {
                     buffer: Mutex::new(Vec::with_capacity(TARGET_SAMPLE_RATE as usize * 30)),
                     resampler: Mutex::new(resampler),
                     tap,
+                    cutoff: cutoff_for_thread,
                     channels: config.channels(),
                     callback: CallbackStats::new(),
                 });
@@ -111,11 +177,19 @@ impl AudioCapture {
                     // running, so the flush below cannot race one and the
                     // filter tail lands after the last callback's output.
                     drop(stream);
-                    let tail = sinks.resampler.lock().flush();
-                    let mut buffer = sinks.buffer.lock();
-                    buffer.extend_from_slice(&tail);
-                    let samples = std::mem::take(&mut *buffer);
-                    drop(buffer);
+                    let mut samples = {
+                        let mut buffer = sinks.buffer.lock();
+                        if let Some(limit) = sinks.cutoff.cutoff() {
+                            buffer.truncate(limit);
+                        } else {
+                            let tail = sinks.resampler.lock().flush();
+                            buffer.extend_from_slice(&tail);
+                        }
+                        std::mem::take(&mut *buffer)
+                    };
+                    if let Some(limit) = sinks.cutoff.cutoff() {
+                        samples.truncate(limit);
+                    }
                     // Read after the stream is dropped: no callback can be
                     // running, so the histogram is a consistent snapshot.
                     let callback = sinks.callback.summary();
@@ -145,6 +219,7 @@ impl AudioCapture {
 
         Ok(Self {
             tx,
+            cutoff,
             join: Some(join),
         })
     }
@@ -264,6 +339,7 @@ struct CaptureSinks {
     /// it afterwards.
     resampler: Mutex<Resampler>,
     tap: Sender<Vec<f32>>,
+    cutoff: CaptureCutoffHandle,
     channels: u16,
     callback: CallbackStats,
 }
@@ -292,6 +368,9 @@ fn to_mono(data: &[f32], channels: u16) -> Vec<f32> {
 /// The level meter reads the pre-resample mono chunk so the HUD keeps showing
 /// the device's own peak, independent of the filter.
 fn forward_samples(sinks: &CaptureSinks, floats: &[f32]) {
+    if sinks.cutoff.is_frozen() {
+        return;
+    }
     let started = Instant::now();
     let mono = to_mono(floats, sinks.channels);
     crate::hud::set_audio_level(peak_amplitude(&mono));
@@ -315,7 +394,12 @@ fn forward_samples(sinks: &CaptureSinks, floats: &[f32]) {
         sinks.callback.record(started.elapsed().as_micros() as u64);
         return;
     }
-    sinks.buffer.lock().extend_from_slice(&converted);
+    let mut buffer = sinks.buffer.lock();
+    if !sinks.cutoff.try_accept(converted.len()) {
+        return;
+    }
+    buffer.extend_from_slice(&converted);
+    drop(buffer);
     let _ = sinks.tap.send(converted);
     sinks.callback.record(started.elapsed().as_micros() as u64);
 }
@@ -485,6 +569,7 @@ mod tests {
             buffer: Mutex::new(Vec::new()),
             resampler: Mutex::new(Resampler::new(device_rate).expect("48k resampler")),
             tap,
+            cutoff: CaptureCutoffHandle::new(),
             channels: 2,
             callback: CallbackStats::new(),
         };
@@ -516,5 +601,39 @@ mod tests {
         let tapped: Vec<f32> = tap_rx.try_iter().flatten().collect();
         assert_eq!(tapped.len(), captured.len() - tail.len());
         assert_eq!(tapped.as_slice(), &captured[..tapped.len()]);
+    }
+
+    #[test]
+    fn cutoff_freeze_blocks_post_release_samples_from_buffer_and_tap() {
+        let (tap, tap_rx) = channel::<Vec<f32>>();
+        let cutoff = CaptureCutoffHandle::new();
+        let sinks = CaptureSinks {
+            buffer: Mutex::new(Vec::new()),
+            resampler: Mutex::new(Resampler::new(TARGET_SAMPLE_RATE).expect("16k pass-through")),
+            tap,
+            cutoff: cutoff.clone(),
+            channels: 1,
+            callback: CallbackStats::new(),
+        };
+
+        let first = vec![0.25_f32; 512];
+        let second = vec![0.5_f32; 512];
+        let after_release = vec![0.75_f32; 1024];
+
+        forward_samples(&sinks, &first);
+        forward_samples(&sinks, &second);
+        let limit = cutoff.freeze_now();
+        assert_eq!(limit, 1024);
+        // Idempotent second freeze keeps the first limit.
+        assert_eq!(cutoff.freeze_now(), 1024);
+        // Samples arriving after freeze must reach neither buffer nor tap.
+        forward_samples(&sinks, &after_release);
+
+        let captured = sinks.buffer.lock().clone();
+        let tapped: Vec<f32> = tap_rx.try_iter().flatten().collect();
+        assert_eq!(captured.len(), 1024);
+        assert_eq!(tapped.len(), 1024);
+        assert_eq!(captured, tapped);
+        assert_eq!(cutoff.cutoff(), Some(1024));
     }
 }

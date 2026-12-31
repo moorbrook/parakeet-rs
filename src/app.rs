@@ -497,10 +497,6 @@ impl App {
                     Some(Outcome::Speech { .. }) => DictationState::Transcribing,
                     _ => resting,
                 };
-                // Snapshot target if the watcher outcome didn't already carry one.
-                let fallback_target = matches!(outcome, Some(Outcome::Speech { .. }))
-                    .then(crate::ax_paste::capture_focus_target)
-                    .flatten();
                 let verdict = app.fsm.finish_session_checked(speech_target, resting);
                 let final_state = match verdict {
                     SessionFinishVerdict::Accepted => speech_target,
@@ -528,17 +524,25 @@ impl App {
                         samples,
                         sample_rate,
                         early_transcript,
+                        focus_target,
                         timer,
                     }) => {
+                        // Carry the exact endpoint-captured target without
+                        // re-sampling after blocking ASR; `deliver_to_target`
+                        // fails closed if the original target could not be captured.
                         app.transcribe_and_paste(
                             samples,
                             sample_rate,
                             early_transcript,
-                            fallback_target,
-                            timer,
+                            focus_target.map(|t| *t),
+                            *timer,
                         );
                     }
                     Some(Outcome::Cancelled) => {}
+                    Some(Outcome::SecureInterrupted) => {
+                        log::warn!("capture interrupted by Secure Keyboard Entry");
+                        menubar::set_notice("Secure input active — dictation withheld");
+                    }
                     Some(Outcome::NoSpeech) => {
                         log::info!("VAD heard nothing; aborting session");
                     }
