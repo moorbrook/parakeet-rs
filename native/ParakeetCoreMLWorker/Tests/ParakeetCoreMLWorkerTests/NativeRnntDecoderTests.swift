@@ -334,6 +334,39 @@ struct NativeRnntDecoderTests {
             "a corpus of blanks would not exercise the argmax or the probability")
     }
 
+    @Test("quantized matvec produces bit-identical output across thread counts and non-multiple-of-4 rows")
+    func quantizedMatvecIsDeterministicAcrossThreadCounts() {
+        let rows = 1025
+        let segCols = 70 // non-multiple of 16 to exercise scalar tail alongside NEON
+        let first: [Float16] = (0..<(rows * segCols)).map { idx in
+            Float16(sin(Double(idx) * 0.13) * 0.5)
+        }
+        let second: [Float16] = (0..<(rows * segCols)).map { idx in
+            Float16(cos(Double(idx) * 0.07) * 0.5)
+        }
+        let matrix = QuantizedRowMatrix(interleavingRowsOf: first, second, rows: rows)
+        let vector: [Float] = (0..<(2 * segCols)).map { Float(sin(Double($0) * 0.19)) }
+        let bias: [Float] = (0..<rows).map { Float($0) * 0.001 - 0.5 }
+
+        var single = [Float](repeating: 0, count: rows)
+        var multi = [Float](repeating: 0, count: rows)
+        vector.withUnsafeBufferPointer { vPtr in
+            bias.withUnsafeBufferPointer { bPtr in
+                single.withUnsafeMutableBufferPointer { oPtr in
+                    matrix.multiply(
+                        vector: vPtr.baseAddress!, bias: bPtr.baseAddress!, into: oPtr.baseAddress!,
+                        chunks: 1)
+                }
+                multi.withUnsafeMutableBufferPointer { oPtr in
+                    matrix.multiply(
+                        vector: vPtr.baseAddress!, bias: bPtr.baseAddress!, into: oPtr.baseAddress!,
+                        chunks: 3)
+                }
+            }
+        }
+        #expect(single == multi)
+    }
+
     /// One encoder frame in the `[1, D, T]` layout the encoder produces.
     private static func multiArray(_ values: [Float]) throws -> MLMultiArray {
         let array = try MLMultiArray(

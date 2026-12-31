@@ -2,44 +2,79 @@
 #define PARAKEET_RNNT_KERNELS_H
 
 #include <stddef.h>
+#include <stdint.h>
 
-/// The two inner loops of the native RNNT decode loop.
+/// Native C/NEON kernels and persistent thread pool for the RNNT decode loop.
 ///
-/// They live in C because Swift will not vectorize them. `SIMD8<Float>` built
-/// from a `SIMD8<Float16>` compiles to an outlined runtime call with a register
-/// spill around it — measured at about 3 GB/s against the 13.1 MB a prediction
-/// step reads, some thirty times slower than the same loop written here.
-/// Everything else in the decode loop stays in Swift.
+/// The hot matrix-vector products and joint decision live in C with explicit
+/// ARMv8.4 NEON `sdot` (`vdotq_s32`) intrinsics over per-segment symmetric int8
+/// weights, 4-row unrolled so the quantized input vector is loaded once per
+/// 4 rows and the entire active decoder+joint working set (~5.7 MiB) stays
+/// resident inside Apple Silicon L2 cache. A lightweight persistent pthread
+/// pool (active spin-barrier only while a decode session is open, parked on a
+/// condvar at 0% CPU between utterances) replaces per-step GCD dispatches.
 
 #ifdef __cplusplus
 extern "C" {
 #endif
 
-/// `out[r] = fp16(bias[r] + row(r) . vector)` for `r` in `[rowBegin, rowEnd)`.
-///
-/// `matrix` is row-major fp16 with `columns` values per row, `vector` and
-/// `bias` are fp32. Products accumulate in fp32 and the result is rounded to
-/// fp16, which is what the compiled model's tensors are. Row slices are
-/// independent, so splitting the range across threads cannot change a result.
-void parakeet_rnnt_matvec(
-    const unsigned short *matrix,
+/// Enter/leave an active decode session on the persistent worker pool.
+/// Workers spin briefly between steps while active, then park on a condvar
+/// (0% CPU) once all active sessions leave.
+void parakeet_rnnt_pool_enter(size_t threads);
+void parakeet_rnnt_pool_leave(void);
+
+/// Quantize a row-major fp16 matrix `[rows, columns]` into per-segment
+/// symmetric int8 weights. `columns` must be a multiple of `segmentCols`
+/// (640 for single-matrix layers, 640 for each half of the 1280-wide layer-1
+/// `[W_ih | W_hh]` matrix). `outScales` has length `rows * (columns / segmentCols)`.
+void parakeet_rnnt_quantize_matrix_q8(
+    const unsigned short *matrixFp16,
+    int8_t *outQ8,
+    float *outScales,
+    size_t rows,
+    size_t columns,
+    size_t segmentCols);
+
+/// Parallel per-segment symmetric int8 matvec (`vdotq_s32`) across `threads`.
+/// `out[r] = fp16(bias[r] + row(r) . vector)`.
+void parakeet_rnnt_matvec_q8_parallel(
+    const int8_t *matrixQ8,
+    const float *rowScales,
     const float *vector,
     const float *bias,
     float *out,
+    size_t rows,
     size_t columns,
-    size_t rowBegin,
-    size_t rowEnd);
+    size_t segmentCols,
+    size_t threads);
 
-/// Round `count` fp32 values in place to the nearest fp16, as a cast to an
-/// fp16 tensor does.
+/// Fused joint decision:
+///   activated = relu(fp16(encProj + decProj))
+///   logits    = fp16(W_out . activated + bias)
+///   apply sparse bias, pick first-index-wins argmax, remove sparse bias.
+/// Returns the winning token id and writes the unbiased maximum logit to
+/// `*outMaxLogit` when the winner is not `blankIndex` (for softmax confidence).
+int32_t parakeet_rnnt_joint_decide_q8(
+    const float *encProj,
+    const float *decProj,
+    const int8_t *matrixQ8,
+    const float *rowScales,
+    const float *outputBias,
+    float *logitsOut,
+    size_t vocabulary,
+    size_t decoderDim,
+    int32_t blankIndex,
+    const int32_t *biasTokens,
+    const float *biasBoosts,
+    size_t biasCount,
+    size_t threads,
+    float *outMaxLogit);
+
+/// Round `count` fp32 values in place to the nearest fp16.
 void parakeet_rnnt_round_fp16(float *values, size_t count);
 
 /// Whether the stage profiler is recording, as one relaxed atomic.
-///
-/// The native decode loop asks this before every step, including on the
-/// shipping path where the profiler is never installed. A lock there would be
-/// uncontended but still a lock, on a question whose answer changes twice per
-/// utterance.
 void parakeet_rnnt_set_recording(int recording);
 int parakeet_rnnt_recording(void);
 

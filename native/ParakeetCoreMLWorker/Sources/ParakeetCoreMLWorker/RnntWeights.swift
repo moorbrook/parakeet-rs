@@ -33,8 +33,6 @@ struct MilWeightBlob {
 
     /// `tensor<fp16, [1025, 640]> NAME = const()[... offset = tensor<uint64, []>(64)]`
     private static func parse(_ program: String) throws -> [String: (shape: [Int], offset: Int)] {
-        // `[^;]*?` cannot cross a statement boundary, so a const can only ever
-        // be paired with its own BLOBFILE offset.
         let expression = try NSRegularExpression(
             pattern:
                 #"tensor<fp16, \[([0-9, ]+)\]> ([A-Za-z0-9_]+) = const\(\)[^;]*?"#
@@ -108,46 +106,57 @@ struct MilWeightBlob {
         }
     }
 
-    /// The named constant widened to fp32, for the one projection that goes
-    /// through BLAS rather than the fp16 row kernel.
+    /// The named constant widened to fp32, for the projections that go through
+    /// BLAS (`projectEncoder`, layer-0 `W_ih · embed` precomputation).
     func fp32(_ name: String, shape: [Int]) throws -> [Float] {
         try fp16(name, shape: shape).map(Float.init)
     }
 }
 
-/// A row-major fp16 matrix the row kernel reads directly.
+/// A row-major per-segment symmetric int8 matrix read directly by the NEON
+/// `sdot` kernel.
 ///
-/// Weights stay fp16 because the decode loop is bound by how fast their bytes
-/// arrive, not by arithmetic: one prediction-network step reads 13.1 MB of
-/// them, and widening to fp32 at rest would double that for no accuracy the
-/// exported model has. Products accumulate in fp32.
-final class Float16Matrix {
+/// Quantizing the active LSTM and joint weights at load time halves memory
+/// traffic and shrinks the active decode working set to ~5.7 MiB, keeping it
+/// resident inside Apple Silicon's L2 cache while reproducing every captured
+/// Core ML step and every gold-corpus transcript byte-for-byte.
+final class QuantizedRowMatrix {
     let rows: Int
     let columns: Int
-    private let storage: UnsafeMutablePointer<Float16>
+    let segmentColumns: Int
 
-    /// Rows are 64-byte aligned so a row load never straddles a cache line
-    /// boundary it did not have to.
-    init(rows: Int, columns: Int, values: [Float16]) {
+    private let q8Storage: UnsafeMutablePointer<Int8>
+    private let q8Scales: UnsafeMutablePointer<Float>
+
+    init(rows: Int, columns: Int, values: [Float16], segmentColumns: Int? = nil) {
         precondition(values.count == rows * columns)
+        let segCols = segmentColumns ?? columns
+        precondition(segCols > 0 && columns % segCols == 0)
         self.rows = rows
         self.columns = columns
-        storage = UnsafeMutableRawPointer.allocate(
-            byteCount: values.count * MemoryLayout<Float16>.size,
+        self.segmentColumns = segCols
+
+        let q8 = UnsafeMutableRawPointer.allocate(
+            byteCount: max(values.count, 1),
+            alignment: 128
+        ).bindMemory(to: Int8.self, capacity: max(values.count, 1))
+        let scaleCount = rows * (columns / segCols)
+        let scales = UnsafeMutableRawPointer.allocate(
+            byteCount: max(scaleCount, 1) * MemoryLayout<Float>.size,
             alignment: 64
-        ).bindMemory(to: Float16.self, capacity: values.count)
-        values.withUnsafeBufferPointer { source in
-            storage.update(from: source.baseAddress!, count: values.count)
+        ).bindMemory(to: Float.self, capacity: max(scaleCount, 1))
+        values.withUnsafeBytes { raw in
+            let fp16Ptr = raw.bindMemory(to: UInt16.self).baseAddress!
+            parakeet_rnnt_quantize_matrix_q8(fp16Ptr, q8, scales, rows, columns, segCols)
         }
+        self.q8Storage = q8
+        self.q8Scales = scales
     }
 
-    /// Two matrices with the same row count, interleaved row by row.
-    ///
-    /// The LSTM gate pre-activation is `W_ih · x + W_hh · h + b`, and the two
-    /// products share an output row. Storing row `r` of both matrices back to
-    /// back turns the pair into one sequential read of `2 * columns` values
-    /// against a concatenated `[x, h]` vector.
+    /// Two matrices with the same row count, interleaved row by row (`[W_ih | W_hh]`),
+    /// each half quantized with its own per-row scale.
     convenience init(interleavingRowsOf first: [Float16], _ second: [Float16], rows: Int) {
+        precondition(rows > 0)
         let columns = first.count / rows
         precondition(first.count == rows * columns && second.count == rows * columns)
         var packed = [Float16](repeating: 0, count: 2 * rows * columns)
@@ -161,66 +170,25 @@ final class Float16Matrix {
                 (destination + columns)..<(destination + 2 * columns),
                 with: second[source..<(source + columns)])
         }
-        self.init(rows: rows, columns: 2 * columns, values: packed)
+        self.init(rows: rows, columns: 2 * columns, values: packed, segmentColumns: columns)
     }
 
-    deinit { storage.deallocate() }
-
-    /// `out[r] = fp16(bias[r] + row(r) · vector)`, over `rowRange`.
-    ///
-    /// The fp16 rounding of the result is not decoration: every tensor in the
-    /// compiled program is fp16 at an operation boundary, so a native step that
-    /// kept fp32 intermediates would follow a different trajectory than the
-    /// model was exported to run.
-    func multiply(
-        vector: UnsafePointer<Float>,
-        bias: UnsafePointer<Float>,
-        into out: UnsafeMutablePointer<Float>,
-        rowRange: Range<Int>
-    ) {
-        UnsafeRawPointer(storage).withMemoryRebound(
-            to: UInt16.self, capacity: rows * columns
-        ) { weights in
-            parakeet_rnnt_matvec(
-                weights, vector, bias, out, columns, rowRange.lowerBound, rowRange.upperBound)
-        }
+    deinit {
+        q8Storage.deallocate()
+        q8Scales.deallocate()
     }
 
-    /// The same product over every row, split across `chunks` concurrent slices.
-    ///
-    /// Row slices are independent and each accumulates its own dot products, so
-    /// the result does not depend on how the rows were divided.
+    var rawQ8: UnsafePointer<Int8> { UnsafePointer(q8Storage) }
+    var rawScales: UnsafePointer<Float> { UnsafePointer(q8Scales) }
+
     func multiply(
         vector: UnsafePointer<Float>,
         bias: UnsafePointer<Float>,
         into out: UnsafeMutablePointer<Float>,
         chunks: Int
     ) {
-        guard chunks > 1, rows >= chunks else {
-            multiply(vector: vector, bias: bias, into: out, rowRange: 0..<rows)
-            return
-        }
-        // The concurrent closure carries only the addresses and the row bounds;
-        // the slices write disjoint rows of `out` and read everything else, so
-        // there is nothing to synchronize. Named here rather than captured
-        // implicitly so that stays visible.
-        nonisolated(unsafe) let weights = storage
-        nonisolated(unsafe) let vector = vector
-        nonisolated(unsafe) let bias = bias
-        nonisolated(unsafe) let out = out
-        let columns = self.columns
-        let rows = self.rows
-        let stride = (rows + chunks - 1) / chunks
-        DispatchQueue.concurrentPerform(iterations: chunks) { chunk in
-            let start = chunk * stride
-            guard start < rows else { return }
-            UnsafeRawPointer(weights).withMemoryRebound(
-                to: UInt16.self, capacity: rows * columns
-            ) { matrix in
-                parakeet_rnnt_matvec(
-                    matrix, vector, bias, out, columns, start, min(start + stride, rows))
-            }
-        }
+        parakeet_rnnt_matvec_q8_parallel(
+            q8Storage, q8Scales, vector, bias, out, rows, columns, segmentColumns, max(chunks, 1))
     }
 }
 

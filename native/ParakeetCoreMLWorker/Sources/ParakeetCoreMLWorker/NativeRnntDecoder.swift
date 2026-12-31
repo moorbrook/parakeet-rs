@@ -2,44 +2,41 @@ import Accelerate
 import CoreML
 import FluidAudio
 import Foundation
+import ParakeetRnntKernels
 
 /// The greedy RNNT decode loop, run natively instead of through Core ML.
 ///
 /// FluidAudio's `UnifiedRnntDecoder` issues one `decoderModel.prediction` per
 /// emitted token and one `jointDecisionModel.prediction` per frame plus one per
-/// token. Each is a separate Core ML call with a dispatch floor around 100 µs,
-/// which at 4.85 s of audio is 132 calls and the largest remaining stage of the
-/// worker. Neither model has a Neural Engine path — the prediction network is a
-/// two-layer LSTM, which Core ML runs `cpuOnly` by necessity
-/// (`docs/asr/COMPUTE_PLAN.md`) — so the dispatch buys nothing but the driver
-/// round trip.
-///
-/// This runs the same two programs directly: the embedding gather and LSTM from
-/// `parakeet_unified_decoder.mlmodelc`, the three projections and the argmax
-/// from `parakeet_unified_joint_decision_single_step.mlmodelc`, on the weights
-/// read out of those same bundles. The loop, the blank handling and the
-/// symbol-per-frame cap are FluidAudio's, reproduced step for step.
-///
-/// ## How closely it matches
-///
-/// Not bit-exactly, and it cannot: Core ML's CPU `lstm` accumulates its
-/// recurrent product in fp16, while this accumulates in fp32 over the same fp16
-/// weights. `scripts/capture-rnnt-parity.py` measures the gap — the decoder
-/// output the joint consumes agrees to 0.014 over a 32-step trajectory against
-/// cell values reaching 9.2, and the divergence does not compound. The fp32
-/// accumulation is the more accurate of the two. Every fp16 rounding the
-/// exported program performs at an operation boundary is reproduced, since
-/// those are what the model was trained through rather than an artifact of the
-/// kernel.
+/// token. This runs the same two programs directly on the weights read out of
+/// those `.mlmodelc` bundles, with:
+/// - precomputed layer-0 `W_ih · embed[token] + b_0` table (eliminates 25% of
+///   LSTM weight reads and skips `W_hh · 0` on reset steps);
+/// - zero-allocation ping-pong state and scratch buffers across the decode loop;
+/// - 4-row unrolled NEON kernels over a persistent pthread pool (active only
+///   during `decode()`, parked at 0% CPU between utterances);
+/// - fused C joint decision (`relu(fp16(enc + dec))`, matvec, sparse bias,
+///   first-index-wins argmax, softmax only on emission).
 final class NativeRnntDecoder {
     private let prediction: RnntPredictionNetwork
     private let joint: RnntJointNetwork
     private let blankIndex: Int
     private let maximumSymbolsPerFrame: Int
 
-    private var hiddenState: [Float]
-    private var cellState: [Float]
+    private var activeHidden: [Float]
+    private var activeCell: [Float]
+    private var nextHidden: [Float]
+    private var nextCell: [Float]
     private var lastToken: Int
+
+    // Reusable per-decoder scratch buffers (zero heap allocations in decode()).
+    private var stepOutput: [Float]
+    private var stepProjection: [Float]
+    private var predictionScratch: RnntPredictionNetwork.Scratch
+    private var jointLogits: [Float]
+    private var jointShifted: [Float]
+    private var biasTokens: [Int32] = []
+    private var biasBoosts: [Float] = []
 
     /// The user's custom vocabulary, or nil when there is none. Read once per
     /// window in `reset()` so a mid-utterance change cannot split one decode
@@ -47,25 +44,21 @@ final class NativeRnntDecoder {
     private let biasStore: ContextBiasStore?
     private var contextGraph: ContextGraph?
     private var contextState: ContextGraph.Node?
-    /// `contextState`'s sparse logit boosts, recomputed only when the state
-    /// moves — which is once per emitted token, not once per joint call.
-    private var contextBias: [ContextGraph.BiasEntry] = []
 
     /// Shared, immutable weights. Bucketed encoders mean several
     /// `UnifiedAsrManager` instances over one model directory, and each would
-    /// otherwise hold its own 15 MB copy.
+    /// otherwise hold its own weight copy.
     private static let cacheLock = NSLock()
     nonisolated(unsafe) private static var cache: [String: (RnntPredictionNetwork, RnntJointNetwork)] = [:]
 
-    /// Row slices the LSTM gate product splits across. Overridable because the
-    /// best value is a property of the machine, not of the model.
-    static let concurrency = NativeRnntDecoder.threadCount("PARAKEET_RNNT_THREADS", default: 4)
+    /// Row slices the LSTM gate product splits across. Default 3 keeps the
+    /// active threads inside the 5-core Super cluster on M5 Pro without
+    /// barrier contention against background macOS work.
+    static let concurrency = NativeRnntDecoder.threadCount("PARAKEET_RNNT_THREADS", default: 3)
 
-    /// The joint's two products are a tenth the size of the gate product, close
-    /// enough to `concurrentPerform`'s own cost that splitting them is not
-    /// obviously worth it, and they are the calls the loop makes most often.
+    /// Row slices the joint projections split across on the persistent worker pool.
     static let jointConcurrency = NativeRnntDecoder.threadCount(
-        "PARAKEET_RNNT_JOINT_THREADS", default: 1)
+        "PARAKEET_RNNT_JOINT_THREADS", default: 3)
 
     private static func threadCount(_ variable: String, default fallback: Int) -> Int {
         if let raw = ProcessInfo.processInfo.environment[variable],
@@ -94,7 +87,8 @@ final class NativeRnntDecoder {
                 ),
                 try RnntJointNetwork(
                     bundle: modelDirectory.appendingPathComponent(
-                        ModelNames.ParakeetUnified.jointDecisionFile))
+                        ModelNames.ParakeetUnified.jointDecisionFile)
+                )
             )
             Self.cacheLock.lock()
             Self.cache[key] = loaded
@@ -112,9 +106,18 @@ final class NativeRnntDecoder {
         }
         blankIndex = config.blankIdx
         maximumSymbolsPerFrame = config.maxSymbolsPerFrame
-        hiddenState = [Float](repeating: 0, count: config.decoderLayers * config.decoderHidden)
-        cellState = hiddenState
+        let stateCount = config.decoderLayers * config.decoderHidden
+        activeHidden = [Float](repeating: 0, count: stateCount)
+        activeCell = [Float](repeating: 0, count: stateCount)
+        nextHidden = [Float](repeating: 0, count: stateCount)
+        nextCell = [Float](repeating: 0, count: stateCount)
         lastToken = config.blankIdx
+
+        stepOutput = [Float](repeating: 0, count: config.decoderHidden)
+        stepProjection = [Float](repeating: 0, count: joint.decoderDimension)
+        predictionScratch = RnntPredictionNetwork.Scratch(hidden: config.decoderHidden)
+        jointLogits = [Float](repeating: 0, count: joint.vocabulary)
+        jointShifted = [Float](repeating: 0, count: joint.vocabulary)
     }
 
     /// The encoder width this decoder was built for, so a mismatched encoder
@@ -124,23 +127,22 @@ final class NativeRnntDecoder {
 
 extension NativeRnntDecoder: UnifiedRnntDecoding {
     func reset() throws {
-        for index in hiddenState.indices {
-            hiddenState[index] = 0
-            cellState[index] = 0
-        }
+        activeHidden.withUnsafeMutableBufferPointer { $0.initialize(repeating: 0) }
+        activeCell.withUnsafeMutableBufferPointer { $0.initialize(repeating: 0) }
         lastToken = blankIndex
         contextGraph = biasStore?.graph
         contextState = contextGraph?.root
-        contextBias = biasedState(contextState)
+        refreshContextBias()
     }
 
-    /// The boosts in force at a context state. Empty at the root of a graph
-    /// with nothing matched, and empty for every utterance when no vocabulary
-    /// is set — which is the default, and the case the no-vocabulary gate
-    /// measures.
-    private func biasedState(_ state: ContextGraph.Node?) -> [ContextGraph.BiasEntry] {
-        guard let contextGraph, let state else { return [] }
-        return contextGraph.bias(from: state)
+    private func refreshContextBias() {
+        biasTokens.removeAll(keepingCapacity: true)
+        biasBoosts.removeAll(keepingCapacity: true)
+        guard let contextGraph, let state = contextState else { return }
+        for entry in contextGraph.bias(from: state) {
+            biasTokens.append(Int32(entry.token))
+            biasBoosts.append(entry.boost)
+        }
     }
 
     func decode(
@@ -148,25 +150,24 @@ extension NativeRnntDecoder: UnifiedRnntDecoding {
         frameRange: Range<Int>,
         globalFrameOffset: Int
     ) throws -> [UnifiedRnntEmission] {
+        let poolThreads = max(Self.concurrency, Self.jointConcurrency)
+        parakeet_rnnt_pool_enter(poolThreads)
+        defer { parakeet_rnnt_pool_leave() }
+
         let projected = try joint.projectEncoder(encoded, frameRange: frameRange)
 
         var currentToken = lastToken
-        var currentHidden = hiddenState
-        var currentCell = cellState
         var emissions: [UnifiedRnntEmission] = []
+        emissions.reserveCapacity(frameRange.count)
 
-        // Every window re-derives this first step rather than caching the one
-        // a reset decoder always produces. Caching it would save one step per
-        // window and cost the property the bench leans on hardest: that the
-        // native and CoreML arms report identical step counts, and that
-        // `joint - (decoder - windows)` is the decoded-frame count in both.
-        var step = predictionStep(token: currentToken, hidden: currentHidden, cell: currentCell)
+        // Every window re-derives this first step so native and Core ML arms
+        // report identical step counts for the frame identity invariant.
+        runPredictionStep(token: currentToken)
 
         for frame in frameRange {
             let encoderProjection = projected.frame(frame - frameRange.lowerBound)
             for _ in 0..<maximumSymbolsPerFrame {
-                let decision = jointDecide(
-                    encoderProjection: encoderProjection, decoderProjection: step.projection)
+                let decision = runJointDecide(encoderProjection: encoderProjection)
                 if decision.token == blankIndex { break }
                 emissions.append(
                     UnifiedRnntEmission(
@@ -176,61 +177,47 @@ extension NativeRnntDecoder: UnifiedRnntDecoding {
                     )
                 )
                 currentToken = decision.token
-                currentHidden = step.hidden
-                currentCell = step.cell
+                swap(&activeHidden, &nextHidden)
+                swap(&activeCell, &nextCell)
                 if let contextGraph, let state = contextState {
                     contextState = contextGraph.advance(from: state, token: decision.token)
-                    contextBias = biasedState(contextState)
+                    refreshContextBias()
                 }
-                step = predictionStep(
-                    token: currentToken, hidden: currentHidden, cell: currentCell)
+                runPredictionStep(token: currentToken)
             }
         }
 
         lastToken = currentToken
-        hiddenState = currentHidden
-        cellState = currentCell
         return emissions
     }
 
-    /// One prediction-network step and the joint projection of its output,
-    /// timed together as the native counterpart of one
-    /// `decoderModel.prediction` dispatch.
-    ///
-    /// The projection belongs here because it changes only when a token is
-    /// emitted: it is hoisted out of the symbol loop the way the encoder
-    /// projection is hoisted out of the frame loop, and the compiled model
-    /// recomputed both on every call. Counting it as a step would also put the
-    /// native and Core ML joint counts out of step with each other, and the
-    /// frame arithmetic reads both.
-    private func predictionStep(
-        token: Int, hidden: [Float], cell: [Float]
-    ) -> Step {
+    private func runPredictionStep(token: Int) {
         let start = StageProfiler.shared.nativeStart()
-        let step = prediction.step(token: token, hidden: hidden, cell: cell)
-        let projection = joint.projectDecoder(step.output)
+        prediction.stepInto(
+            token: token,
+            hiddenIn: activeHidden,
+            cellIn: activeCell,
+            hiddenOut: &nextHidden,
+            cellOut: &nextCell,
+            output: &stepOutput,
+            scratch: &predictionScratch
+        )
+        joint.projectDecoderInto(stepOutput, into: &stepProjection)
         StageProfiler.shared.recordNative(.nativeDecoder, since: start)
-        return Step(hidden: step.hidden, cell: step.cell, projection: projection)
     }
 
-    /// A prediction-network step reduced to what the frame loop needs: the
-    /// state to keep if the next token is accepted, and the joint's projection
-    /// of the output.
-    private struct Step {
-        let hidden: [Float]
-        let cell: [Float]
-        let projection: [Float]
-    }
-
-    private func jointDecide(
-        encoderProjection: UnsafePointer<Float>, decoderProjection: [Float]
+    private func runJointDecide(
+        encoderProjection: UnsafePointer<Float>
     ) -> RnntJointNetwork.Decision {
         let start = StageProfiler.shared.nativeStart()
-        let decision = joint.decide(
+        let decision = joint.decideFast(
             encoderProjection: encoderProjection,
-            decoderProjection: decoderProjection,
+            decoderProjection: stepProjection,
             blankIndex: blankIndex,
-            bias: contextBias
+            biasTokens: biasTokens,
+            biasBoosts: biasBoosts,
+            logits: &jointLogits,
+            shifted: &jointShifted
         )
         StageProfiler.shared.recordNative(.nativeJoint, since: start)
         return decision
@@ -247,78 +234,190 @@ final class RnntPredictionNetwork {
         let cell: [Float]
     }
 
+    struct Scratch {
+        var input: [Float]
+        var gateValues: [Float]
+        var work: [Float]
+
+        init(hidden: Int) {
+            input = [Float](repeating: 0, count: 2 * hidden)
+            gateValues = [Float](repeating: 0, count: 4 * hidden)
+            work = [Float](repeating: 0, count: 3 * hidden)
+        }
+    }
+
     let layers: Int
     let hidden: Int
     let vocabulary: Int
 
-    private let embedding: [Float]
-    /// Per layer, `W_ih` and `W_hh` interleaved row by row: `[4H, 2H]`.
-    private let gates: [Float16Matrix]
-    private let biases: [[Float]]
+    /// Precomputed `W_ih[0] · embed[token] + bias[0]` for every token:
+    /// `[vocabulary, 4 * hidden]` in fp32 (~10.5 MB; only 10 KB touched per token).
+    /// Eliminates layer-0 `W_ih` (3.28 MB) from every prediction step.
+    private let layer0TokenBias: [Float]
+    /// Layer-0 recurrent weights `W_hh[0]`: `[4 * hidden, hidden]`.
+    private let layer0Hidden: QuantizedRowMatrix
+    /// Subsequent layers' interleaved `[W_ih | W_hh]`: `[4 * hidden, 2 * hidden]`.
+    private let upperGates: [QuantizedRowMatrix]
+    private let upperBiases: [[Float]]
 
     init(bundle: URL, layers: Int, hidden: Int) throws {
+        precondition(layers >= 1 && layers <= 2 && hidden >= 1)
         let blob = try MilWeightBlob(bundle: bundle)
         self.layers = layers
         self.hidden = hidden
 
-        // The embedding is the only tensor whose leading dimension is not
-        // implied by the config, so the vocabulary size is read off it.
         let embeddingShape = try blob.shape("module_prediction_embed_weight_to_fp16")
         guard embeddingShape.count == 2, embeddingShape[1] == hidden else {
             throw MilWeightBlob.LoadError.shapeMismatch(
                 "module_prediction_embed_weight_to_fp16", embeddingShape, [-1, hidden])
         }
-        vocabulary = embeddingShape[0]
-        embedding = try blob.fp32(
+        let vocabSize = embeddingShape[0]
+        vocabulary = vocabSize
+        let embedding = try blob.fp32(
             "module_prediction_embed_weight_to_fp16", shape: embeddingShape)
 
-        // MIL names the two LSTM layers' constants by concatenation order:
-        // layer 0 takes bias 0, weight_ih 1, weight_hh 2; layer 1 takes 3, 4, 5.
-        var gates: [Float16Matrix] = []
-        var biases: [[Float]] = []
-        for (biasIndex, inputIndex, hiddenIndex) in [(0, 1, 2), (3, 4, 5)].prefix(layers) {
-            let inputWeights = try blob.fp16(
-                "concat_\(inputIndex)_to_fp16", shape: [4 * hidden, hidden])
-            let hiddenWeights = try blob.fp16(
-                "concat_\(hiddenIndex)_to_fp16", shape: [4 * hidden, hidden])
-            gates.append(
-                Float16Matrix(
-                    interleavingRowsOf: inputWeights, hiddenWeights, rows: 4 * hidden))
-            biases.append(
-                try blob.fp32("concat_\(biasIndex)_to_fp16", shape: [4 * hidden]))
-        }
-        self.gates = gates
-        self.biases = biases
-    }
+        let gateWidth = 4 * hidden
+        // Layer 0: precompute `embed [V, H] x W_ih0^T [H, 4H] + bias0 [4H]`.
+        let wIh0 = try blob.fp32("concat_1_to_fp16", shape: [gateWidth, hidden])
+        let wHh0 = try blob.fp16("concat_2_to_fp16", shape: [gateWidth, hidden])
+        let bias0 = try blob.fp32("concat_0_to_fp16", shape: [gateWidth])
 
-    /// One `(token, h, c)` step. `hidden` and `cell` are `layers * hidden` long.
-    func step(token: Int, hidden state: [Float], cell: [Float]) -> Step {
-        let size = hidden
-        var input = [Float](repeating: 0, count: 2 * size)
-        var gateValues = [Float](repeating: 0, count: 4 * size)
-        var scratch = [Float](repeating: 0, count: 3 * size)
-        var newHidden = state
-        var newCell = cell
-
-        embedding.withUnsafeBufferPointer { source in
-            input.withUnsafeMutableBufferPointer { destination in
-                destination.baseAddress!.update(
-                    from: source.baseAddress! + token * size, count: size)
-            }
-        }
-
-        for layer in 0..<layers {
-            let offset = layer * size
-            state.withUnsafeBufferPointer { source in
-                input.withUnsafeMutableBufferPointer { vector in
-                    vector.baseAddress!.advanced(by: size).update(
-                        from: source.baseAddress! + offset, count: size)
+        var precomputed = [Float](repeating: 0, count: vocabSize * gateWidth)
+        embedding.withUnsafeBufferPointer { embPtr in
+            wIh0.withUnsafeBufferPointer { wPtr in
+                precomputed.withUnsafeMutableBufferPointer { outPtr in
+                    cblas_sgemm(
+                        CblasRowMajor, CblasNoTrans, CblasTrans,
+                        Int32(vocabSize), Int32(gateWidth), Int32(hidden),
+                        1.0, embPtr.baseAddress!, Int32(hidden),
+                        wPtr.baseAddress!, Int32(hidden),
+                        0.0, outPtr.baseAddress!, Int32(gateWidth)
+                    )
                 }
             }
-            input.withUnsafeBufferPointer { vector in
-                biases[layer].withUnsafeBufferPointer { bias in
-                    gateValues.withUnsafeMutableBufferPointer { out in
-                        gates[layer].multiply(
+        }
+        bias0.withUnsafeBufferPointer { bPtr in
+            precomputed.withUnsafeMutableBufferPointer { outPtr in
+                let base = outPtr.baseAddress!
+                for token in 0..<vocabSize {
+                    let row = base + token * gateWidth
+                    vDSP_vadd(row, 1, bPtr.baseAddress!, 1, row, 1, vDSP_Length(gateWidth))
+                }
+            }
+        }
+        self.layer0TokenBias = precomputed
+        self.layer0Hidden = QuantizedRowMatrix(
+            rows: gateWidth, columns: hidden, values: wHh0)
+
+        var upperGates: [QuantizedRowMatrix] = []
+        var upperBiases: [[Float]] = []
+        let specs = [(0, 1, 2), (3, 4, 5)]
+        for (biasIndex, inputIndex, hiddenIndex) in specs.dropFirst().prefix(max(layers - 1, 0)) {
+            let inputWeights = try blob.fp16(
+                "concat_\(inputIndex)_to_fp16", shape: [gateWidth, hidden])
+            let hiddenWeights = try blob.fp16(
+                "concat_\(hiddenIndex)_to_fp16", shape: [gateWidth, hidden])
+            upperGates.append(
+                QuantizedRowMatrix(
+                    interleavingRowsOf: inputWeights,
+                    hiddenWeights,
+                    rows: gateWidth
+                ))
+            upperBiases.append(
+                try blob.fp32("concat_\(biasIndex)_to_fp16", shape: [gateWidth]))
+        }
+        self.upperGates = upperGates
+        self.upperBiases = upperBiases
+    }
+
+    /// Convenience allocating step used by unit tests.
+    func step(token: Int, hidden state: [Float], cell: [Float]) -> Step {
+        var scratch = Scratch(hidden: hidden)
+        var newHidden = state
+        var newCell = cell
+        var output = [Float](repeating: 0, count: hidden)
+        stepInto(
+            token: token,
+            hiddenIn: state,
+            cellIn: cell,
+            hiddenOut: &newHidden,
+            cellOut: &newCell,
+            output: &output,
+            scratch: &scratch
+        )
+        return Step(output: output, hidden: newHidden, cell: newCell)
+    }
+
+    /// Zero-allocation `(token, h, c)` step writing into caller-owned buffers.
+    func stepInto(
+        token: Int,
+        hiddenIn: [Float],
+        cellIn: [Float],
+        hiddenOut: inout [Float],
+        cellOut: inout [Float],
+        output: inout [Float],
+        scratch: inout Scratch
+    ) {
+        precondition(token >= 0 && token < vocabulary)
+        let size = hidden
+        let gateWidth = 4 * size
+
+        // Copy prior cell state for in-place `c' = f*c + i*g`.
+        cellIn.withUnsafeBufferPointer { src in
+            cellOut.withUnsafeMutableBufferPointer { dst in
+                dst.baseAddress!.update(from: src.baseAddress!, count: layers * size)
+            }
+        }
+
+        // Layer 0: `W_hh[0] · h_0 + precomputed[token]`.
+        hiddenIn.withUnsafeBufferPointer { hPtr in
+            layer0TokenBias.withUnsafeBufferPointer { tokenBias in
+                scratch.gateValues.withUnsafeMutableBufferPointer { outPtr in
+                    let rowBias = tokenBias.baseAddress! + token * gateWidth
+                    // Check if h_0 is all zeros (reset state) to skip W_hh0 matvec completely.
+                    var h0AbsMax: Float = 0
+                    vDSP_maxmgv(hPtr.baseAddress!, 1, &h0AbsMax, vDSP_Length(size))
+                    if h0AbsMax == 0 {
+                        outPtr.baseAddress!.update(from: rowBias, count: gateWidth)
+                        roundToFloat16(outPtr.baseAddress!, count: gateWidth)
+                    } else {
+                        layer0Hidden.multiply(
+                            vector: hPtr.baseAddress!,
+                            bias: rowBias,
+                            into: outPtr.baseAddress!,
+                            chunks: NativeRnntDecoder.concurrency
+                        )
+                    }
+                }
+            }
+        }
+        Self.applyGates(
+            gateValues: &scratch.gateValues,
+            scratch: &scratch.work,
+            size: size,
+            cell: &cellOut,
+            hidden: &hiddenOut,
+            offset: 0
+        )
+
+        // Upper layers (layer 1): `[x = h_{l-1}', h_l]` against interleaved `[W_ih | W_hh]`.
+        for upperIdx in 0..<upperGates.count {
+            let layer = upperIdx + 1
+            let offset = layer * size
+            let prevOffset = (layer - 1) * size
+            hiddenOut.withUnsafeBufferPointer { prevH in
+                hiddenIn.withUnsafeBufferPointer { curH in
+                    scratch.input.withUnsafeMutableBufferPointer { dst in
+                        dst.baseAddress!.update(from: prevH.baseAddress! + prevOffset, count: size)
+                        dst.baseAddress!.advanced(by: size).update(
+                            from: curH.baseAddress! + offset, count: size)
+                    }
+                }
+            }
+            scratch.input.withUnsafeBufferPointer { vector in
+                upperBiases[upperIdx].withUnsafeBufferPointer { bias in
+                    scratch.gateValues.withUnsafeMutableBufferPointer { out in
+                        upperGates[upperIdx].multiply(
                             vector: vector.baseAddress!,
                             bias: bias.baseAddress!,
                             into: out.baseAddress!,
@@ -328,22 +427,21 @@ final class RnntPredictionNetwork {
                 }
             }
             Self.applyGates(
-                gateValues: &gateValues,
-                scratch: &scratch,
+                gateValues: &scratch.gateValues,
+                scratch: &scratch.work,
                 size: size,
-                cell: &newCell,
-                hidden: &newHidden,
+                cell: &cellOut,
+                hidden: &hiddenOut,
                 offset: offset
             )
-            input.withUnsafeMutableBufferPointer { vector in
-                newHidden.withUnsafeBufferPointer { source in
-                    vector.baseAddress!.update(from: source.baseAddress! + offset, count: size)
-                }
-            }
         }
 
-        let output = Array(newHidden[((layers - 1) * size)..<(layers * size)])
-        return Step(output: output, hidden: newHidden, cell: newCell)
+        let lastOffset = (layers - 1) * size
+        hiddenOut.withUnsafeBufferPointer { src in
+            output.withUnsafeMutableBufferPointer { dst in
+                dst.baseAddress!.update(from: src.baseAddress! + lastOffset, count: size)
+            }
+        }
     }
 
     /// `i, f, o = sigmoid(gates)`, `g = tanh(gates)`, then the cell and hidden
@@ -359,8 +457,6 @@ final class RnntPredictionNetwork {
         var count = Int32(3 * size)
         gateValues.withUnsafeMutableBufferPointer { gates in
             scratch.withUnsafeMutableBufferPointer { temporary in
-                // sigmoid(x) = 1 / (1 + exp(-x)), over the input, forget and
-                // output blocks in one vForce call.
                 var negativeOne: Float = -1
                 vDSP_vsmul(gates.baseAddress!, 1, &negativeOne, temporary.baseAddress!, 1,
                     vDSP_Length(3 * size))
@@ -383,7 +479,6 @@ final class RnntPredictionNetwork {
                 hidden.withUnsafeMutableBufferPointer { hiddenState in
                     scratch.withUnsafeMutableBufferPointer { temporary in
                         let target = cellState.baseAddress! + offset
-                        // c' = f * c + i * g
                         vDSP_vmul(forgetGate, 1, target, 1, temporary.baseAddress!, 1,
                             vDSP_Length(size))
                         vDSP_vma(inputGate, 1, cellGate, 1, temporary.baseAddress!, 1, target, 1,
@@ -391,7 +486,6 @@ final class RnntPredictionNetwork {
                         roundToFloat16(target, count: size)
                         var tanhCount = Int32(size)
                         vvtanhf(temporary.baseAddress!, target, &tanhCount)
-                        // h' = o * tanh(c')
                         vDSP_vmul(outputGate, 1, temporary.baseAddress!, 1,
                             hiddenState.baseAddress! + offset, 1, vDSP_Length(size))
                         roundToFloat16(hiddenState.baseAddress! + offset, count: size)
@@ -412,11 +506,6 @@ final class RnntJointNetwork {
         let probability: Float
     }
 
-    /// Encoder projections for one window, `frames` rows of `stride` values.
-    ///
-    /// Owns its storage rather than wrapping an array so a row pointer stays
-    /// valid for the length of the decode, which is what lets the frame loop
-    /// hand one row straight to the joint without copying it.
     final class ProjectedFrames {
         let frames: Int
         let stride: Int
@@ -445,15 +534,11 @@ final class RnntJointNetwork {
     let decoderDimension: Int
     let vocabulary: Int
 
-    /// The encoder projection is the one matrix applied to every frame of a
-    /// window rather than once per step, so it is held as fp32 and run through
-    /// BLAS as a single matrix product instead of a matrix-vector product per
-    /// frame.
     private let encoderWeights: [Float]
     private let encoderBias: [Float]
-    private let decoderProjection: Float16Matrix
+    private let decoderProjection: QuantizedRowMatrix
     private let decoderBias: [Float]
-    private let outputProjection: Float16Matrix
+    private let outputProjection: QuantizedRowMatrix
     private let outputBias: [Float]
 
     init(bundle: URL) throws {
@@ -471,7 +556,7 @@ final class RnntJointNetwork {
         encoderWeights = try blob.fp32(
             "joint_module_enc_weight_to_fp16", shape: [decoderDimension, encoderDimension])
         encoderBias = try blob.fp32("joint_module_enc_bias_to_fp16", shape: [decoderDimension])
-        decoderProjection = Float16Matrix(
+        decoderProjection = QuantizedRowMatrix(
             rows: decoderDimension,
             columns: decoderDimension,
             values: try blob.fp16(
@@ -479,7 +564,7 @@ final class RnntJointNetwork {
                 shape: [decoderDimension, decoderDimension])
         )
         decoderBias = try blob.fp32("joint_module_pred_bias_to_fp16", shape: [decoderDimension])
-        outputProjection = Float16Matrix(
+        outputProjection = QuantizedRowMatrix(
             rows: vocabulary,
             columns: decoderDimension,
             values: try blob.fp16(
@@ -502,21 +587,11 @@ final class RnntJointNetwork {
         }
     }
 
-    /// Project every frame of the window at once.
-    ///
-    /// The compiled joint reprojects the encoder frame on every call, which the
-    /// greedy loop makes once per frame plus once per emitted token. The
-    /// projection depends only on the frame, so the whole window is one matrix
-    /// product here — and a matrix product is where BLAS is at its best, unlike
-    /// the matrix-vector products the rest of the loop is made of.
     func projectEncoder(_ encoded: MLMultiArray, frameRange: Range<Int>) throws -> ProjectedFrames {
         let shape = encoded.shape.map(\.intValue)
         guard shape.count == 3, shape[1] == encoderDimension, encoded.dataType == .float32 else {
             throw ProjectionError.unexpectedEncoderShape(shape)
         }
-        // The caller derives the range from the encoder's own reported length,
-        // so a range past the end means those two disagree — worth an error
-        // rather than reading whatever follows the buffer.
         guard frameRange.lowerBound >= 0, frameRange.upperBound <= shape[2] else {
             throw ProjectionError.frameRangeOutOfBounds(frameRange, shape[2])
         }
@@ -543,15 +618,12 @@ final class RnntJointNetwork {
                 }
             }
         }
-        // The compiled program casts `encoder_step` to fp16 on entry.
         packed.withUnsafeMutableBufferPointer {
             roundToFloat16($0.baseAddress!, count: $0.count)
         }
 
         packed.withUnsafeBufferPointer { input in
             encoderWeights.withUnsafeBufferPointer { weights in
-                // [frames, D] = [frames, E] x [E, D], from [E, frames] and
-                // [D, E] as stored.
                 cblas_sgemm(
                     CblasRowMajor, CblasTrans, CblasTrans,
                     Int32(frames), Int32(decoderDimension), Int32(encoderDimension),
@@ -572,6 +644,11 @@ final class RnntJointNetwork {
 
     func projectDecoder(_ decoderOutput: [Float]) -> [Float] {
         var projected = [Float](repeating: 0, count: decoderDimension)
+        projectDecoderInto(decoderOutput, into: &projected)
+        return projected
+    }
+
+    func projectDecoderInto(_ decoderOutput: [Float], into projected: inout [Float]) {
         decoderOutput.withUnsafeBufferPointer { vector in
             decoderBias.withUnsafeBufferPointer { bias in
                 projected.withUnsafeMutableBufferPointer { output in
@@ -584,107 +661,81 @@ final class RnntJointNetwork {
                 }
             }
         }
-        return projected
     }
 
-    /// `argmax(W · relu(enc + dec) + b)`, plus the softmax probability of the
-    /// winner when it is not blank.
-    ///
-    /// The probability is what FluidAudio records as per-token confidence, and
-    /// the loop discards it on a blank, so it is computed on emission only. The
-    /// compiled model computes it every call because a Core ML program has no
-    /// way to skip an operation.
-    ///
-    /// `bias` is the contextual-biasing hook: a sparse set of log-probability
-    /// boosts added to the logits before the argmax, and removed again before
-    /// the probability, so the confidence a biased emission reports is still
-    /// the model's own. See `ContextBias.swift` for where the numbers come
-    /// from. An empty `bias` — the no-vocabulary default — leaves the
-    /// arithmetic below byte-for-byte what it was.
-    ///
-    /// Adding and subtracting the boost is not exactly invertible in fp32: a
-    /// biased token's logit can come back an ULP from where it started, which
-    /// moves that token's reported confidence in the last bit. The argmax is
-    /// unaffected, since it runs on the biased values by design, and the
-    /// confidence is a diagnostic. Restoring from a saved copy instead would
-    /// cost a 1025-float copy on every joint call to protect a bit nothing
-    /// reads.
+    /// Convenience allocating decision used by unit tests.
     func decide(
         encoderProjection: UnsafePointer<Float>,
         decoderProjection: [Float],
         blankIndex: Int,
         bias: [ContextGraph.BiasEntry] = []
     ) -> Decision {
-        var activated = [Float](repeating: 0, count: decoderDimension)
-        decoderProjection.withUnsafeBufferPointer { decoder in
-            activated.withUnsafeMutableBufferPointer { output in
-                vDSP_vadd(
-                    encoderProjection, 1, decoder.baseAddress!, 1, output.baseAddress!, 1,
-                    vDSP_Length(decoderDimension))
-                roundToFloat16(output.baseAddress!, count: decoderDimension)
-                var zero: Float = 0
-                vDSP_vthres(
-                    output.baseAddress!, 1, &zero, output.baseAddress!, 1,
-                    vDSP_Length(decoderDimension))
-            }
-        }
-
         var logits = [Float](repeating: 0, count: vocabulary)
-        activated.withUnsafeBufferPointer { vector in
-            outputBias.withUnsafeBufferPointer { bias in
-                logits.withUnsafeMutableBufferPointer { output in
-                    outputProjection.multiply(
-                        vector: vector.baseAddress!,
-                        bias: bias.baseAddress!,
-                        into: output.baseAddress!,
-                        chunks: NativeRnntDecoder.jointConcurrency
-                    )
+        var shifted = [Float](repeating: 0, count: vocabulary)
+        let tokens = bias.map { Int32($0.token) }
+        let boosts = bias.map(\.boost)
+        return decideFast(
+            encoderProjection: encoderProjection,
+            decoderProjection: decoderProjection,
+            blankIndex: blankIndex,
+            biasTokens: tokens,
+            biasBoosts: boosts,
+            logits: &logits,
+            shifted: &shifted
+        )
+    }
+
+    func decideFast(
+        encoderProjection: UnsafePointer<Float>,
+        decoderProjection: [Float],
+        blankIndex: Int,
+        biasTokens: [Int32],
+        biasBoosts: [Float],
+        logits: inout [Float],
+        shifted: inout [Float]
+    ) -> Decision {
+        var maxLogit: Float = 0
+        let token = Int(
+            decoderProjection.withUnsafeBufferPointer { decPtr in
+                outputBias.withUnsafeBufferPointer { biasPtr in
+                    logits.withUnsafeMutableBufferPointer { logitPtr in
+                        biasTokens.withUnsafeBufferPointer { tokPtr in
+                            biasBoosts.withUnsafeBufferPointer { boostPtr in
+                                parakeet_rnnt_joint_decide_q8(
+                                    encoderProjection,
+                                    decPtr.baseAddress!,
+                                    outputProjection.rawQ8,
+                                    outputProjection.rawScales,
+                                    biasPtr.baseAddress!,
+                                    logitPtr.baseAddress!,
+                                    vocabulary,
+                                    decoderDimension,
+                                    Int32(blankIndex),
+                                    tokPtr.baseAddress,
+                                    boostPtr.baseAddress,
+                                    biasTokens.count,
+                                    NativeRnntDecoder.jointConcurrency,
+                                    &maxLogit
+                                )
+                            }
+                        }
+                    }
                 }
             }
-        }
-
-        for entry in bias where entry.token >= 0 && entry.token < vocabulary {
-            logits[entry.token] += entry.boost
-        }
-        // First index wins, which is what `ios17.reduce_argmax` does. The
-        // logits are rounded to fp16, so exact ties between two tokens are not
-        // a theoretical case, and vDSP's own tie-breaking is unspecified.
-        var best = -Float.greatestFiniteMagnitude
-        var token = 0
-        logits.withUnsafeBufferPointer { values in
-            let base = values.baseAddress!
-            for index in 0..<vocabulary where base[index] > best {
-                best = base[index]
-                token = index
-            }
-        }
-        for entry in bias where entry.token >= 0 && entry.token < vocabulary {
-            logits[entry.token] -= entry.boost
-        }
+        )
         guard token != blankIndex else { return Decision(token: token, probability: 0) }
 
-        if !bias.isEmpty {
-            // The biased winner need not be the unbiased maximum, and the
-            // softmax below shifts by the maximum for range rather than for its
-            // value.
-            best = -Float.greatestFiniteMagnitude
-            logits.withUnsafeBufferPointer { values in
-                let base = values.baseAddress!
-                for index in 0..<vocabulary where base[index] > best {
-                    best = base[index]
-                }
-            }
-        }
-
-        var shifted = logits
-        var negatedBest = -best
+        var negatedBest = -maxLogit
         var total: Float = 0
-        shifted.withUnsafeMutableBufferPointer { values in
-            vDSP_vsadd(values.baseAddress!, 1, &negatedBest, values.baseAddress!, 1,
-                vDSP_Length(vocabulary))
-            var count = Int32(vocabulary)
-            vvexpf(values.baseAddress!, values.baseAddress!, &count)
-            vDSP_sve(values.baseAddress!, 1, &total, vDSP_Length(vocabulary))
+        logits.withUnsafeBufferPointer { src in
+            shifted.withUnsafeMutableBufferPointer { dst in
+                vDSP_vsadd(
+                    src.baseAddress!, 1, &negatedBest, dst.baseAddress!, 1,
+                    vDSP_Length(vocabulary))
+                var count = Int32(vocabulary)
+                vvexpf(dst.baseAddress!, dst.baseAddress!, &count)
+                vDSP_sve(dst.baseAddress!, 1, &total, vDSP_Length(vocabulary))
+            }
         }
         return Decision(token: token, probability: Float(Float16(shifted[token] / total)))
     }
