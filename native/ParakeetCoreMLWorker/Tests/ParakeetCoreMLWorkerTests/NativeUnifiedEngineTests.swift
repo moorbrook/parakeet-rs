@@ -199,25 +199,25 @@ struct NativeUnifiedEngineTests {
     @Test("Multi-window whole-word merge passes every audit & review counterexample")
     func mergesOverlapAcrossAllAuditAndReviewCases() {
         let pieces: [String] = [
-            "\u{2581}", "\u{2581}the", "\u{2581}quick", "\u{2581}brown", "\u{2581}fox",
-            "\u{2581}Fox", "\u{2581}jumps",
-            "\u{2581}Very", ",", "\u{2581}very", "\u{2581}good", ".", "\u{2581}No", "\u{2581}no",
-            "\u{2581}later", "\u{2581}words", "\u{2581}end",
+            "\u{2581}", "\u{2581}the", "\u{2581}qu", "ick", "\u{2581}bro", "wn",
+            "\u{2581}fo", "x", "\u{2581}F", "ox", "\u{2581}j", "ump", "s",
+            "\u{2581}V", "ery", ",", "\u{2581}v", "\u{2581}go", "od", ".", "\u{2581}No", "\u{2581}no",
+            "\u{2581}la", "ter", "\u{2581}wor", "ds", "\u{2581}end",
             "0", "1", "2", "3", "4", "5", "6", "/", "%", "$",
-            "\u{2581}we", "\u{2581}can", "\u{2581}not", "\u{2581}go", "\u{2581}now",
+            "\u{2581}we", "\u{2581}can", "\u{2581}not", "\u{2581}now",
             "\u{2581}Go", "\u{2581}all", "\u{2581}a", "ll", "\u{2581}yes", "\u{2581}two",
             "\u{2581}off", "\u{2581}w", "alk", "ing", "ed",
             "\u{2581}ar", "ch", "it", "ect", "ure", "\u{2581}dec", "is", "ion",
             "\u{2581}rec", "ord", "\u{2581}Ar", "\u{2581}De", "c", "\u{2581}Re",
             "\u{2581}u", "nder",
-            "\u{2581}for", "\u{2581}For", "\u{2581}wee", "ke", "nd", "\u{2581}I", "\u{2581}will",
-            "\u{2581}verify",
-            "\u{2581}C", "S", "V", "\u{2581}V", "\u{2581}S", "\u{2581}f", "ile",
+            "\u{2581}for", "\u{2581}For", "\u{2581}wee", "ke", "nd", "\u{2581}I", "ill",
+            "er", "if", "y",
+            "\u{2581}C", "S", "V", "\u{2581}S", "\u{2581}f", "ile",
             "\u{2581}in", "cl", "us", "\u{2581}to", "\u{2581}ret", "urn", "\u{2581}t",
-            "\u{2581}inv", "ited", "\u{2581}Eng", "lish", "\u{2581}su", "pp", "er",
+            "\u{2581}inv", "ited", "\u{2581}Eng", "lish", "\u{2581}su", "pp",
             "\u{2581}dis", "ount", "pe", "at", "\u{2581}P", "le", "ase", "\u{2581}So",
-            "\u{2581}do", "\u{2581}per", "ent", "il", "es", "m", "\u{2581}m", "ill", "im", "et", "ers",
-            "\u{2581}and", "et", "e", "a",
+            "\u{2581}do", "\u{2581}per", "ent", "il", "es", "m", "\u{2581}m", "im", "et", "ers",
+            "\u{2581}and", "e", "a",
         ]
         var vocab: [Int: String] = [:]
         var idOf: [String: Int] = [:]
@@ -274,8 +274,14 @@ struct NativeUnifiedEngineTests {
         // Standard overlap + case-variant matching (custom window bounds [100, 125))
         #expect(
             mergeAndRender(
-                [("\u{2581}the", 100), ("\u{2581}quick", 105), ("\u{2581}brown", 110), ("\u{2581}fox", 115)],
-                [("\u{2581}quick", 106), ("\u{2581}brown", 111), ("\u{2581}Fox", 116), ("\u{2581}jumps", 122)],
+                [
+                    ("\u{2581}the", 100), ("\u{2581}qu", 105), ("ick", 105),
+                    ("\u{2581}bro", 110), ("wn", 110), ("\u{2581}fo", 115), ("x", 115),
+                ],
+                [
+                    ("\u{2581}qu", 106), ("ick", 106), ("\u{2581}bro", 111), ("wn", 111),
+                    ("\u{2581}F", 116), ("ox", 116), ("\u{2581}j", 122), ("ump", 122), ("s", 122),
+                ],
                 overlapStartFrame: 100,
                 overlapEndFrame: 125
             ) == "the quick brown fox jumps"
@@ -285,11 +291,15 @@ struct NativeUnifiedEngineTests {
         #expect(
             mergeAndRender(
                 [
-                    ("\u{2581}Very", 2), (",", 3), ("\u{2581}very", 5), ("\u{2581}good", 8),
-                    (".", 9), ("\u{2581}No", 12), (",", 13), ("\u{2581}no", 15),
-                    ("\u{2581}later", 170), ("\u{2581}words", 175),
+                    ("\u{2581}V", 2), ("ery", 2), (",", 3), ("\u{2581}v", 5), ("ery", 5),
+                    ("\u{2581}go", 8), ("od", 8), (".", 9),
+                    ("\u{2581}No", 12), (",", 13), ("\u{2581}no", 15),
+                    ("\u{2581}la", 170), ("ter", 170), ("\u{2581}wor", 175), ("ds", 175),
                 ],
-                [("\u{2581}later", 170), ("\u{2581}words", 175), ("\u{2581}end", 185)]
+                [
+                    ("\u{2581}la", 170), ("ter", 170), ("\u{2581}wor", 175), ("ds", 175),
+                    ("\u{2581}end", 185),
+                ]
             ) == "Very, very good. No, no later words end"
         )
 
@@ -389,6 +399,69 @@ struct NativeUnifiedEngineTests {
                 [("\u{2581}So", 169), ("\u{2581}do", 171), ("\u{2581}not", 172)]
             ) == "No, no, do not"
         )
+
+        // Astra final A (H8 regression): proximity to cut edge MUST NEVER delete unrelated words/negations
+        #expect(
+            mergeAndRender(
+                [("\u{2581}we", 170), ("\u{2581}can", 180), ("\u{2581}not", 186)],
+                [("\u{2581}we", 170), ("\u{2581}can", 180), ("\u{2581}go", 187)]
+            ) == "we can not go"
+        )
+        #expect(
+            mergeAndRender(
+                [("\u{2581}not", 186)],
+                [("\u{2581}go", 187)]
+            ) == "not go"
+        )
+        #expect(
+            mergeAndRender(
+                [("\u{2581}we", 170), ("\u{2581}can", 185), ("\u{2581}not", 186)],
+                [("\u{2581}we", 170), ("\u{2581}go", 187)]
+            ) == "we can not go"
+        )
+        #expect(
+            mergeAndRender(
+                [("\u{2581}we", 158), ("\u{2581}go", 177), ("\u{2581}now", 182)],
+                [("\u{2581}not", 169), ("\u{2581}go", 177), ("\u{2581}now", 182)]
+            ) == "we not go now"
+        )
+
+        // Astra final B (H9 regression): 20s +39 cut-crossing `for` dedupes; `No,` + `no` at delta 2 preserved
+        #expect(
+            mergeAndRender(
+                [
+                    ("\u{2581}C", 174), ("S", 176), ("V", 179),
+                    ("\u{2581}f", 182), ("ile", 183), ("\u{2581}for", 186),
+                ],
+                [
+                    ("\u{2581}C", 175), ("S", 177), ("V", 179),
+                    ("\u{2581}f", 183), ("ile", 184), ("\u{2581}for", 189),
+                    ("\u{2581}in", 190), ("cl", 191), ("us", 191), ("ion", 191),
+                ]
+            ) == "CSV file for inclusion"
+        )
+        #expect(
+            mergeAndRender(
+                [("\u{2581}we", 164), ("\u{2581}No", 179), (",", 180)],
+                [("\u{2581}we", 164), ("\u{2581}no", 181), ("\u{2581}go", 190)]
+            ) == "we No, no go"
+        )
+
+        // Astra final C (H10 residual): standalone punctuation group NEVER erases a spoken negation
+        #expect(
+            mergeAndRender(
+                [("\u{2581}we", 164), ("\u{2581}not", 181), ("\u{2581}go", 184)],
+                [("\u{2581}we", 164), ("\u{2581}", 181), (".", 181), ("\u{2581}go", 184)]
+            ) == "we not go"
+        )
+
+        // Astra final L (M9 regression): adopted punct updates word metadata so leading `.` does not double
+        let doublePunctRes = mergeAndInspect(
+            [("\u{2581}we", 169), ("\u{2581}can", 171)],
+            [(".", 172), ("\u{2581}can", 172), (",", 173), ("\u{2581}go", 181)]
+        )
+        #expect(doublePunctRes.text == "we can, go")
+        #expect(doublePunctRes.frames == [169, 171, 173, 181])
 
         // H9: distant repeats & intervening words survive with strictly nondecreasing frames
         #expect(
@@ -563,12 +636,14 @@ struct NativeUnifiedEngineTests {
                 [
                     ("\u{2581}for", 166), ("\u{2581}the", 167),
                     ("\u{2581}wee", 168), ("ke", 168), ("nd", 169), (".", 178),
-                    ("\u{2581}I", 180), ("\u{2581}will", 181), ("\u{2581}verify", 183),
+                    ("\u{2581}I", 180), ("\u{2581}w", 181), ("ill", 181),
+                    ("\u{2581}v", 183), ("er", 183), ("if", 183), ("y", 183),
                 ],
                 [
                     ("\u{2581}For", 169), ("\u{2581}the", 170),
                     ("\u{2581}wee", 171), ("ke", 171), ("nd", 171), (",", 179),
-                    ("\u{2581}I", 181), ("\u{2581}will", 182), ("\u{2581}verify", 183),
+                    ("\u{2581}I", 181), ("\u{2581}w", 182), ("ill", 182),
+                    ("\u{2581}v", 183), ("er", 183), ("if", 184), ("y", 184),
                 ]
             ) == "for the weekend. I will verify"
         )

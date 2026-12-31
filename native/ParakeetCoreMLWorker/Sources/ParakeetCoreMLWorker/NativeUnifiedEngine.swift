@@ -339,15 +339,50 @@ final class NativeUnifiedEngine {
     /// `.` emission never makes a word collide with an adjacent spoken word.
     private struct StreamWord {
         var tokens: [TokenEmission]
-        let text: String
-        let core: String
+        var text: String
+        var core: String
         let startsExplicitly: Bool
-        let isPunctOnly: Bool
-        let isClosingPunctOnly: Bool
+        var isPunctOnly: Bool
+        var isClosingPunctOnly: Bool
         let startFrame: Int
-        let endFrame: Int          // half-open [startFrame, endFrame) including punct
+        var endFrame: Int          // half-open [startFrame, endFrame) including punct
         let lexicalStartFrame: Int
         let lexicalEndFrame: Int   // half-open [lexicalStartFrame, lexicalEndFrame)
+
+        mutating func refreshMetadata(vocabulary: [Int: String]) {
+            if !vocabulary.isEmpty {
+                var s = ""
+                for tok in tokens {
+                    var p = vocabulary[tok.token] ?? ""
+                    if p.hasPrefix("\u{2581}") || p.hasPrefix(" ") {
+                        p.removeFirst()
+                    }
+                    s += p
+                }
+                text = s
+                core = NativeUnifiedEngine.normalizeWordCore(s)
+                isPunctOnly = core.isEmpty
+                isClosingPunctOnly = NativeUnifiedEngine.isPureTrueClosingPunct(s)
+            }
+            endFrame = (tokens.map(\.frame).max() ?? startFrame) + 1
+        }
+
+        mutating func appendPunctTokens(_ extra: [TokenEmission], vocabulary: [Int: String]) {
+            guard !extra.isEmpty else { return }
+            tokens.append(contentsOf: extra)
+            refreshMetadata(vocabulary: vocabulary)
+        }
+
+        mutating func replaceTrailingPunctTokens(
+            dropCount: Int,
+            with extra: [TokenEmission],
+            vocabulary: [Int: String]
+        ) {
+            guard dropCount > 0, dropCount < tokens.count, !extra.isEmpty else { return }
+            tokens.removeLast(dropCount)
+            tokens.append(contentsOf: extra)
+            refreshMetadata(vocabulary: vocabulary)
+        }
     }
 
     private struct IndexedWord {
@@ -498,7 +533,8 @@ final class NativeUnifiedEngine {
     /// (`w.lexicalStartFrame <= punct.startFrame <= w.lexicalEndFrame + 2`).
     private static func attachLeadingPunctIfValid(
         _ punct: StreamWord?,
-        into words: inout [MergedWord]
+        into words: inout [MergedWord],
+        vocabulary: [Int: String]
     ) {
         guard let punct else { return }
         let rightIdx = words.firstIndex { !$0.fromLeft && $0.fromRight } ?? words.count
@@ -512,7 +548,7 @@ final class NativeUnifiedEngine {
         else {
             return
         }
-        words[targetIdx].word.tokens.append(contentsOf: punct.tokens)
+        words[targetIdx].word.appendPunctTokens(punct.tokens, vocabulary: vocabulary)
     }
 
     private static func groupTokensIntoWords(
@@ -638,7 +674,7 @@ final class NativeUnifiedEngine {
 
         if rightWords.isEmpty {
             var merged = leftWords.map { MergedWord(word: $0, fromLeft: true, fromRight: false) }
-            attachLeadingPunctIfValid(leadingRightPunct, into: &merged)
+            attachLeadingPunctIfValid(leadingRightPunct, into: &merged, vocabulary: vocabulary)
             return merged.flatMap { $0.word.tokens }
         }
 
@@ -666,7 +702,7 @@ final class NativeUnifiedEngine {
         if leftEmittedEnd < rightEmittedStart {
             var merged = leftWords.map { MergedWord(word: $0, fromLeft: true, fromRight: false) }
                 + rightWords.map { MergedWord(word: $0, fromLeft: false, fromRight: true) }
-            attachLeadingPunctIfValid(leadingRightPunct, into: &merged)
+            attachLeadingPunctIfValid(leadingRightPunct, into: &merged, vocabulary: vocabulary)
             return merged.flatMap { $0.word.tokens }
         }
 
@@ -735,7 +771,7 @@ final class NativeUnifiedEngine {
 
         // Attach leading right closing punctuation in EVERY branch (including
         // overlap/anchored paths), bounded to adjacent bare words.
-        attachLeadingPunctIfValid(leadingRightPunct, into: &mergedWords)
+        attachLeadingPunctIfValid(leadingRightPunct, into: &mergedWords, vocabulary: vocabulary)
 
         // Drop redundant standalone marked closing punctuation immediately
         // following an already-punctuated word (`can. , go` -> `can. go`).
@@ -814,42 +850,82 @@ final class NativeUnifiedEngine {
         return kept
     }
 
-    /// Drop a clipped trailing word on `leftSpan` right at `left`'s truncation
-    /// cut (`lexicalEndFrame >= overlapEndFrame - 2`) when `rightSpan` starts
-    /// immediately across that cut (`<= 2` frames later) with the complete word
-    /// (prefix containment or same cut-edge boundary).
+    /// Drop at most ONE clipped or cut-crossing trailing word on `leftSpan`
+    /// right at `left`'s truncation cut (`lexicalEndFrame >= overlapEndFrame - 2`)
+    /// ONLY when `rightSpan.first` supplies explicit lexical evidence for the
+    /// same spoken word right across the cut (`<= 3` frames later):
+    /// - strict prefix containment (`dec` < `decision`, `1` < `10%`, `3` < `3.5`,
+    ///   `2/` < `2/6`, `supp` < `supper`, `Ple` < `Please`), OR
+    /// - exact same lexical core crossing `overlapEndFrame` (`for@186` == `for@189`).
+    /// Never removes an unrelated word based on cut proximity alone.
     private static func trimClippedEdgeFragment(
         leftSpan: inout [StreamWord],
         rightSpan: inout [StreamWord],
         overlapEndFrame: Int
     ) {
-        while let lw = leftSpan.last, let rw = rightSpan.first {
-            let nearLeftCut = lw.lexicalEndFrame >= overlapEndFrame - 2
-            let adjacentAcrossCut = rw.lexicalStartFrame <= lw.lexicalEndFrame + 2
-                && rw.lexicalStartFrame >= lw.lexicalStartFrame
-            if nearLeftCut && adjacentAcrossCut
-                && (isClippedPrefixFragment(lw, of: rw)
-                    || (lw.lexicalStartFrame >= overlapEndFrame - 2 && rw.lexicalStartFrame <= overlapEndFrame + 1))
-            {
-                leftSpan.removeLast()
-            } else {
-                break
-            }
+        guard let lw = leftSpan.last, let rw = rightSpan.first else { return }
+        let nearLeftCut = lw.lexicalEndFrame >= overlapEndFrame - 2
+        let adjacentAcrossCut = rw.lexicalStartFrame >= lw.lexicalStartFrame
+            && rw.lexicalStartFrame <= lw.lexicalEndFrame + 3
+        guard nearLeftCut && adjacentAcrossCut else { return }
+
+        let sameWordAcrossCut = !lw.isPunctOnly
+            && !rw.isPunctOnly
+            && lw.core == rw.core
+            && rw.lexicalStartFrame >= overlapEndFrame
+        if isClippedPrefixFragment(lw, of: rw) || sameWordAcrossCut {
+            leftSpan.removeLast()
         }
     }
 
+    /// True if a cold-start `right` prefix word is a lexically related cut-in
+    /// re-reading of an existing `left` overlap word (exact core, suffix/prefix
+    /// fragment like `CSV`->`V`/`SV`, `into`->`to`, `return`->`turn`,
+    /// `item`->`items`, `%`->`percent`, `mm`->`millimeters`, or overlapping
+    /// subword hallucination like `repeat,`->`Pete,`).
+    private static func isLexicalCutInArtifact(left lw: StreamWord, right rw: StreamWord) -> Bool {
+        guard !lw.isPunctOnly, !rw.isPunctOnly else { return false }
+        if lw.core == rw.core { return true }
+        if lw.core.hasSuffix(rw.core) || lw.core.hasPrefix(rw.core) || rw.core.hasPrefix(lw.core) {
+            return true
+        }
+        if lw.text.contains("%") && rw.core == "percent" { return true }
+        if lw.core == "mm" && rw.core.hasPrefix("millimeter") { return true }
+        if lw.core.count >= 4 && rw.core.count >= 3
+            && lw.core.contains(String(rw.core.prefix(2)))
+            && rw.lexicalStartFrame <= lw.endFrame + 1
+        {
+            return true
+        }
+        return false
+    }
+
     /// Drop cold-start cut-in hallucinations at the start of `rightPrefix`
-    /// (`lexicalStartFrame <= overlapStartFrame + 8`) when `leftPrefix` has
-    /// full uninterrupted context covering the start of the overlap window.
+    /// (`lexicalStartFrame <= overlapStartFrame + 8`) ONLY when `leftPrefix`
+    /// actually decoded speech inside the overlap right ahead of it AND `rw`
+    /// either is lexically related to that left overlap word or directly
+    /// collides with `left`'s first anchored word (never deleting a disjoint
+    /// spoken word like `not@169` in an empty gap after `we@158`).
     private static func trimRightCutInArtifacts(
         leftPrefix: [StreamWord],
+        firstLeftAnchor: StreamWord,
         rightPrefix: inout [StreamWord],
         overlapStartFrame: Int
     ) {
         guard !leftPrefix.isEmpty, !rightPrefix.isEmpty else { return }
         let cutInHorizon = overlapStartFrame + 8
         while let rw = rightPrefix.first, rw.lexicalStartFrame <= cutInHorizon {
-            rightPrefix.removeFirst()
+            let backedByLeftOverlap = leftPrefix.contains { lw in
+                lw.lexicalEndFrame > overlapStartFrame
+                    && rw.lexicalStartFrame <= lw.lexicalEndFrame + 5
+                    && (isLexicalCutInArtifact(left: lw, right: rw)
+                        || rw.lexicalStartFrame <= firstLeftAnchor.lexicalStartFrame)
+            }
+            if backedByLeftOverlap {
+                rightPrefix.removeFirst()
+            } else {
+                break
+            }
         }
     }
 
@@ -1037,15 +1113,25 @@ final class NativeUnifiedEngine {
                     if !grew { break }
                 }
 
-                // Compare margins against the TRUE shared audio cut edges
-                // `[overlapStartFrame, overlapEndFrame)` using lexical bounds.
-                let leftMargin2 =
-                    2 * overlapEndFrame
-                    - (clusterL.first!.lexicalStartFrame + clusterL.last!.lexicalEndFrame)
-                let rightMargin2 =
-                    (clusterR.first!.lexicalStartFrame + clusterR.last!.lexicalEndFrame)
-                    - 2 * overlapStartFrame
-                if rightMargin2 > leftMargin2 {
+                // Spoken words ALWAYS beat standalone punctuation-only groups
+                // so orphaned `.` / `,` can never erase a spoken negation.
+                let leftHasLexical = clusterL.contains { !$0.isPunctOnly }
+                let rightHasLexical = clusterR.contains { !$0.isPunctOnly }
+                let chooseRight: Bool
+                if leftHasLexical != rightHasLexical {
+                    chooseRight = rightHasLexical
+                } else {
+                    // Compare margins against the TRUE shared audio cut edges
+                    // `[overlapStartFrame, overlapEndFrame)` using lexical bounds.
+                    let leftMargin2 =
+                        2 * overlapEndFrame
+                        - (clusterL.first!.lexicalStartFrame + clusterL.last!.lexicalEndFrame)
+                    let rightMargin2 =
+                        (clusterR.first!.lexicalStartFrame + clusterR.last!.lexicalEndFrame)
+                        - 2 * overlapStartFrame
+                    chooseRight = rightMargin2 > leftMargin2
+                }
+                if chooseRight {
                     for w in clusterR {
                         result.append(MergedWord(word: w, fromLeft: false, fromRight: true))
                     }
@@ -1089,6 +1175,7 @@ final class NativeUnifiedEngine {
             var rightPrefix = Array(rightWords[..<firstRight])
             trimRightCutInArtifacts(
                 leftPrefix: leftPrefix,
+                firstLeftAnchor: leftWords[firstLeft],
                 rightPrefix: &rightPrefix,
                 overlapStartFrame: overlapStartFrame
             )
@@ -1123,7 +1210,7 @@ final class NativeUnifiedEngine {
             {
                 let punctToks = trailingPunctTokens(of: rightWord, vocabulary: vocabulary)
                 if !punctToks.isEmpty {
-                    anchorWord.tokens.append(contentsOf: punctToks)
+                    anchorWord.appendPunctTokens(punctToks, vocabulary: vocabulary)
                 }
             } else if isLastLeftWord
                 && anchorWord.text.hasSuffix(".")
@@ -1135,10 +1222,11 @@ final class NativeUnifiedEngine {
                 // while right replaced it with non-terminal punctuation (e.g. `,`).
                 let leftPunctCount = trailingPunctTokens(of: anchorWord, vocabulary: vocabulary).count
                 let rightPunctToks = trailingPunctTokens(of: rightWord, vocabulary: vocabulary)
-                if leftPunctCount > 0 && leftPunctCount < anchorWord.tokens.count && !rightPunctToks.isEmpty {
-                    anchorWord.tokens.removeLast(leftPunctCount)
-                    anchorWord.tokens.append(contentsOf: rightPunctToks)
-                }
+                anchorWord.replaceTrailingPunctTokens(
+                    dropCount: leftPunctCount,
+                    with: rightPunctToks,
+                    vocabulary: vocabulary
+                )
             }
             result.append(MergedWord(word: anchorWord, fromLeft: true, fromRight: true))
 
@@ -1182,9 +1270,8 @@ final class NativeUnifiedEngine {
     /// exclusively from `left` (`!prev.fromRight`), `curr` came exclusively
     /// from `right` (`!curr.fromLeft`), BOTH sit strictly inside the shared
     /// audio window `[overlapStartFrame, overlapEndFrame)`, their lexical
-    /// starts are within `<= 2` frames, and their punctuation-stripped texts
-    /// differ ONLY in casing (never collapsing punctuation differences like
-    /// `"no,"` vs `"no"` or distant repeats).
+    /// starts are within `<= 1` frame, neither carries trailing punctuation
+    /// (preserving `"No,"` vs `"no"`), and their texts differ ONLY in casing.
     private static func collapseUnmatchedSeamCaseDuplicate(
         _ words: [MergedWord],
         overlapStartFrame: Int,
@@ -1202,16 +1289,15 @@ final class NativeUnifiedEngine {
                 curr.word.lexicalStartFrame < overlapEndFrame,
                 prev.word.core == curr.word.core,
                 curr.word.core.first?.isLetter == true,
-                !(prev.word.text.last.map({ ".?!:".contains($0) }) ?? false),
-                abs(curr.word.lexicalStartFrame - prev.word.lexicalStartFrame) <= 2
+                !hasTrailingSentencePunct(prev.word.text),
+                !hasTrailingSentencePunct(curr.word.text),
+                abs(curr.word.lexicalStartFrame - prev.word.lexicalStartFrame) <= 1
             {
-                let prevStripped = trimOuterSentencePunct(prev.word.text)
-                let currStripped = trimOuterSentencePunct(curr.word.text)
-                if prevStripped != currStripped
-                    && prevStripped.lowercased() == currStripped.lowercased()
+                if prev.word.text != curr.word.text
+                    && prev.word.text.lowercased() == curr.word.text.lowercased()
                 {
-                    let currIsLower = currStripped == curr.word.core
-                    let prevIsLower = prevStripped == prev.word.core
+                    let currIsLower = curr.word.text == curr.word.core
+                    let prevIsLower = prev.word.text == prev.word.core
                     if currIsLower && !prevIsLower {
                         out[out.count - 1] = curr
                     }

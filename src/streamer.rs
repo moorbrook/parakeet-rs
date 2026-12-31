@@ -13,7 +13,7 @@ use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use anyhow::{anyhow, bail, Context, Result};
+use anyhow::{anyhow, Context, Result};
 use parking_lot::{Condvar, Mutex};
 
 use crate::asr::Asr;
@@ -548,9 +548,16 @@ pub fn decode_hold_windowed(
     samples: &[f32],
     config: HoldWindowConfig,
 ) -> Result<String> {
+    if !config.enabled {
+        log::debug!("offline hold windowing off by configuration; using single-pass ASR");
+        return asr.recognize(samples, SAMPLE_RATE);
+    }
     config.validate().map_err(|reason| anyhow!(reason))?;
     if !asr.reports_token_spans() {
-        bail!("this recognizer reports no word boundaries, so windows cannot be joined");
+        log::info!(
+            "offline hold windowing off: recognizer reports no word boundaries; using single-pass ASR"
+        );
+        return asr.recognize(samples, SAMPLE_RATE);
     }
     let mut vad = match Vad::load_candidate(vad_model) {
         Ok(vad) => vad,
@@ -1772,6 +1779,7 @@ impl Session {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use anyhow::bail;
     use crate::asr::{AsrBackend, AsrBackendMetadata, Decoded};
     use crate::windows::TokenSpan;
     use std::collections::VecDeque;
@@ -1962,6 +1970,9 @@ mod tests {
                 Ok((false, false)),
                 Ok((true, true)),
             ]);
+            let frozen_before_focus = Arc::new(AtomicBool::new(false));
+            let frozen_for_cb = Arc::clone(&frozen);
+            let seen_for_cb = Arc::clone(&frozen_before_focus);
             let outcome = run_vad_core(
                 MemCapture {
                     samples: all_audio,
@@ -1977,9 +1988,15 @@ mod tests {
                 &slot,
                 PhaseTimer::start(PhaseTimerMode::Bench, "t1".into()),
                 || false,
-                || None,
+                move || {
+                    seen_for_cb.store(frozen_for_cb.load(Ordering::Acquire), Ordering::Release);
+                    None
+                },
             );
-            assert!(frozen.load(Ordering::Acquire), "endpoint must freeze capture before AX");
+            assert!(
+                frozen_before_focus.load(Ordering::Acquire),
+                "endpoint must freeze capture BEFORE invoking AX focus capture"
+            );
             match outcome {
                 Outcome::Speech {
                     samples,
@@ -2318,5 +2335,69 @@ mod tests {
                 .expect("window error must fall back to full ASR matching live Hold");
         assert_eq!(text, format!("frames={}", 192_000 / WINDOW_SAMPLES as usize));
         assert_eq!(*calls.lock(), vec![192_000]);
+    }
+
+    #[test]
+    fn offline_hold_matches_live_eligibility_for_disabled_and_spanless_backends() {
+        struct SpanlessAsr {
+            meta: AsrBackendMetadata,
+            calls: Arc<Mutex<Vec<usize>>>,
+        }
+        impl AsrBackend for SpanlessAsr {
+            fn metadata(&self) -> &AsrBackendMetadata {
+                &self.meta
+            }
+            fn transcribe(&self, samples: &[f32], _sample_rate: u32) -> Result<Decoded> {
+                self.calls.lock().push(samples.len());
+                Ok(Decoded {
+                    text: "single-pass".into(),
+                    audio_seconds: samples.len() as f32 / SAMPLE_RATE as f32,
+                    decode_seconds: 0.001,
+                })
+            }
+        }
+
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let span_asr = RecordingAsr::build(Arc::clone(&calls), false);
+        let samples = vec![0.1_f32; 16_000];
+
+        // 1. Disabled config falls back to single-pass ASR (never errors on VAD path).
+        let disabled = HoldWindowConfig {
+            enabled: false,
+            min_seconds: 0.0,
+            max_seconds: 0.0,
+        };
+        let text = decode_hold_windowed(&span_asr, Path::new("/nonexistent/vad"), &samples, disabled)
+            .expect("disabled config must fall back to single-pass ASR");
+        assert_eq!(text, format!("frames={}", 16_000 / WINDOW_SAMPLES as usize));
+
+        // 2. Enabled invalid config remains an explicit error.
+        let invalid = HoldWindowConfig {
+            enabled: true,
+            min_seconds: 12.0,
+            max_seconds: 6.0,
+        };
+        assert!(decode_hold_windowed(&span_asr, Path::new("/nonexistent/vad"), &samples, invalid).is_err());
+
+        // 3. Backend without token spans falls back cleanly to single-pass ASR.
+        let spanless_calls = Arc::new(Mutex::new(Vec::new()));
+        let spanless_asr = Asr::from_backend(Arc::new(SpanlessAsr {
+            meta: AsrBackendMetadata {
+                backend: "test".into(),
+                model: "test".into(),
+                quantization: "none".into(),
+                execution_provider: "cpu".into(),
+            },
+            calls: Arc::clone(&spanless_calls),
+        }));
+        let text = decode_hold_windowed(
+            &spanless_asr,
+            Path::new("/nonexistent/vad"),
+            &samples,
+            HoldWindowConfig::default(),
+        )
+        .expect("spanless backend must fall back to single-pass ASR matching live Hold");
+        assert_eq!(text, "single-pass");
+        assert_eq!(*spanless_calls.lock(), vec![16_000]);
     }
 }
