@@ -44,11 +44,23 @@ struct EncoderBuckets {
         return buckets.first { $0.seconds == seconds }?.manager
     }
 
-    /// The narrowest window in `windows` that holds `sampleCount` samples at
-    /// 16 kHz, or `nil` when none does. Split out from `manager(forSampleCount:)`
-    /// so the routing rule can be tested without loading 569 MB of weights.
+    /// Single-window capacity of an offline encoder in 16 kHz samples.
+    /// `UnifiedAsrManager` decodes whole 80 ms encoder frames (`frameSamples`
+    /// = 1,280 samples), so an odd-second window such as 5 s holds 79,360
+    /// samples in one pass and spills 79,361..80,000 into a second window.
+    static func windowCapacitySamples(
+        forWindowSeconds seconds: Int,
+        config: UnifiedConfig = UnifiedConfig()
+    ) -> Int {
+        (seconds * config.sampleRate / config.frameSamples) * config.frameSamples
+    }
+
+    /// The narrowest window in `windows` that holds `sampleCount` samples in
+    /// one encoder pass, or `nil` when none does. Split out from
+    /// `manager(forSampleCount:)` so the routing rule can be tested without
+    /// loading 569 MB of weights.
     static func select(from windows: [Int], sampleCount: Int) -> Int? {
-        windows.sorted().first { sampleCount <= $0 * 16_000 }
+        windows.sorted().first { sampleCount <= windowCapacitySamples(forWindowSeconds: $0) }
     }
 
     /// Every bucket window, in seconds, whose encoder bundle is present in
@@ -89,7 +101,7 @@ struct EncoderBuckets {
             loaded.append(
                 Bucket(
                     seconds: seconds,
-                    sampleCount: seconds * 16_000,
+                    sampleCount: Self.windowCapacitySamples(forWindowSeconds: seconds),
                     manager: manager
                 ))
         }

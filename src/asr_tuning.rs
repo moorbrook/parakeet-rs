@@ -720,8 +720,9 @@ pub fn release_workload_seconds() -> Vec<f32> {
 }
 
 /// Samples per encoder frame (80 ms). An encoder window decodes only whole
-/// frames, so the 5 s bucket holds 79,360 samples although it is routed
-/// anything up to 80,000, and runs twice for the gap between (kata qgwm).
+/// frames, so the 5 s bucket holds 79,360 samples per pass and both
+/// `EncoderBuckets.select` and [`routed_window`] route on frame-rounded
+/// capacity.
 pub const ENCODER_FRAME_SAMPLES: u64 = 1_280;
 
 /// Window of the stock encoder, which takes every audio no bucket holds.
@@ -947,22 +948,28 @@ pub fn hold_split(utterance_samples: u64, hold_window_seconds: f32) -> (u64, Opt
     (tail, last_window)
 }
 
+/// Single-window capacity of the `window` s encoder in 16 kHz samples: whole
+/// 80 ms encoder frames only (79,360 for 5 s, 128,000 for 8 s).
+pub fn encoder_window_capacity_samples(window: u32) -> u64 {
+    u64::from(window) * u64::from(SAMPLE_RATE) / ENCODER_FRAME_SAMPLES * ENCODER_FRAME_SAMPLES
+}
+
 /// The encoder window that takes `samples`: the narrowest bucket that holds
-/// them, else the stock encoder. The worker's `EncoderBuckets.select` rule.
+/// them in one encoder pass, else the stock encoder. Matches the worker's
+/// `EncoderBuckets.select` rule.
 pub fn routed_window(samples: u64, buckets: &[u32]) -> u32 {
     let mut sorted = buckets.to_vec();
     sorted.sort_unstable();
     sorted
         .into_iter()
-        .find(|window| samples <= u64::from(*window) * u64::from(SAMPLE_RATE))
+        .find(|window| samples <= encoder_window_capacity_samples(*window))
         .unwrap_or(STOCK_ENCODER_WINDOW_SECONDS)
 }
 
 /// Encoder runs `samples` costs on the `window` s encoder: one per whole-frame
 /// capacity it fills.
 pub fn encoder_passes(samples: u64, window: u32) -> u64 {
-    let capacity =
-        u64::from(window) * u64::from(SAMPLE_RATE) / ENCODER_FRAME_SAMPLES * ENCODER_FRAME_SAMPLES;
+    let capacity = encoder_window_capacity_samples(window);
     samples.div_ceil(capacity).max(1)
 }
 
@@ -1498,8 +1505,12 @@ pub(crate) mod tests {
         // tail starts 1.5 s before it, at 72,256.
         assert_eq!(tail_samples(130_048, 6.0), 57_792);
         assert_eq!(tail_samples(78_672, 6.0), 78_672);
-        assert_eq!(routed_window(80_000, &[8, 2, 5]), 5);
-        assert_eq!(routed_window(80_001, &[2, 5, 8]), 8);
+        assert_eq!(routed_window(79_360, &[8, 2, 5]), 5);
+        assert_eq!(routed_window(79_361, &[2, 5, 8]), 8);
+        assert_eq!(routed_window(80_000, &[8, 2, 5]), 8);
+        assert_eq!(routed_window(80_000, &[5]), 15);
+        assert_eq!(routed_window(128_000, &[2, 5, 8]), 8);
+        assert_eq!(routed_window(128_001, &[2, 5, 8]), 15);
         assert_eq!(routed_window(14_000, &[]), 15);
         assert_eq!(encoder_passes(79_360, 5), 1);
         assert_eq!(encoder_passes(79_361, 5), 2);
@@ -1513,9 +1524,10 @@ pub(crate) mod tests {
     #[test]
     fn a_budget_that_fits_one_bucket_takes_the_largest_measured_saving() {
         // About 588 MB each, so a 600 MB budget holds exactly one. At 6 s the
-        // 5 s bucket saves 16 ms on 60 of the 79 workload tails and 6 ms on 3
-        // in its frame-rounding gap (12.4 ms mean); 8 s takes all 79 but saves
-        // only 6, and 2 s saves 20 on the 15 tails of 2 s or less (3.8 ms).
+        // 5 s bucket saves 16 ms on 60 of the 79 workload tails (12.2 ms mean),
+        // while tails past its 79,360-sample frame-rounded capacity fall
+        // through to 15 s; 8 s takes all 79 but saves only 6, and 2 s saves 20
+        // on the 15 tails of 2 s or less (3.8 ms).
         let mut evidence = window_evidence(600_000_000);
         gate_everything(&mut evidence, |_, hold| {
             if hold == 6.0 {
