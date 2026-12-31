@@ -18,6 +18,7 @@
 use std::cell::{Cell, RefCell};
 use std::ptr::{self, NonNull};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 use block2::RcBlock;
 use core_graphics::event::KeyCode;
@@ -33,6 +34,7 @@ use objc2_app_kit::{
 use objc2_foundation::{
     MainThreadMarker, NSNotification, NSObject, NSObjectProtocol, NSPoint, NSRect, NSSize, NSString,
 };
+use parking_lot::Mutex;
 
 use crate::app::{
     glyphs_for_shortcut, is_capslock_token, validate_rewrite_settings, AppHandle,
@@ -45,8 +47,68 @@ use crate::settings::TriggerMode;
 /// or cancels dictation.
 static RECORDING_SHORTCUT: AtomicBool = AtomicBool::new(false);
 
+/// Brief post-capture suppression window (300 ms) so a passive HID tap event
+/// that arrives slightly after the local AppKit monitor disarmed the recorder
+/// cannot start or cancel dictation on the captured keypress.
+#[derive(Clone, Copy)]
+struct CapturedSuppression {
+    keycode: Option<u16>,
+    eject: bool,
+    until: Instant,
+}
+
+static RECENT_CAPTURE: Mutex<Option<CapturedSuppression>> = Mutex::new(None);
+const POST_CAPTURE_SUPPRESS: Duration = Duration::from_millis(300);
+
 pub fn is_recording_shortcut() -> bool {
     RECORDING_SHORTCUT.load(Ordering::Acquire)
+}
+
+/// True when the passive HID event tap should ignore a fresh `KeyDown` /
+/// Caps Lock `FlagsChanged` because shortcut recording is armed or just
+/// captured `keycode` moments ago.
+pub fn should_suppress_hid_trigger(keycode: u16) -> bool {
+    if is_recording_shortcut() {
+        return true;
+    }
+    let mut guard = RECENT_CAPTURE.lock();
+    if let Some(sup) = *guard {
+        if Instant::now() <= sup.until {
+            if sup.keycode == Some(keycode) {
+                return true;
+            }
+        } else {
+            *guard = None;
+        }
+    }
+    false
+}
+
+/// True when the Eject media monitor should ignore a fresh press because
+/// shortcut recording is armed or just captured Eject moments ago.
+pub fn should_suppress_eject_trigger() -> bool {
+    if is_recording_shortcut() {
+        return true;
+    }
+    let mut guard = RECENT_CAPTURE.lock();
+    if let Some(sup) = *guard {
+        if Instant::now() <= sup.until {
+            if sup.eject {
+                return true;
+            }
+        } else {
+            *guard = None;
+        }
+    }
+    false
+}
+
+fn record_post_capture_suppression(keycode: Option<u16>, eject: bool) {
+    *RECENT_CAPTURE.lock() = Some(CapturedSuppression {
+        keycode,
+        eject,
+        until: Instant::now() + POST_CAPTURE_SUPPRESS,
+    });
 }
 
 const WINDOW_W: f64 = 480.0;
@@ -230,10 +292,14 @@ define_class!(
                     return;
                 }
                 if is_bare_escape(event) {
+                    record_post_capture_suppression(Some(KeyCode::ESCAPE), false);
                     self.cancel_recording();
                     return;
                 }
                 if let Some(token) = ns_event_to_token(event) {
+                    let is_eject = is_eject_keydown(event);
+                    let captured_code = (!is_eject).then(|| event.keyCode());
+                    record_post_capture_suppression(captured_code, is_eject);
                     let glyphs = glyphs_for_shortcut(&token);
                     *self.ivars().pending_hotkey.borrow_mut() = Some(token.clone());
                     self.stop_recording();
@@ -458,6 +524,32 @@ define_class!(
     }
 );
 
+fn event_targets_settings_window(event: &NSEvent) -> bool {
+    LIVE_SETTINGS.with(|slot| {
+        let slot = slot.borrow();
+        let Some(live) = slot.as_ref() else {
+            return false;
+        };
+        if !live.window.isKeyWindow() {
+            return false;
+        }
+        // SystemDefined events (Eject) arrive with `window == nil` even while
+        // Settings is the key window; require key window above.
+        if event.r#type() == NSEventType::SystemDefined {
+            return true;
+        }
+        // SAFETY: `event.window` returns an optional `NSWindow*`; compare
+        // pointer identity against our live Settings window.
+        let event_win: Option<Retained<NSWindow>> = unsafe { msg_send![event, window] };
+        let Some(event_win) = event_win else {
+            return false;
+        };
+        let settings_ptr: *const NSWindow = (&*live.window as &NSWindow) as *const NSWindow;
+        let event_ptr: *const NSWindow = (&*event_win) as *const NSWindow;
+        std::ptr::eq(settings_ptr, event_ptr)
+    })
+}
+
 fn install_local_recorder_monitor() {
     let already_installed = LOCAL_RECORDER_MONITOR.with(|slot| slot.borrow().is_some());
     if already_installed {
@@ -469,6 +561,9 @@ fn install_local_recorder_monitor() {
         }
         // SAFETY: AppKit passes a valid non-null NSEvent for this synchronous callback.
         let event_ref: &NSEvent = unsafe { event.as_ref() };
+        if !event_targets_settings_window(event_ref) {
+            return event.as_ptr();
+        }
         let event_type = event_ref.r#type();
         let should_consume = match event_type {
             NSEventType::KeyDown => true,
@@ -499,7 +594,8 @@ fn is_eject_keydown(event: &NSEvent) -> bool {
     let data1 = event.data1();
     let keytype = ((data1 & 0xFFFF_0000) >> 16) as i32;
     let keystate = ((data1 & 0xFF00) >> 8) as i32;
-    keytype == 14 && keystate == 0x0A
+    let is_repeat = (data1 & 0x0001) != 0;
+    keytype == 14 && keystate == 0x0A && !is_repeat
 }
 
 fn is_bare_escape(event: &NSEvent) -> bool {

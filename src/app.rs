@@ -7,6 +7,7 @@
 //! the `AppHandle` global so the AppKit menu-action selectors (which can't
 //! carry Rust state through the Objective-C runtime) can reach back into it.
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::sync::OnceLock;
 
@@ -16,7 +17,9 @@ use crate::asr::Asr;
 use crate::asr_tuning::{TuningProfile, WindowPlan};
 use crate::ax_paste::{DeliveryError, FocusTarget};
 use crate::coreml_worker::{load_coreml_worker, CoreMlWorkerConfig};
-use crate::dictation_fsm::{DictationFsm, HoldPressOutcome, InstallOutcome, TapPressOutcome};
+use crate::dictation_fsm::{
+    DictationFsm, HoldPressOutcome, InstallOutcome, SessionFinishVerdict, TapPressOutcome,
+};
 use crate::hotkey::HotkeyHandle;
 use crate::hud;
 use crate::menubar;
@@ -47,13 +50,20 @@ pub struct App {
     /// failed or superseded build simply doesn't update this, so the
     /// next check still sees a mismatch and retries.
     loaded_inputs: Mutex<Option<BuildInputs>>,
-    /// The last `BuildInputs` whose reload failed. Remembered so a broken or
-    /// oversized `vocabulary.txt` does not spin an infinite reload loop; cleared
-    /// whenever the user explicitly clicks Save or changes the file.
-    failed_reload_inputs: Mutex<Option<BuildInputs>>,
+    /// The last `(BuildInputs, save_generation)` whose reload failed. Tracking
+    /// the Save generation ensures an explicit Save arriving during a failing
+    /// reload still retries once even when the older failure completes later.
+    failed_reload_inputs: Mutex<Option<(BuildInputs, u64)>>,
+    /// Monotonic counter incremented on every explicit `apply_settings` call.
+    save_generation: AtomicU64,
+    /// Snapshot of custom vocabulary terms loaded by the currently active
+    /// recogniser so OpenCode rewrites stay consistent with ASR biasing even
+    /// if `vocabulary.txt` temporarily becomes unreadable on disk.
+    loaded_vocabulary: Mutex<Vec<String>>,
     /// Unsent transcript retained in volatile memory when both synthetic
     /// insertion AND clipboard rescue fail, exposed via "Retry Copy Last
-    /// Transcript" in the menu bar until copied or superseded.
+    /// Transcript" / "Discard Unsent Transcript" in the menu bar until copied,
+    /// discarded, or superseded by a newer transcript.
     pending_rescue_text: Mutex<Option<String>>,
     /// The encoder buckets a recogniser may load. Empty at boot, so startup
     /// never waits on a bucket's plan compile: Core ML's plan cache is keyed
@@ -147,6 +157,8 @@ impl App {
             hotkey: Mutex::new(None),
             loaded_inputs: Mutex::new(None),
             failed_reload_inputs: Mutex::new(None),
+            save_generation: AtomicU64::new(0),
+            loaded_vocabulary: Mutex::new(Vec::new()),
             pending_rescue_text: Mutex::new(None),
             approved_encoder_buckets: Mutex::new(Vec::new()),
             loaded_encoder_buckets: Mutex::new(None),
@@ -207,6 +219,17 @@ impl App {
     /// inside any lock acquired by this path — doing so freezes the
     /// menu bar.
     pub fn on_hotkey_press(self: &Arc<Self>) {
+        // Reject starting a fresh dictation while macOS Secure Keyboard Entry
+        // is active, while still allowing a live Listening session to stop or
+        // cancel cleanly.
+        if self.fsm.state() == DictationState::Idle
+            && crate::ax_paste::is_secure_event_input_enabled()
+        {
+            log::warn!("hotkey start rejected: Secure Keyboard Entry is active");
+            menubar::set_notice("Secure input active — dictation withheld");
+            return;
+        }
+
         let settings = self.settings.load();
         // Caps Lock only fires a single FlagsChanged event per physical tap,
         // so route it by actual FSM state: tap while Idle starts a Manual
@@ -223,8 +246,12 @@ impl App {
                         self.prime_engine();
                     }
                     if matches!(outcome, HoldPressOutcome::ClaimedListening) {
-                        self.clear_pending_rescue();
-                        menubar::clear_notice();
+                        // Clear only transient dictation notice (keep any
+                        // pending Retry Copy transcript until superseded or
+                        // explicitly discarded).
+                        if self.pending_rescue_text.lock().is_none() {
+                            menubar::clear_notice();
+                        }
                         self.announce_state(DictationState::Listening);
                         self.start_session(
                             StreamerMode::Manual,
@@ -243,25 +270,18 @@ impl App {
         match mode {
             TriggerMode::Tap | TriggerMode::TapFast => {
                 let outcome = self.fsm.on_press_tap();
-                // Gated on the outcome, and dispatched before the session
-                // starter so the wake overlaps the mic open. A press the FSM
-                // ignored lands while a decode is in flight, and the prime
-                // would queue in front of it on the worker's single pipe.
                 if outcome.primes_engine() {
                     self.prime_engine();
                 }
                 match outcome {
                     TapPressOutcome::ClaimedListening => {
-                        self.clear_pending_rescue();
-                        menubar::clear_notice();
+                        if self.pending_rescue_text.lock().is_none() {
+                            menubar::clear_notice();
+                        }
                         self.announce_state(DictationState::Listening);
                         self.start_session(StreamerMode::VadAutoStop, mode.endpoint_policy());
                     }
-                    TapPressOutcome::CancelledLive | TapPressOutcome::QueuedCancel => {
-                        // The FSM already routed the cancel; nothing
-                        // further to do. The session-watcher (live case)
-                        // or starter (gap case) will resolve state.
-                    }
+                    TapPressOutcome::CancelledLive | TapPressOutcome::QueuedCancel => {}
                     TapPressOutcome::Ignored(state) => {
                         log::debug!("hotkey press ignored from state {state:?}");
                     }
@@ -274,8 +294,9 @@ impl App {
                 }
                 match outcome {
                     HoldPressOutcome::ClaimedListening => {
-                        self.clear_pending_rescue();
-                        menubar::clear_notice();
+                        if self.pending_rescue_text.lock().is_none() {
+                            menubar::clear_notice();
+                        }
                         self.announce_state(DictationState::Listening);
                         self.start_session(StreamerMode::Manual, mode.endpoint_policy());
                     }
@@ -287,15 +308,12 @@ impl App {
         }
     }
 
-    /// Hotkey-release edge. Only meaningful in Hold mode; in Tap mode the
-    /// auto-key-repeat or release noise doesn't change anything.
+    /// Hotkey-release edge. Finalizes ONLY if the currently listening session
+    /// was started in Hold mode, immune to mid-session Settings trigger-mode
+    /// changes (Hold -> Tap never drops release; Tap -> Hold never spuriously
+    /// finalizes).
     pub fn on_hotkey_release(self: &Arc<Self>) {
-        if effective_trigger_mode(&self.settings.load()) != TriggerMode::Hold {
-            return;
-        }
-        // FSM decides finalise-vs-queue under one lock so the starter
-        // can't slip an install/drain in between.
-        let _ = self.fsm.on_release_hold();
+        let _ = self.fsm.on_release_active_hold();
     }
 
     /// Menu-bar "Stop Dictation" action: finalize and transcribe captured
@@ -312,6 +330,10 @@ impl App {
             menubar::set_retry_copy_available(false);
             return;
         };
+        if crate::ax_paste::is_secure_event_input_enabled() {
+            menubar::set_notice("Secure input active — retry copy after leaving password field");
+            return;
+        }
         match crate::clipboard::put(&text) {
             Ok(()) => {
                 self.clear_pending_rescue();
@@ -324,18 +346,26 @@ impl App {
         }
     }
 
+    /// Explicitly discard a pending unsent transcript retained after clipboard
+    /// rescue failure.
+    pub fn discard_pending_rescue(&self) {
+        self.clear_pending_rescue();
+        menubar::clear_notice();
+    }
+
     fn clear_pending_rescue(&self) {
         *self.pending_rescue_text.lock() = None;
         menubar::set_retry_copy_available(false);
     }
 
-    fn handle_delivery_error(&self, err: DeliveryError, unsent: &str) {
+    fn handle_delivery_error(&self, err: DeliveryError) {
         log::error!("deliver failed: {err}");
-        if unsent.is_empty() {
-            return;
-        }
-        if !err.should_rescue_to_clipboard() {
+        let Some(unsent) = err.unsent_for_clipboard() else {
+            // Secure input: never write to clipboard automatically.
             menubar::set_notice(err.user_notice());
+            return;
+        };
+        if unsent.is_empty() {
             return;
         }
         match crate::clipboard::put(unsent) {
@@ -462,20 +492,36 @@ impl App {
                 //       (hotkey claims a slot the old watcher is about to
                 //       clear; the old watcher's drop then cancels the new
                 //       session).
-                let target_state = match &outcome {
+                let resting = app.resting_state();
+                let speech_target = match &outcome {
                     Some(Outcome::Speech { .. }) => DictationState::Transcribing,
-                    _ => app.resting_state(),
+                    _ => resting,
                 };
-                // Snapshot the frontmost application at the moment speech ends,
-                // before ASR or remote rewrite can introduce latency.
-                let focus_target = matches!(outcome, Some(Outcome::Speech { .. }))
-                    .then(crate::ax_paste::frontmost_app)
+                // Snapshot target if the watcher outcome didn't already carry one.
+                let fallback_target = matches!(outcome, Some(Outcome::Speech { .. }))
+                    .then(crate::ax_paste::capture_focus_target)
                     .flatten();
-                app.fsm.finish_session(target_state);
-                // Menu + HUD refresh outside the FSM lock (AppKit calls
-                // can be slow / re-entrant; never hold a Mutex across
-                // them).
-                app.announce_state(target_state);
+                let verdict = app.fsm.finish_session_checked(speech_target, resting);
+                let final_state = match verdict {
+                    SessionFinishVerdict::Accepted => speech_target,
+                    SessionFinishVerdict::Cancelled | SessionFinishVerdict::SecureInterrupted => {
+                        resting
+                    }
+                };
+                app.announce_state(final_state);
+
+                match verdict {
+                    SessionFinishVerdict::Cancelled => {
+                        log::info!("late cancel vetoed session outcome");
+                        return;
+                    }
+                    SessionFinishVerdict::SecureInterrupted => {
+                        log::warn!("secure input interrupted active dictation session");
+                        menubar::set_notice("Secure input active — dictation withheld");
+                        return;
+                    }
+                    SessionFinishVerdict::Accepted => {}
+                }
 
                 match outcome {
                     Some(Outcome::Speech {
@@ -488,7 +534,7 @@ impl App {
                             samples,
                             sample_rate,
                             early_transcript,
-                            focus_target,
+                            fallback_target,
                             timer,
                         );
                     }
@@ -518,6 +564,15 @@ impl App {
             "transcribe",
             WorkerPanicPolicy::ResetDictationFsm,
             move |app| {
+                // Withhold transcription/rewrite/delivery if Secure Keyboard
+                // Entry became active before post-processing began.
+                if crate::ax_paste::is_secure_event_input_enabled() {
+                    log::warn!("transcribe: Secure Keyboard Entry active; withholding");
+                    menubar::set_notice("Secure input active — paste withheld");
+                    app.on_session_finished();
+                    return;
+                }
+
                 let raw = match early_transcript {
                     Some(text) => text,
                     None => {
@@ -549,10 +604,20 @@ impl App {
                     return;
                 }
 
+                // Re-check Secure Keyboard Entry before sending text to an
+                // external OpenCode rewrite process.
+                if crate::ax_paste::is_secure_event_input_enabled() {
+                    log::warn!("transcribe: Secure Keyboard Entry active before rewrite; withholding");
+                    menubar::set_notice("Secure input active — paste withheld");
+                    app.on_session_finished();
+                    return;
+                }
+
                 let settings = app.settings.load();
                 let (text, rewrite_fell_back) = if settings.rewrite_enabled {
                     app.set_state(DictationState::Rewriting);
-                    rewrite_transcript(&raw, &settings, &app.settings)
+                    let vocab = app.loaded_vocabulary.lock().clone();
+                    rewrite_transcript(&raw, &settings, &vocab)
                 } else {
                     (raw, false)
                 };
@@ -561,12 +626,15 @@ impl App {
                 timer.emit();
                 match result {
                     Ok(()) => {
+                        app.clear_pending_rescue();
                         if rewrite_fell_back {
                             menubar::set_notice("Rewrite unavailable — pasted local transcript");
+                        } else {
+                            menubar::clear_notice();
                         }
                     }
                     Err(err) => {
-                        app.handle_delivery_error(err, &text);
+                        app.handle_delivery_error(err);
                     }
                 }
                 app.on_session_finished();
@@ -634,8 +702,13 @@ impl App {
     fn announce_state(self: &Arc<Self>, state: DictationState) {
         self.refresh_menu();
         hud::show_state(state);
-        if state == DictationState::Idle && self.fsm.take_deferred_reload() {
-            self.reload_asr_if_stale();
+        if state == DictationState::Idle {
+            if let Some(handle) = self.hotkey.lock().as_ref() {
+                handle.clear_held_state();
+            }
+            if self.fsm.take_deferred_reload() {
+                self.reload_asr_if_stale();
+            }
         }
     }
 
@@ -717,8 +790,9 @@ impl App {
                 }
             }
         }
-        // Explicit Save clears any previously suppressed reload failure so the
-        // user can retry after fixing vocabulary.txt.
+        // Advance Save generation so an explicit Save during a failing reload
+        // always retries once even if the older failure finishes after Save.
+        self.save_generation.fetch_add(1, Ordering::AcqRel);
         *self.failed_reload_inputs.lock() = None;
         let _ = prev;
         self.reload_asr_if_stale();
@@ -732,15 +806,21 @@ impl App {
     fn reload_asr_if_stale(self: &Arc<Self>) {
         let loaded = self.loaded_inputs.lock().clone();
         let Some(loaded) = loaded else {
-            // Boot hasn't produced a recogniser yet; it will read the
-            // current vocabulary itself when it builds one.
             return;
         };
         let current = self.current_build_inputs();
         if loaded == current {
             return;
         }
-        if self.failed_reload_inputs.lock().as_ref() == Some(&current) {
+        let current_gen = self.save_generation.load(Ordering::Acquire);
+        if self
+            .failed_reload_inputs
+            .lock()
+            .as_ref()
+            .is_some_and(|(failed_inputs, failed_gen)| {
+                *failed_inputs == current && *failed_gen == current_gen
+            })
+        {
             log::debug!("skipping reload for previously failed inputs until edited or saved");
             return;
         }
@@ -768,10 +848,11 @@ impl App {
                 reason.subject()
             );
             if reason == ReloadReason::Vocabulary {
-                menubar::set_notice("Vocabulary saved — applies after current dictation");
+                menubar::set_maintenance_notice("Vocabulary saved — applies after current dictation");
             }
             return;
         }
+        let attempt_gen = self.save_generation.load(Ordering::Acquire);
         self.announce_state(DictationState::ModelLoading);
         self.spawn_supervised(
             "asr-reload",
@@ -779,27 +860,26 @@ impl App {
             move |app| {
                 let inputs = app.current_build_inputs();
                 match load_asr_blocking(&app.settings, &app.tuning, inputs.clone(), true) {
-                    Ok((asr, loaded_inputs, buckets)) => {
-                        let previous = app.asr.lock().replace(asr);
+                    Ok(loaded) => {
+                        let previous = app.asr.lock().replace(loaded.asr);
                         drop(previous);
-                        *app.loaded_encoder_buckets.lock() = buckets;
-                        *app.loaded_inputs.lock() = Some(loaded_inputs);
+                        *app.loaded_encoder_buckets.lock() = loaded.buckets;
+                        *app.loaded_inputs.lock() = Some(loaded.inputs);
+                        *app.loaded_vocabulary.lock() = loaded.terms;
                         *app.failed_reload_inputs.lock() = None;
                         log::info!("recogniser reloaded: {}", reason.applied());
-                        menubar::set_notice(reason.applied());
+                        menubar::set_maintenance_notice(reason.applied());
                     }
                     Err(e) => {
-                        // Keep the previous working recogniser and suppress
-                        // repeating this exact failing input revision until
-                        // the user edits the file or clicks Save again.
+                        // Record `(inputs, attempt_gen)` so an explicit Save
+                        // that bumped `save_generation` mid-reload still retries
+                        // once, while identical unedited revisions don't spin.
                         log::error!("recogniser reload failed, keeping the previous one: {e:#}");
-                        *app.failed_reload_inputs.lock() = Some(inputs);
-                        menubar::set_notice(reason.failed());
+                        *app.failed_reload_inputs.lock() = Some((inputs, attempt_gen));
+                        menubar::set_maintenance_notice(reason.failed());
                     }
                 }
                 app.set_state(app.resting_state());
-                // The vocabulary may have changed again while we were
-                // building. Re-check rather than assuming we're current.
                 app.reload_asr_if_stale();
             },
         );
@@ -887,24 +967,26 @@ impl App {
         let tuning = self.tuning.clone();
         let inputs = self.current_build_inputs();
         let inputs_for_fallback = inputs.clone();
+        let boot_gen = self.save_generation.load(Ordering::Acquire);
         let result = tokio::task::spawn_blocking(move || {
             load_asr_blocking(&settings, &tuning, inputs, false)
         })
         .await;
 
         match result {
-            Ok(Ok((asr, loaded_inputs, buckets))) => {
+            Ok(Ok(loaded)) => {
                 // Same reason as the reload path: never drop the old
                 // recognizer while the lock the press path takes is held.
-                let previous = self.asr.lock().replace(asr);
+                let previous = self.asr.lock().replace(loaded.asr);
                 drop(previous);
-                *self.loaded_encoder_buckets.lock() = buckets;
-                if loaded_inputs.vocab != inputs_for_fallback.vocab {
-                    // Vocabulary was unreadable at boot; suppress auto-spin on
-                    // that exact unreadable revision until fixed or saved.
-                    *self.failed_reload_inputs.lock() = Some(inputs_for_fallback);
+                *self.loaded_encoder_buckets.lock() = loaded.buckets;
+                *self.loaded_vocabulary.lock() = loaded.terms;
+                if loaded.inputs.vocab != inputs_for_fallback.vocab {
+                    // Vocabulary was unreadable or oversized at boot; suppress
+                    // auto-spin on that exact revision until edited or saved.
+                    *self.failed_reload_inputs.lock() = Some((inputs_for_fallback, boot_gen));
                 }
-                *self.loaded_inputs.lock() = Some(loaded_inputs);
+                *self.loaded_inputs.lock() = Some(loaded.inputs);
                 self.set_state(DictationState::Idle);
                 // Pick up any vocabulary edit saved while the first load ran.
                 self.reload_asr_if_stale();
@@ -931,32 +1013,48 @@ impl App {
 /// fall back to unbiased greedy decoding, because a malformed
 /// `vocabulary.txt` should cost the user their custom terms, not their
 /// ability to dictate at all.
+struct LoadedAsr {
+    asr: Arc<Asr>,
+    inputs: BuildInputs,
+    buckets: Option<Vec<u32>>,
+    terms: Vec<String>,
+}
+
 fn load_asr_blocking(
     settings: &SettingsStore,
     tuning: &RuntimeTuning,
     mut inputs: BuildInputs,
     is_reload: bool,
-) -> anyhow::Result<(Arc<Asr>, BuildInputs, Option<Vec<u32>>)> {
-    // `inputs` is sampled by the caller BEFORE the vocabulary is read, so
-    // the recorded fingerprint can never be newer than the bytes this build
-    // actually consumed.
-    //
-    // During a reload (`is_reload == true`), a vocabulary read error fails the
-    // reload so the previous working recogniser keeps its working custom terms.
+) -> anyhow::Result<LoadedAsr> {
+    // During a reload (`is_reload == true`), an unreadable or oversized
+    // vocabulary fails before spawning a worker so the previous working
+    // recogniser keeps its working custom terms.
     // At startup (`is_reload == false`), fall back to unbiased decoding and
-    // clear `inputs.vocab` so the unreadable revision is not recorded as applied.
-    let terms = match crate::vocabulary::terms(&settings.vocabulary_path()) {
+    // clear `inputs.vocab` so the rejected revision is marked failed and a
+    // subsequent edit/Save recovers cleanly.
+    let mut terms = match crate::vocabulary::terms(&settings.vocabulary_path()) {
         Ok(terms) => terms,
         Err(error) if is_reload => {
             return Err(error.context("vocabulary unreadable during reload"));
         }
         Err(error) => {
             log::error!("vocabulary unreadable at boot, decoding without biasing: {error:#}");
-            menubar::set_notice("Vocabulary unreadable — biasing off");
+            menubar::set_maintenance_notice("Vocabulary unreadable — biasing off");
             inputs.vocab = None;
             Vec::new()
         }
     };
+
+    if let Err(error) = crate::coreml_worker::validate_vocabulary_payload_size(&terms, inputs.score)
+    {
+        if is_reload {
+            return Err(error.context("vocabulary exceeds worker limit during reload"));
+        }
+        log::error!("vocabulary exceeds limit at boot, decoding without biasing: {error:#}");
+        menubar::set_maintenance_notice("Vocabulary exceeds 1 MiB limit — biasing off");
+        inputs.vocab = None;
+        terms.clear();
+    }
 
     let (asr, buckets) = load_optimized_asr(
         settings,
@@ -966,7 +1064,12 @@ fn load_asr_blocking(
         &inputs.encoder_buckets,
     )
     .map_err(|error| anyhow::anyhow!("Core ML setup failed: {error:#}"))?;
-    Ok((Arc::new(asr), inputs, Some(buckets)))
+    Ok(LoadedAsr {
+        asr: Arc::new(asr),
+        inputs,
+        buckets: Some(buckets),
+        terms,
+    })
 }
 
 /// The worker loads those `approved` encoder buckets that verify on disk;
@@ -1314,14 +1417,13 @@ pub fn validate_rewrite_settings(model: &str, variant: &str) -> Result<(String, 
 /// The OpenCode rewrite of `raw`, or `raw` unchanged when no service
 /// answers in time or the answer is unusable. Returns `(text, fell_back)` so
 /// the caller can prioritize delivery failures over rewrite notices.
-fn rewrite_transcript(raw: &str, settings: &Settings, store: &SettingsStore) -> (String, bool) {
-    let vocabulary = crate::vocabulary::terms(&store.vocabulary_path()).unwrap_or_default();
+fn rewrite_transcript(raw: &str, settings: &Settings, vocabulary: &[String]) -> (String, bool) {
     let started = std::time::Instant::now();
     let model = rewrite::ModelChoice {
         key: &settings.rewrite_model,
         variant: &settings.rewrite_variant,
     };
-    let outcome = rewrite::rewrite(raw, model, &vocabulary);
+    let outcome = rewrite::rewrite(raw, model, vocabulary);
     let elapsed_ms = started.elapsed().as_millis();
     let fell_back = match &outcome {
         rewrite::Outcome::Rewritten(text) => {
@@ -1832,5 +1934,76 @@ mod tests {
         assert!(validate_rewrite_settings("a/b\nc/d", "").is_err());
         assert!(validate_rewrite_settings("a/b", "low\nhigh").is_err());
         assert!(validate_rewrite_settings("a /b", "").is_err());
+    }
+
+    #[test]
+    fn k4_mode_change_mid_session_pins_release_semantics_to_starting_mode() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = Arc::new(App::new(SettingsStore::with_data_root(dir.path()).unwrap()));
+
+        // Case 1: Hold started -> user saves Tap before release -> release still finalizes.
+        let mut s = app.settings.load();
+        s.trigger_mode = TriggerMode::Hold;
+        app.settings.save(&s).unwrap();
+        app.fsm.set_state(DictationState::Idle);
+        assert!(matches!(
+            app.fsm.on_press_hold(),
+            HoldPressOutcome::ClaimedListening
+        ));
+        s.trigger_mode = TriggerMode::Tap;
+        app.apply_settings(&s).unwrap();
+        app.on_hotkey_release();
+        let (session, signals) = crate::streamer::Session::test_stub();
+        assert_eq!(
+            app.fsm.install_session(session),
+            InstallOutcome::Installed(Some(crate::dictation_fsm::TerminateKind::Finalize))
+        );
+        assert!(matches!(
+            signals.recv_timeout(std::time::Duration::from_secs(1)),
+            Ok(crate::streamer::TestSessionSignal::Finalize)
+        ));
+        app.fsm.finish_session(DictationState::Idle);
+
+        // Case 2: Tap started -> user saves Hold before release -> release is ignored.
+        assert!(matches!(
+            app.fsm.on_press_tap(),
+            TapPressOutcome::ClaimedListening
+        ));
+        s.trigger_mode = TriggerMode::Hold;
+        app.apply_settings(&s).unwrap();
+        app.on_hotkey_release();
+        let (session2, _signals2) = crate::streamer::Session::test_stub();
+        assert_eq!(
+            app.fsm.install_session(session2),
+            InstallOutcome::Installed(None),
+            "Tap session must ignore key-up even after switching settings to Hold"
+        );
+    }
+
+    #[test]
+    fn c6_late_cancel_latch_vetoes_speech_atomically() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = Arc::new(App::new(SettingsStore::with_data_root(dir.path()).unwrap()));
+        app.fsm.set_state(DictationState::Idle);
+        assert!(matches!(
+            app.fsm.on_press_tap(),
+            TapPressOutcome::ClaimedListening
+        ));
+        let (session, _signals) = crate::streamer::Session::test_stub();
+        assert_eq!(
+            app.fsm.install_session(session),
+            InstallOutcome::Installed(None)
+        );
+        // Second tap cancels live, latching cancellation in the FSM.
+        assert!(matches!(
+            app.fsm.on_press_tap(),
+            TapPressOutcome::CancelledLive
+        ));
+        // Even if the watcher already queued Outcome::Speech, finish_session_checked vetoes it.
+        let verdict = app
+            .fsm
+            .finish_session_checked(DictationState::Transcribing, DictationState::Idle);
+        assert_eq!(verdict, SessionFinishVerdict::Cancelled);
+        assert_eq!(app.fsm.state(), DictationState::Idle);
     }
 }

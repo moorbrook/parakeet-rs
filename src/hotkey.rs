@@ -16,10 +16,9 @@
 //! explains why it is needed and lets the user request it; simply launching
 //! the process never triggers a system permission prompt.
 
-use std::cell::Cell;
 use std::ffi::c_void;
 use std::ptr::{self, NonNull};
-use std::sync::atomic::{AtomicPtr, Ordering};
+use std::sync::atomic::{AtomicPtr, AtomicU16, Ordering};
 use std::sync::Arc;
 use std::sync::OnceLock;
 use std::thread;
@@ -69,8 +68,13 @@ pub enum Binding {
     Eject,
 }
 
+/// Sentinel in `AtomicU16` meaning no chord key is currently latched held.
+const NO_HELD_KEY: u16 = u16::MAX;
+
 pub struct HotkeyHandle {
     binding: Arc<Mutex<Binding>>,
+    active_chord_key: Arc<AtomicU16>,
+    media_held: Arc<Mutex<bool>>,
     input_monitoring_granted_at_registration: bool,
 }
 
@@ -84,6 +88,14 @@ impl HotkeyHandle {
         Ok(())
     }
 
+    /// Clear any latched key-down state when a session terminates via safety
+    /// cap, menu Stop, or Secure Input interruption (where macOS may have
+    /// hidden the physical KeyUp from our HID tap).
+    pub fn clear_held_state(&self) {
+        self.active_chord_key.store(NO_HELD_KEY, Ordering::Release);
+        *self.media_held.lock() = false;
+    }
+
     /// The authoritative preflight captured before either detector started.
     /// Re-querying while the event-tap thread is being created can produce a
     /// transient false result on macOS, so permission onboarding consumes this
@@ -93,7 +105,7 @@ impl HotkeyHandle {
     }
 }
 
-static TAP_STARTED: OnceLock<()> = OnceLock::new();
+static TAP_STARTED: Mutex<bool> = Mutex::new(false);
 static NS_MONITOR_INSTALLED: OnceLock<()> = OnceLock::new();
 // The NSEvent monitor handle returned by AppKit isn't `Send` (it's a raw
 // objc reference to a NSCFType), so it can't live in a static. AppKit
@@ -114,13 +126,10 @@ pub fn register(
 ) -> Result<HotkeyHandle> {
     let initial = parse(spec).with_context(|| format!("parsing hotkey: {spec}"))?;
     let binding = Arc::new(Mutex::new(initial));
+    let active_chord_key = Arc::new(AtomicU16::new(NO_HELD_KEY));
+    let media_held = Arc::new(Mutex::new(false));
 
     // ---------- 0. Input Monitoring preflight ----------
-    // CGEventTapCreate returns a "valid" mach port even without Input
-    // Monitoring permission, but the tap never delivers events. Check up
-    // front so we can surface a clear log line instead of failing silently.
-    // Permission requests belong to the dashboard, where the user first sees
-    // what the permission enables and has a clear recovery path.
     let granted = crate::permissions::input_monitoring_granted();
     if !granted {
         log::warn!(
@@ -129,45 +138,63 @@ pub fn register(
              to enable it, then relaunch Parakeet once for the hotkey to \
              start working. Menu-bar dictation remains available."
         );
-        // Continue starting the detectors so the rest of the app remains
-        // usable. They stay inert until permission lands and the app is
-        // relaunched; the dashboard explains that one-time relaunch.
     } else {
         log::info!("Input Monitoring permission granted");
     }
 
     // ---------- 1. CGEventTap thread ----------
-    if TAP_STARTED.set(()).is_ok() {
-        let binding_for_tap = binding.clone();
-        let on_press_for_tap = on_press.clone();
-        let on_release_for_tap = on_release.clone();
-        thread::Builder::new()
-            .name("hotkey-tap".into())
-            .spawn(move || {
-                crate::qos::set_user_interactive();
-                run_tap(binding_for_tap, on_press_for_tap, on_release_for_tap);
-            })
-            .context("spawn hotkey-tap thread")?;
+    // Mark `TAP_STARTED` ONLY AFTER `thread::Builder::spawn` succeeds so a
+    // transient spawn error never poisons future registration retries.
+    {
+        let mut started = TAP_STARTED.lock();
+        if !*started {
+            let binding_for_tap = Arc::clone(&binding);
+            let active_key_for_tap = Arc::clone(&active_chord_key);
+            let on_press_for_tap = Arc::clone(&on_press);
+            let on_release_for_tap = Arc::clone(&on_release);
+            thread::Builder::new()
+                .name("hotkey-tap".into())
+                .spawn(move || {
+                    crate::qos::set_user_interactive();
+                    run_tap(
+                        binding_for_tap,
+                        active_key_for_tap,
+                        on_press_for_tap,
+                        on_release_for_tap,
+                    );
+                })
+                .context("spawn hotkey-tap thread")?;
+            *started = true;
+        }
     }
 
     // ---------- 2. NSEvent system-defined monitor (media keys) ----------
     if NS_MONITOR_INSTALLED.set(()).is_ok() {
-        install_media_key_monitor(mtm, binding.clone(), on_press, on_release)?;
+        install_media_key_monitor(
+            mtm,
+            Arc::clone(&binding),
+            Arc::clone(&media_held),
+            on_press,
+            on_release,
+        )?;
     }
 
     Ok(HotkeyHandle {
         binding,
+        active_chord_key,
+        media_held,
         input_monitoring_granted_at_registration: granted,
     })
 }
 
 /// CGEventTap callback runs on its own dedicated thread (we spawn it). The
 /// callback fires the user-supplied closures on each press / release edge.
-fn run_tap(binding: Arc<Mutex<Binding>>, on_press: EventFn, on_release: EventFn) {
-    // Physical keycode of a currently-held chord press. Storing the pressed
-    // keycode ensures a Settings rebind mid-Hold still routes that key's
-    // release edge cleanly without stranding the active recording.
-    let active_chord_key: Cell<Option<CGKeyCode>> = Cell::new(None);
+fn run_tap(
+    binding: Arc<Mutex<Binding>>,
+    active_chord_key: Arc<AtomicU16>,
+    on_press: EventFn,
+    on_release: EventFn,
+) {
     // Raw `CFMachPortRef` populated immediately after `CGEventTap::new`
     // succeeds so a `TapDisabledByTimeout` event can re-enable the tap on the
     // spot. `tap` lives on this thread's stack for the lifetime of the runloop.
@@ -177,13 +204,6 @@ fn run_tap(binding: Arc<Mutex<Binding>>, on_press: EventFn, on_release: EventFn)
     let tap = CGEventTap::new(
         CGEventTapLocation::HID,
         CGEventTapPlacement::HeadInsertEventTap,
-        // `ListenOnly` so the tap never modifies or swallows events.
-        // `Default` mode (which would let us suppress Caps Lock's
-        // AlphaShift toggle) trips a stricter TCC pathway on macOS that
-        // silently drops the tap into "permission pending" even when
-        // Input Monitoring is allowed — observed empirically: no events
-        // delivered at all. We accept the Caps Lock state toggling for
-        // now in exchange for the tap actually working.
         CGEventTapOptions::ListenOnly,
         vec![
             CGEventType::KeyDown,
@@ -192,7 +212,7 @@ fn run_tap(binding: Arc<Mutex<Binding>>, on_press: EventFn, on_release: EventFn)
         ],
         move |_proxy, event_type, event| {
             if matches!(event_type, CGEventType::TapDisabledByTimeout) {
-                if active_chord_key.take().is_some() {
+                if active_chord_key.swap(NO_HELD_KEY, Ordering::AcqRel) != NO_HELD_KEY {
                     on_release();
                 }
                 let port = tap_port_for_cb.load(Ordering::Acquire);
@@ -209,7 +229,7 @@ fn run_tap(binding: Arc<Mutex<Binding>>, on_press: EventFn, on_release: EventFn)
                 return Some(event.clone());
             }
             if matches!(event_type, CGEventType::TapDisabledByUserInput) {
-                if active_chord_key.take().is_some() {
+                if active_chord_key.swap(NO_HELD_KEY, Ordering::AcqRel) != NO_HELD_KEY {
                     on_release();
                 }
                 log::error!("CGEventTap disabled by macOS user input — hotkey detection stopped");
@@ -226,10 +246,6 @@ fn run_tap(binding: Arc<Mutex<Binding>>, on_press: EventFn, on_release: EventFn)
             let is_repeat =
                 event.get_integer_value_field(EventField::KEYBOARD_EVENT_AUTOREPEAT) != 0;
 
-            // Trace every keyboard event the tap sees. Useful for
-            // diagnosing "I pressed X but nothing happened" — e.g. F-keys
-            // being intercepted as media keys by the system. Turn on with
-            // RUST_LOG=parakeet_dictation::hotkey=trace.
             log::trace!(
                 "tap event: type={:?} keycode={} repeat={} flags={:#010x}",
                 event_type,
@@ -240,15 +256,19 @@ fn run_tap(binding: Arc<Mutex<Binding>>, on_press: EventFn, on_release: EventFn)
 
             // Always honor release of an already-held key even if the user
             // rebound the shortcut or opened shortcut recording mid-hold.
-            if matches!(event_type, CGEventType::KeyUp) && active_chord_key.get() == Some(keycode) {
-                active_chord_key.set(None);
+            if matches!(event_type, CGEventType::KeyUp)
+                && active_chord_key
+                    .compare_exchange(keycode, NO_HELD_KEY, Ordering::AcqRel, Ordering::Acquire)
+                    .is_ok()
+            {
                 on_release();
                 return Some(event.clone());
             }
 
             // Do not fire fresh dictation triggers while the user is recording
-            // a new shortcut in Settings.
-            if crate::settings_ui::is_recording_shortcut() {
+            // a new shortcut in Settings or during the brief post-capture
+            // suppression window for delayed passive HID events.
+            if crate::settings_ui::should_suppress_hid_trigger(keycode) {
                 return Some(event.clone());
             }
 
@@ -261,9 +281,15 @@ fn run_tap(binding: Arc<Mutex<Binding>>, on_press: EventFn, on_release: EventFn)
                         && !is_repeat
                         && keycode == main_key
                         && mods_match(flags, required_mods)
-                        && active_chord_key.get().is_none()
+                        && active_chord_key
+                            .compare_exchange(
+                                NO_HELD_KEY,
+                                main_key,
+                                Ordering::AcqRel,
+                                Ordering::Acquire,
+                            )
+                            .is_ok()
                     {
-                        active_chord_key.set(Some(main_key));
                         on_press();
                     }
                     Some(event.clone())
@@ -272,10 +298,6 @@ fn run_tap(binding: Arc<Mutex<Binding>>, on_press: EventFn, on_release: EventFn)
                     if matches!(event_type, CGEventType::FlagsChanged)
                         && keycode == KeyCode::CAPS_LOCK
                     {
-                        // Stateless dispatch: `App::on_hotkey_press` checks
-                        // the actual FSM state so Caps Lock never drifts out
-                        // of phase when stopped from the menu or pressed while
-                        // transcribing.
                         on_press();
                     }
                     Some(event.clone())
@@ -335,15 +357,13 @@ fn handle_media_key_event(
     if event.r#type() != NSEventType::SystemDefined {
         return;
     }
-    // Subtype 8 (= NSEventSubtype::ScreenChanged numerically; the same
-    // integer value is `NX_SUBTYPE_AUX_CONTROL_BUTTONS` when the event
-    // is SystemDefined — Apple's constants are overloaded by integer).
     if event.subtype() != NSEventSubtype::ScreenChanged {
         return;
     }
     let data1 = event.data1();
     let keytype = ((data1 & 0xFFFF_0000) >> 16) as i32;
     let keystate = ((data1 & 0xFF00) >> 8) as i32;
+    let is_repeat = (data1 & 0x0001) != 0;
     let is_down = keystate == 0x0A; // NX_KEYDOWN
     let is_up = keystate == 0x0B; // NX_KEYUP
     if !is_down && !is_up {
@@ -361,7 +381,8 @@ fn handle_media_key_event(
         on_release();
         return;
     }
-    if crate::settings_ui::is_recording_shortcut() {
+    // Reject auto-repeat media key-downs and events suppressed by shortcut recording.
+    if is_repeat || crate::settings_ui::should_suppress_eject_trigger() {
         return;
     }
     let bind = *binding.lock();
@@ -375,23 +396,23 @@ fn handle_media_key_event(
     }
 }
 
-/// NSEvent global + local monitors for media keys (Eject). Sharing edge state
-/// across both ensures Eject still works when Parakeet itself is frontmost.
+/// NSEvent global + local monitors for media keys (Eject). Both monitors are
+/// installed and retained independently so foreground Eject works even when
+/// global Input Monitoring has not yet been granted.
 fn install_media_key_monitor(
     _mtm: MainThreadMarker,
     binding: Arc<Mutex<Binding>>,
+    media_held: Arc<Mutex<bool>>,
     on_press: EventFn,
     on_release: EventFn,
 ) -> Result<()> {
-    let media_held = Arc::new(Mutex::new(false));
-
     let binding_global = Arc::clone(&binding);
     let held_global = Arc::clone(&media_held);
     let press_global = Arc::clone(&on_press);
     let release_global = Arc::clone(&on_release);
     let global_block = RcBlock::new(move |event: NonNull<NSEvent>| {
-        // SAFETY: AppKit invokes the block with a non-null NSEvent that stays
-        // alive for the duration of this synchronous callback.
+        // SAFETY: AppKit invokes the block with a non-null NSEvent valid for
+        // this synchronous callback.
         let event: &NSEvent = unsafe { event.as_ref() };
         handle_media_key_event(
             event,
@@ -406,13 +427,13 @@ fn install_media_key_monitor(
         NSEventMask::SystemDefined,
         &global_block,
     );
-    let Some(global_handle) = global_handle else {
+    if global_handle.is_none() {
         log::warn!(
             "NSEvent global monitor install returned nil — Input Monitoring \
-             permission probably not granted yet. Media-key bindings will be inert."
+             permission probably not granted yet. Global Eject will be inert \
+             until granted; local Eject monitor still installed."
         );
-        return Ok(());
-    };
+    }
 
     let local_block = RcBlock::new(move |event: NonNull<NSEvent>| -> *mut NSEvent {
         // SAFETY: AppKit invokes the block with a non-null NSEvent valid for
@@ -428,6 +449,10 @@ fn install_media_key_monitor(
             &local_block,
         )
     };
+
+    if global_handle.is_none() && local_handle.is_none() {
+        return Ok(());
+    }
 
     if MEDIA_KEY_MONITOR
         .set(MediaKeyMonitor {
@@ -445,7 +470,7 @@ fn install_media_key_monitor(
 
 /// RAII wrapper for the NSEvent global + local monitor tokens.
 struct MediaKeyMonitor {
-    global_token: Retained<AnyObject>,
+    global_token: Option<Retained<AnyObject>>,
     local_token: Option<Retained<AnyObject>>,
 }
 
@@ -453,7 +478,9 @@ impl Drop for MediaKeyMonitor {
     fn drop(&mut self) {
         // SAFETY: tokens were returned by the matching monitor install calls.
         unsafe {
-            NSEvent::removeMonitor(&self.global_token);
+            if let Some(global) = &self.global_token {
+                NSEvent::removeMonitor(global);
+            }
             if let Some(local) = &self.local_token {
                 NSEvent::removeMonitor(local);
             }

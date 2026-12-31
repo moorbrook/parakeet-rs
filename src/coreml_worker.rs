@@ -686,6 +686,23 @@ pub(crate) struct WorkerProcess {
     failed: bool,
 }
 
+/// Preflight check matching the worker's `PRKV` frame limit so an oversized
+/// `vocabulary.txt` is rejected before spawning a worker process.
+pub fn validate_vocabulary_payload_size(terms: &[String], score: f32) -> Result<()> {
+    if terms.is_empty() {
+        return Ok(());
+    }
+    let payload = serde_json::to_vec(&VocabularyRequest { terms, score })
+        .context("encoding the vocabulary request")?;
+    if payload.len() > MAX_VOCABULARY_BYTES {
+        bail!(
+            "vocabulary payload is {} bytes, over the {MAX_VOCABULARY_BYTES}-byte limit",
+            payload.len()
+        );
+    }
+    Ok(())
+}
+
 impl WorkerProcess {
     pub(crate) fn new(child: Child, stdin: ChildStdin, stdout: ChildStdout) -> Result<Self> {
         let process = Self {

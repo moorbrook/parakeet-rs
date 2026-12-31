@@ -161,6 +161,13 @@ impl SettingsStore {
         self.cache.lock().clone()
     }
 
+    /// Update only the in-memory cached hotkey (e.g. when startup falls back
+    /// from a malformed saved binding to the default shortcut) so the menu,
+    /// Settings UI, and subsequent unrelated Saves see the active valid key.
+    pub fn override_cached_hotkey(&self, hotkey: &str) {
+        self.cache.lock().hotkey = hotkey.to_string();
+    }
+
     pub fn save(&self, s: &Settings) -> Result<()> {
         // Atomic write: serialise + fsync to a unique temp file in the
         // same directory, then rename over the target, then fsync the

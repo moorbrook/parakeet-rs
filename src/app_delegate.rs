@@ -255,6 +255,7 @@ fn make_standard_menu_item(
 fn install_runtime_state(mtm: MainThreadMarker) -> anyhow::Result<()> {
     let app = AppHandle::get().context("AppHandle not initialised before delegate fired")?;
 
+    crate::ax_paste::mark_main_loop_running();
     install_main_menu(mtm);
     menubar::install(mtm).context("install menu bar")?;
     hud::install(mtm);
@@ -266,10 +267,21 @@ fn install_runtime_state(mtm: MainThreadMarker) -> anyhow::Result<()> {
         hud::show_state(crate::app::DictationState::Listening);
     }
 
-    // Hotkey: press/release edges call App::on_hotkey_press / on_hotkey_release.
-    // If a corrupted or invalid hotkey was saved on disk, fall back to the
-    // default shortcut with a visible notice rather than aborting before model
-    // loading starts.
+    // Validate the saved hotkey separately from detector installation so an
+    // invalid persisted token updates the cached runtime binding (fixing menu
+    // glyphs and subsequent Saves), while a detector failure still allows
+    // model loading and menu-bar dictation.
+    let mut effective_hotkey = app.settings.load().hotkey;
+    if let Err(err) = hotkey::parse(&effective_hotkey) {
+        let fallback = crate::settings::Settings::default().hotkey;
+        log::warn!(
+            "saved hotkey {effective_hotkey:?} is invalid ({err:#}); falling back to {fallback:?}"
+        );
+        app.settings.override_cached_hotkey(&fallback);
+        menubar::set_notice("Saved hotkey invalid — using default shortcut");
+        effective_hotkey = fallback;
+    }
+
     let app_for_press = Arc::clone(&app);
     let app_for_release = Arc::clone(&app);
     let on_press: hotkey::EventFn = Arc::new(move || {
@@ -280,26 +292,19 @@ fn install_runtime_state(mtm: MainThreadMarker) -> anyhow::Result<()> {
         }
     });
     let on_release: hotkey::EventFn = Arc::new(move || app_for_release.on_hotkey_release());
-    let configured_hotkey = app.settings.load().hotkey;
-    let hotkey_handle = match hotkey::register(
-        &configured_hotkey,
-        Arc::clone(&on_press),
-        Arc::clone(&on_release),
-        mtm,
-    ) {
-        Ok(handle) => handle,
+    let input_monitoring_granted = match hotkey::register(&effective_hotkey, on_press, on_release, mtm)
+    {
+        Ok(handle) => {
+            let granted = handle.input_monitoring_granted_at_registration();
+            *app.hotkey.lock() = Some(handle);
+            granted
+        }
         Err(err) => {
-            let fallback = crate::settings::Settings::default().hotkey;
-            log::warn!(
-                "saved hotkey {configured_hotkey:?} is invalid ({err:#}); falling back to {fallback:?}"
-            );
-            menubar::set_notice("Saved hotkey invalid — using default shortcut");
-            hotkey::register(&fallback, on_press, on_release, mtm)
-                .context("register fallback global hotkey")?
+            log::error!("global hotkey detector failed ({err:#}); menu-bar dictation remains active");
+            menubar::set_notice("Global shortcut unavailable — use menu bar to dictate");
+            permissions::input_monitoring_granted()
         }
     };
-    let input_monitoring_granted = hotkey_handle.input_monitoring_granted_at_registration();
-    *app.hotkey.lock() = Some(hotkey_handle);
 
     // Tokio runtime drives the model download + spawn_blocking ASR
     // load. Forgotten on purpose — see `main.rs` for the lifetime

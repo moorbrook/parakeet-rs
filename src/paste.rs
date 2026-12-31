@@ -89,6 +89,8 @@ mod tests {
         let target = FocusTarget {
             pid: 42,
             bundle_id: Some("com.apple.Notes".into()),
+            ax_element: None,
+            selection: None,
         };
         deliver_via("hello world", Some(&target), &mut sink).unwrap();
         assert_eq!(sink.calls, vec![("hello world".to_string(), Some(target))]);

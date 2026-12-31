@@ -5,26 +5,30 @@
 //! modifier flags (`CGEventFlagNull`) so held physical modifiers (such as a
 //! release edge from `⌘⇧Space` or an active Caps Lock state) never turn
 //! inserted text into shortcuts. Strings are split into <=20 UTF-16 code-unit
-//! chunks preserving scalar/surrogate/combining/CRLF boundaries, and preflight
-//! checks guard against Secure Keyboard Entry, revoked post-event access,
-//! focus changes during delayed transcription/rewrite, and multiline injection
-//! into terminal emulators.
+//! chunks preserving extended grapheme clusters (combining marks, regional-
+//! indicator flags, ZWJ sequences, CRLF). Preflight and per-chunk checks guard
+//! against Secure Keyboard Entry, `AXSecureTextField`, revoked post-event
+//! access, focus/field/selection changes, and unsafe control characters
+//! (`\t`, `\n`, `\r`) outside positively verified multiline editors.
 
 use std::borrow::Cow;
 use std::ffi::c_void;
 use std::fmt;
 use std::ptr;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use core_foundation::base::{CFRelease, CFTypeRef, TCFType};
+use core_foundation::base::{CFEqual, CFRetain, CFRelease, CFTypeRef, TCFType};
 use core_foundation::string::CFString;
 use core_graphics::event::{CGEvent, CGEventFlags, CGEventTapLocation};
 use core_graphics::event_source::{CGEventSource, CGEventSourceStateID};
+use dispatch2::DispatchQueue;
 use objc2::msg_send;
 use objc2::rc::{autoreleasepool, Retained};
 use objc2::runtime::AnyObject;
 use objc2_app_kit::NSWorkspace;
-use objc2_foundation::NSString;
+use objc2_foundation::{MainThreadMarker, NSString};
+use unicode_normalization::char::is_combining_mark;
 
 /// Conservative per-event UTF-16 code-unit ceiling for
 /// `CGEventKeyboardSetUnicodeString`. Receiver frameworks (AppKit, Chromium,
@@ -36,49 +40,125 @@ pub const MAX_EVENT_UTF16_UNITS: usize = 20;
 /// preventing receiver event queues from dropping or reordering rapid bursts.
 const MULTI_CHUNK_PACING: Duration = Duration::from_micros(500);
 
-/// Captured foreground application identity used to confirm focus has not
-/// moved to a different app between speech end and delivery.
+/// Set to `true` once `NSApplication` has launched and is pumping the main
+/// queue so background workers can safely bounce Carbon HIToolbox queries
+/// (`IsSecureEventInputEnabled`) onto the main queue without deadlocking
+/// headless unit tests that have no main run loop.
+static MAIN_LOOP_RUNNING: AtomicBool = AtomicBool::new(false);
+
+pub fn mark_main_loop_running() {
+    MAIN_LOOP_RUNNING.store(true, Ordering::Release);
+}
+
+/// Owned, retained Accessibility UI element reference (`AXUIElementRef`).
+/// CoreFoundation UI elements are immutable value handles that support
+/// cross-thread `CFRetain` / `CFEqual` / `CFRelease`.
+pub struct AxElementHandle(CFTypeRef);
+
+// SAFETY: `AXUIElementRef` is an immutable CoreFoundation handle wrapping a
+// target PID + element token; `CFRetain`, `CFEqual`, and `CFRelease` are
+// thread-safe per CoreFoundation's threading contract.
+unsafe impl Send for AxElementHandle {}
+// SAFETY: same immutable CF handle contract; no unsynchronized mutation occurs.
+unsafe impl Sync for AxElementHandle {}
+
+impl Clone for AxElementHandle {
+    fn clone(&self) -> Self {
+        // SAFETY: `self.0` is a live retained `AXUIElementRef`.
+        let retained = unsafe { CFRetain(self.0) };
+        Self(retained)
+    }
+}
+
+impl PartialEq for AxElementHandle {
+    fn eq(&self, other: &Self) -> bool {
+        // SAFETY: both pointers are live retained CoreFoundation objects.
+        unsafe { CFEqual(self.0, other.0) != 0 }
+    }
+}
+
+impl Eq for AxElementHandle {}
+
+impl fmt::Debug for AxElementHandle {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("AxElementHandle").field(&self.0).finish()
+    }
+}
+
+impl Drop for AxElementHandle {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            // SAFETY: `self.0` was obtained via Create/Copy/CFRetain and is
+            // released once here.
+            unsafe { CFRelease(self.0) };
+        }
+    }
+}
+
+/// Accessibility selection range (`location`, `length`) in UTF-16 code units.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct SelectionRange {
+    pub location: isize,
+    pub length: isize,
+}
+
+/// Captured foreground application + focused AX element/selection snapshot used
+/// to confirm focus has not moved to a different app, field, or selection
+/// between speech end and delivery.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct FocusTarget {
     pub pid: i32,
     pub bundle_id: Option<String>,
+    pub ax_element: Option<AxElementHandle>,
+    pub selection: Option<SelectionRange>,
 }
 
-/// Typed delivery failure so the app can distinguish safety-withheld Secure
-/// Keyboard Entry from recoverable failures that should rescue to clipboard.
+/// Typed delivery failure carrying the exact unsent suffix (when clipboard
+/// rescue is allowed) so the app never rescues protected text or duplicates an
+/// already-typed prefix.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum DeliveryError {
-    /// macOS Secure Keyboard Entry is active (e.g. password field or secure
-    /// terminal mode): withhold both synthetic typing and automatic clipboard
-    /// writes.
+    /// macOS Secure Keyboard Entry or an `AXSecureTextField` is active:
+    /// withhold both synthetic typing and automatic clipboard writes.
     SecureInput,
     /// Post-event Accessibility access is missing or was revoked mid-session.
-    AccessibilityDenied,
-    /// Focus moved to another application (or into Parakeet itself) while
-    /// recognition or rewrite was running.
-    FocusChanged,
-    /// Text contains line breaks while targeting a terminal emulator where
-    /// synthetic newlines would execute commands without bracketed paste.
-    MultilineInTerminal,
-    /// Quartz event source or keyboard event construction failed before any
-    /// event was posted.
-    EventCreationFailed(String),
+    AccessibilityDenied { unsent: String },
+    /// Foreground app, focused element, or selection changed (or could not be
+    /// verified) before or during delivery.
+    FocusChanged { unsent: String },
+    /// Text contains Tab or line breaks targeting an app/field not positively
+    /// confirmed to accept them literally without submitting or moving focus.
+    ControlCharsRequirePaste { unsent: String },
+    /// A single extended grapheme cluster exceeded the per-event UTF-16 cap
+    /// or Quartz event construction failed before posting.
+    EventCreationFailed { message: String, unsent: String },
 }
 
 impl DeliveryError {
-    /// Whether the caller should rescue the unsent transcript to the clipboard.
-    pub fn should_rescue_to_clipboard(&self) -> bool {
-        !matches!(self, Self::SecureInput)
+    /// Exact unsent text eligible for clipboard rescue, or `None` when rescue
+    /// must be withheld (`SecureInput`).
+    pub fn unsent_for_clipboard(&self) -> Option<&str> {
+        match self {
+            Self::SecureInput => None,
+            Self::AccessibilityDenied { unsent }
+            | Self::FocusChanged { unsent }
+            | Self::ControlCharsRequirePaste { unsent }
+            | Self::EventCreationFailed { unsent, .. } => Some(unsent.as_str()),
+        }
     }
 
     /// Short status-bar notice describing why automatic delivery stopped.
     pub fn user_notice(&self) -> &'static str {
         match self {
             Self::SecureInput => "Secure input active — paste withheld",
-            Self::AccessibilityDenied => "Accessibility blocked — transcript on clipboard (⌘V)",
-            Self::FocusChanged => "Focus changed — transcript on clipboard (⌘V)",
-            Self::MultilineInTerminal => "Multiline text in terminal — copied to clipboard (⌘V)",
-            Self::EventCreationFailed(_) => "Paste blocked — transcript on clipboard (⌘V)",
+            Self::AccessibilityDenied { .. } => {
+                "Accessibility blocked — transcript on clipboard (⌘V)"
+            }
+            Self::FocusChanged { .. } => "Focus changed — transcript on clipboard (⌘V)",
+            Self::ControlCharsRequirePaste { .. } => {
+                "Multiline/tabbed text copied to clipboard (⌘V)"
+            }
+            Self::EventCreationFailed { .. } => "Paste blocked — transcript on clipboard (⌘V)",
         }
     }
 }
@@ -86,30 +166,38 @@ impl DeliveryError {
 impl fmt::Display for DeliveryError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::SecureInput => f.write_str("Secure Keyboard Entry is active"),
-            Self::AccessibilityDenied => f.write_str("CGPreflightPostEventAccess returned false"),
-            Self::FocusChanged => f.write_str("focused application changed before delivery"),
-            Self::MultilineInTerminal => {
-                f.write_str("refusing to type multiline text into terminal emulator")
+            Self::SecureInput => f.write_str("Secure Keyboard Entry or secure text field active"),
+            Self::AccessibilityDenied { .. } => {
+                f.write_str("CGPreflightPostEventAccess returned false")
             }
-            Self::EventCreationFailed(msg) => write!(f, "CGEvent creation failed: {msg}"),
+            Self::FocusChanged { .. } => {
+                f.write_str("focused application/field changed or could not be verified")
+            }
+            Self::ControlCharsRequirePaste { .. } => {
+                f.write_str("text contains control characters requiring manual paste")
+            }
+            Self::EventCreationFailed { message, .. } => {
+                write!(f, "CGEvent delivery error: {message}")
+            }
         }
     }
 }
 
 impl std::error::Error for DeliveryError {}
 
+// Carbon `Boolean` is `unsigned char` (`u8`), never Rust `bool` (MacTypes.h:311).
+// `IsSecureEventInputEnabled` is marked non-thread-safe in CarbonEventsCore.h:3056,
+// so off-main callers bounce synchronously to the main queue once the run loop
+// is active.
 #[link(name = "Carbon", kind = "framework")]
 unsafe extern "C" {
-    fn IsSecureEventInputEnabled() -> bool;
+    fn IsSecureEventInputEnabled() -> u8;
 }
 
 unsafe extern "C" {
     fn CGPreflightPostEventAccess() -> bool;
 }
 
-// Read-only Accessibility FFI for checking the single character immediately
-// before the caret so successive dictations do not glue together (`First.Second.`).
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
 struct CFRange {
@@ -119,6 +207,12 @@ struct CFRange {
 
 const K_AX_ERROR_SUCCESS: i32 = 0;
 const K_AX_VALUE_CF_RANGE_TYPE: u32 = 4;
+
+#[link(name = "CoreFoundation", kind = "framework")]
+unsafe extern "C" {
+    fn CFStringGetLength(the_string: CFTypeRef) -> isize;
+    fn CFStringGetCharacters(the_string: CFTypeRef, range: CFRange, buffer: *mut u16);
+}
 
 #[link(name = "ApplicationServices", kind = "framework")]
 unsafe extern "C" {
@@ -136,14 +230,26 @@ unsafe extern "C" {
         result: *mut CFTypeRef,
     ) -> i32;
     fn AXValueCreate(value_type: u32, value_ptr: *const c_void) -> CFTypeRef;
-    fn AXValueGetValue(value: CFTypeRef, value_type: u32, value_ptr: *mut c_void) -> bool;
+    fn AXValueGetValue(value: CFTypeRef, value_type: u32, value_ptr: *mut c_void) -> u8;
 }
 
 /// True while macOS Secure Keyboard Entry is active anywhere in the session.
+/// Bounces to the main queue when called off-main once the AppKit run loop is
+/// running, honoring `CarbonEventsCore.h`'s main-thread-only contract.
 pub fn is_secure_event_input_enabled() -> bool {
-    // SAFETY: `IsSecureEventInputEnabled` is a thread-safe Carbon HIToolbox
-    // query taking no arguments.
-    unsafe { IsSecureEventInputEnabled() }
+    if MainThreadMarker::new().is_some() {
+        // SAFETY: executing on the main thread; Carbon `Boolean` is `u8`.
+        return unsafe { IsSecureEventInputEnabled() != 0 };
+    }
+    if MAIN_LOOP_RUNNING.load(Ordering::Acquire) {
+        let mut enabled = false;
+        DispatchQueue::main().exec_sync(|| {
+            // SAFETY: executing on the main queue; Carbon `Boolean` is `u8`.
+            enabled = unsafe { IsSecureEventInputEnabled() != 0 };
+        });
+        return enabled;
+    }
+    false
 }
 
 /// True when the process currently has Accessibility / post-event permission.
@@ -153,58 +259,77 @@ pub fn has_post_event_access() -> bool {
 }
 
 /// Snapshot the currently frontmost macOS application (PID + bundle ID).
-pub fn frontmost_app() -> Option<FocusTarget> {
+pub fn frontmost_app() -> Option<(i32, Option<String>)> {
     autoreleasepool(|_| {
         let workspace = NSWorkspace::sharedWorkspace();
         // SAFETY: `frontmostApplication` returns an optional retained/autoreleased
-        // `NSRunningApplication` object on any thread; `processIdentifier` returns
-        // `pid_t` (`i32`) and `bundleIdentifier` returns an optional `NSString`.
-        let app: Option<Retained<AnyObject>> = unsafe { msg_send![&workspace, frontmostApplication] };
+        // `NSRunningApplication`.
+        let app: Option<Retained<AnyObject>> =
+            unsafe { msg_send![&workspace, frontmostApplication] };
         let app = app?;
-        // SAFETY: `app` is a valid retained `NSRunningApplication`; `processIdentifier` returns `pid_t` (`i32`).
+        // SAFETY: `app` is a valid retained `NSRunningApplication`; `processIdentifier` returns `pid_t`.
         let pid: i32 = unsafe { msg_send![&app, processIdentifier] };
-        // SAFETY: `app` is a valid retained `NSRunningApplication`; `bundleIdentifier` returns an optional `NSString`.
-        let bundle_ns: Option<Retained<NSString>> = unsafe { msg_send![&app, bundleIdentifier] };
-        Some(FocusTarget {
-            pid,
-            bundle_id: bundle_ns.map(|s| s.to_string()),
-        })
+        // SAFETY: `app` is a valid retained `NSRunningApplication`; `bundleIdentifier` returns optional `NSString`.
+        let bundle_ns: Option<Retained<NSString>> =
+            unsafe { msg_send![&app, bundleIdentifier] };
+        Some((pid, bundle_ns.map(|s| s.to_string())))
     })
 }
 
-/// Terminal emulators where raw synthetic newlines execute shell commands
-/// without going through bracketed-paste confirmation.
-pub fn is_terminal_bundle(bundle_id: &str) -> bool {
+/// Capture the full target snapshot (frontmost app PID + bundle ID + focused
+/// AX element + selection range) at dictation end before any blocking ASR or
+/// rewrite runs.
+pub fn capture_focus_target() -> Option<FocusTarget> {
+    let (pid, bundle_id) = frontmost_app()?;
+    let ax = ax_focused_context(false);
+    Some(FocusTarget {
+        pid,
+        bundle_id,
+        ax_element: ax.element,
+        selection: ax.selection,
+    })
+}
+
+/// Positively identified multiline plain/rich-text editors where literal
+/// newlines in `AXTextArea` views do not execute commands or submit forms.
+/// Unknown apps, terminals (including Ghostty, Rex, iTerm, Terminal, Warp,
+/// Kitty, WezTerm, IDE integrated terminals), and chat apps are excluded and
+/// route multiline text to clipboard rescue instead.
+pub fn is_safe_multiline_editor(bundle_id: &str) -> bool {
     matches!(
         bundle_id,
-        "com.mitchellh.ghostty"
-            | "com.apple.Terminal"
-            | "com.googlecode.iterm2"
-            | "dev.warp.Warp-Stable"
-            | "dev.warp.Warp"
-            | "org.alacritty"
-            | "net.kovidgoyal.kitty"
-            | "com.github.wez.wezterm"
-            | "co.zeit.hyper"
-            | "org.tabby"
-            | "io.alacritty"
+        "com.apple.Notes"
+            | "com.apple.TextEdit"
+            | "com.apple.mail"
+            | "md.obsidian"
+            | "com.apple.iWork.Pages"
     )
 }
 
 /// Whether prepending a single space avoids gluing `next_text` onto the
-/// character immediately before the caret (`prev_char`).
-///
-/// Only inserts a space when the context is positively known to be prose
-/// (`prev_char` is a word or closing/sentence punctuation character and
-/// `next_text` opens a word or quoted/parenthesized phrase). Unknown contexts
-/// (`None`), existing whitespace, and opening punctuation are left untouched.
-pub fn needs_leading_space(prev_char: Option<char>, next_text: &str) -> bool {
+/// character immediately before the caret (`prev_char`), without corrupting
+/// replacement selections (`foobar` -> `foo baz`) or numeric/identifier
+/// continuations (`3.5` -> `3. 5`).
+pub fn needs_leading_space(
+    prev_prev: Option<char>,
+    prev_char: Option<char>,
+    selection_non_empty: bool,
+    next_text: &str,
+) -> bool {
+    if selection_non_empty {
+        return false;
+    }
     let Some(prev) = prev_char else {
         return false;
     };
     let Some(next) = next_text.chars().next() else {
         return false;
     };
+    // Never insert a space after a decimal point before digits (`3.` + `5` or
+    // `.` + `5`), or after a digit-dot sequence (`3.` + `something`).
+    if prev == '.' && (next.is_ascii_digit() || prev_prev.is_some_and(|c| c.is_ascii_digit())) {
+        return false;
+    }
     let prev_ends_prose = prev.is_alphanumeric()
         || matches!(
             prev,
@@ -215,31 +340,120 @@ pub fn needs_leading_space(prev_char: Option<char>, next_text: &str) -> bool {
     prev_ends_prose && next_starts_word
 }
 
-/// Read-only Accessibility snapshot of the focused UI element: whether it is a
-/// password field (`AXSecureTextField`) and the character immediately before
-/// the caret (when readable within 50 ms).
-#[derive(Default)]
-struct FocusedAxContext {
-    is_secure_field: bool,
-    char_before_caret: Option<char>,
+/// Decode the character ending at `last_unit`, using `prev_unit` ONLY when
+/// `last_unit` is a UTF-16 trailing low surrogate (`0xDC00..=0xDFFF`). Returns
+/// `None` on unpaired surrogates instead of panicking.
+pub fn decode_ax_utf16_tail(last_unit: u16, prev_unit: Option<u16>) -> Option<char> {
+    if (0xDC00..=0xDFFF).contains(&last_unit) {
+        let hi = prev_unit?;
+        if !(0xD800..=0xDBFF).contains(&hi) {
+            return None;
+        }
+        char::decode_utf16([hi, last_unit]).next()?.ok()
+    } else if (0xD800..=0xDBFF).contains(&last_unit) {
+        None
+    } else {
+        char::decode_utf16([last_unit]).next()?.ok()
+    }
 }
 
-/// Query the focused element's subrole and the character immediately before
-/// its selection via Accessibility, with a 50 ms IPC timeout. Returns default
-/// (`is_secure_field: false, char_before_caret: None`) whenever the element is
-/// unreadable or does not expose AX text ranges.
-fn ax_focused_context() -> FocusedAxContext {
-    struct CfGuard(CFTypeRef);
-    impl Drop for CfGuard {
-        fn drop(&mut self) {
-            if !self.0.is_null() {
-                // SAFETY: `self.0` was created/retained by a CoreFoundation or
-                // Accessibility Copy/Create function and is released once here.
-                unsafe { CFRelease(self.0) };
-            }
+struct CfGuard(CFTypeRef);
+impl Drop for CfGuard {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            // SAFETY: `self.0` was created/retained by a CoreFoundation or
+            // Accessibility Copy/Create function and is released once here.
+            unsafe { CFRelease(self.0) };
         }
     }
+}
 
+/// Read a single UTF-16 code unit at `location` from `focused_elem` via
+/// `AXStringForRange` + `CFStringGetCharacters`, never invoking UTF-8
+/// conversion on potentially split surrogate pairs.
+fn ax_read_single_utf16(focused_elem: *mut c_void, location: isize) -> Option<u16> {
+    if location < 0 {
+        return None;
+    }
+    let probe_range = CFRange {
+        location,
+        length: 1,
+    };
+    // SAFETY: `probe_range` matches `kAXValueCFRangeType`.
+    let ax_range = unsafe {
+        AXValueCreate(
+            K_AX_VALUE_CF_RANGE_TYPE,
+            (&probe_range as *const CFRange).cast(),
+        )
+    };
+    if ax_range.is_null() {
+        return None;
+    }
+    let _ax_range_guard = CfGuard(ax_range);
+
+    let str_attr = CFString::new("AXStringForRange");
+    let mut out_str: CFTypeRef = ptr::null();
+    // SAFETY: valid focused element, valid CFString attribute, valid AXValueRef.
+    let err = unsafe {
+        AXUIElementCopyParameterizedAttributeValue(
+            focused_elem,
+            str_attr.as_concrete_TypeRef().cast(),
+            ax_range,
+            &mut out_str,
+        )
+    };
+    if err != K_AX_ERROR_SUCCESS || out_str.is_null() {
+        return None;
+    }
+    let _str_guard = CfGuard(out_str);
+    // SAFETY: `AXStringForRange` returns a `CFStringRef` on success.
+    let len = unsafe { CFStringGetLength(out_str) };
+    if len <= 0 {
+        return None;
+    }
+    let mut unit: u16 = 0;
+    let range = CFRange {
+        location: len - 1,
+        length: 1,
+    };
+    // SAFETY: `out_str` is a valid CFString of length >= 1; `unit` holds 1 u16.
+    unsafe { CFStringGetCharacters(out_str, range, &mut unit) };
+    Some(unit)
+}
+
+/// Read the single character ending immediately before `utf16_end`, returning
+/// `(ch, next_end_location)` where `next_end_location` is the UTF-16 offset
+/// immediately before `ch`. Never panics on surrogate boundaries (e.g. `😀a`).
+fn ax_read_char_before(focused_elem: *mut c_void, utf16_end: isize) -> Option<(char, isize)> {
+    if utf16_end <= 0 {
+        return None;
+    }
+    let last_unit = ax_read_single_utf16(focused_elem, utf16_end - 1)?;
+    if (0xDC00..=0xDFFF).contains(&last_unit) {
+        let prev_unit = ax_read_single_utf16(focused_elem, utf16_end - 2)?;
+        let ch = decode_ax_utf16_tail(last_unit, Some(prev_unit))?;
+        Some((ch, utf16_end - 2))
+    } else {
+        let ch = decode_ax_utf16_tail(last_unit, None)?;
+        Some((ch, utf16_end - 1))
+    }
+}
+
+/// Read-only Accessibility snapshot of the focused UI element.
+#[derive(Default)]
+struct FocusedAxContext {
+    element: Option<AxElementHandle>,
+    is_secure_field: bool,
+    is_multiline_text_area: bool,
+    selection: Option<SelectionRange>,
+    prev_char: Option<char>,
+    prev_prev_char: Option<char>,
+}
+
+/// Query the focused element's identity, security subrole, role, selection
+/// range, and optionally the 1–2 characters immediately before the caret,
+/// bounded by a 50 ms AX IPC timeout.
+fn ax_focused_context(read_context_chars: bool) -> FocusedAxContext {
     let mut ctx = FocusedAxContext::default();
 
     // SAFETY: `AXUIElementCreateSystemWide` returns an owned AXUIElementRef.
@@ -264,13 +478,12 @@ fn ax_focused_context() -> FocusedAxContext {
     if err != K_AX_ERROR_SUCCESS || focused_ref.is_null() {
         return ctx;
     }
-    let _focused_guard = CfGuard(focused_ref);
+    let focused_handle = AxElementHandle(focused_ref);
     let focused_elem = focused_ref as *mut c_void;
     // SAFETY: valid AXUIElementRef; caps IPC wait to 50 ms.
     unsafe { AXUIElementSetMessagingTimeout(focused_elem, 0.05) };
+    ctx.element = Some(focused_handle);
 
-    // Check AXSubrole == "AXSecureTextField" so password fields are caught even
-    // when the host app hasn't turned on global Secure Keyboard Entry.
     let subrole_attr = CFString::new("AXSubrole");
     let mut subrole_ref: CFTypeRef = ptr::null();
     // SAFETY: valid focused element, valid CFString attribute, valid out pointer.
@@ -290,6 +503,22 @@ fn ax_focused_context() -> FocusedAxContext {
         }
     }
 
+    let role_attr = CFString::new("AXRole");
+    let mut role_ref: CFTypeRef = ptr::null();
+    // SAFETY: valid focused element, valid CFString attribute, valid out pointer.
+    let role_err = unsafe {
+        AXUIElementCopyAttributeValue(
+            focused_elem,
+            role_attr.as_concrete_TypeRef().cast(),
+            &mut role_ref,
+        )
+    };
+    if role_err == K_AX_ERROR_SUCCESS && !role_ref.is_null() {
+        // SAFETY: `AXRole` is a retained `CFStringRef` on success.
+        let role = unsafe { CFString::wrap_under_create_rule(role_ref.cast()) };
+        ctx.is_multiline_text_area = role == "AXTextArea";
+    }
+
     let range_attr = CFString::new("AXSelectedTextRange");
     let mut range_val: CFTypeRef = ptr::null();
     // SAFETY: valid focused element, valid CFString attribute, valid out pointer.
@@ -306,167 +535,235 @@ fn ax_focused_context() -> FocusedAxContext {
     let _range_guard = CfGuard(range_val);
 
     let mut sel = CFRange::default();
-    // SAFETY: `range_val` is an AXValueRef; `sel` matches `kAXValueCFRangeType`.
+    // SAFETY: `range_val` is an AXValueRef; `sel` matches `kAXValueCFRangeType`;
+    // AX `Boolean` is `u8`.
     let got_range = unsafe {
         AXValueGetValue(
             range_val,
             K_AX_VALUE_CF_RANGE_TYPE,
             (&mut sel as *mut CFRange).cast(),
-        )
+        ) != 0
     };
-    if !got_range || sel.location <= 0 {
+    if !got_range || sel.location < 0 || sel.length < 0 {
         return ctx;
     }
+    ctx.selection = Some(SelectionRange {
+        location: sel.location,
+        length: sel.length,
+    });
 
-    // Read up to 2 UTF-16 code units before `sel.location` (handles surrogate pairs).
-    let read_len = sel.location.min(2);
-    let probe_range = CFRange {
-        location: sel.location - read_len,
-        length: read_len,
-    };
-    // SAFETY: `probe_range` matches `kAXValueCFRangeType`.
-    let ax_range = unsafe {
-        AXValueCreate(
-            K_AX_VALUE_CF_RANGE_TYPE,
-            (&probe_range as *const CFRange).cast(),
-        )
-    };
-    if ax_range.is_null() {
-        return ctx;
+    if read_context_chars && sel.length == 0 && sel.location > 0 {
+        if let Some((prev, next_end)) = ax_read_char_before(focused_elem, sel.location) {
+            ctx.prev_char = Some(prev);
+            if prev == '.' && next_end > 0 {
+                if let Some((prev_prev, _)) = ax_read_char_before(focused_elem, next_end) {
+                    ctx.prev_prev_char = Some(prev_prev);
+                }
+            }
+        }
     }
-    let _ax_range_guard = CfGuard(ax_range);
-
-    let str_attr = CFString::new("AXStringForRange");
-    let mut out_str: CFTypeRef = ptr::null();
-    // SAFETY: valid focused element, valid CFString parameterized attribute, valid AXValueRef.
-    let err = unsafe {
-        AXUIElementCopyParameterizedAttributeValue(
-            focused_elem,
-            str_attr.as_concrete_TypeRef().cast(),
-            ax_range,
-            &mut out_str,
-        )
-    };
-    if err != K_AX_ERROR_SUCCESS || out_str.is_null() {
-        return ctx;
-    }
-    // SAFETY: `AXStringForRange` returns a retained `CFStringRef` on success.
-    let cf_string = unsafe { CFString::wrap_under_create_rule(out_str.cast()) };
-    ctx.char_before_caret = cf_string.to_string().chars().last();
     ctx
 }
 
-/// Split `text` into ordered chunks for `CGEventKeyboardSetUnicodeString`:
-/// - Every chunk fits within `max_utf16_units` UTF-16 code units (preserving
-///   UTF-8 scalar / UTF-16 surrogate boundaries).
-/// - `\r\n`, `\n`, `\r`, and `\t` are emitted as standalone chunks so control
-///   characters are never glued onto ordinary text.
-/// - Extending characters (combining marks, variation selectors, ZWJ sequences,
-///   and emoji skin-tone modifiers) stay attached to their preceding base scalar
-///   whenever doing so fits within `max_utf16_units`.
-pub fn chunk_for_cgevent(text: &str, max_utf16_units: usize) -> Vec<&str> {
-    let limit = max_utf16_units.max(2);
-    let mut chunks = Vec::new();
+fn is_regional_indicator(ch: char) -> bool {
+    (0x1F1E6..=0x1F1FF).contains(&(ch as u32))
+}
+
+fn is_grapheme_extender(ch: char) -> bool {
+    let cp = ch as u32;
+    is_combining_mark(ch)
+        || matches!(
+            cp,
+            0x200D                // Zero-Width Joiner
+                | 0xFE00..=0xFE0F // Variation Selectors
+                | 0xE0100..=0xE01EF // Variation Selectors Supplement
+                | 0x1F3FB..=0x1F3FF // Emoji Fitzpatrick skin-tone modifiers
+                | 0xE0020..=0xE007F // Emoji tag characters
+                | 0x1160..=0x11FF // Hangul Jungseong/Jongseong Jamo
+        )
+}
+
+/// Iterate extended grapheme cluster byte slices of `text` in a single pass.
+/// Keeps CRLF, Unicode combining marks (`Mn`/`Mc`/`Me`, including Arabic and
+/// Devanagari vowel signs), paired regional-indicator flags (`🇺🇸`), ZWJ
+/// emoji sequences, variation selectors, and skin-tone modifiers intact.
+fn grapheme_clusters(text: &str) -> Vec<(usize, &str)> {
+    let mut clusters = Vec::new();
     let bytes = text.as_bytes();
     let mut i = 0;
 
     while i < bytes.len() {
-        // Isolate CRLF / LF / CR / Tab as standalone chunks.
-        if bytes[i] == b'\r' {
-            if i + 1 < bytes.len() && bytes[i + 1] == b'\n' {
-                chunks.push(&text[i..i + 2]);
-                i += 2;
-            } else {
-                chunks.push(&text[i..i + 1]);
-                i += 1;
-            }
+        if bytes[i] == b'\r' && i + 1 < bytes.len() && bytes[i + 1] == b'\n' {
+            clusters.push((i, &text[i..i + 2]));
+            i += 2;
             continue;
         }
-        if bytes[i] == b'\n' || bytes[i] == b'\t' {
-            chunks.push(&text[i..i + 1]);
-            i += 1;
-            continue;
-        }
-
-        // Accumulate non-control scalars up to `limit` UTF-16 code units,
-        // keeping grapheme-extending clusters together when possible.
         let start = i;
-        let mut units = 0usize;
-        while i < bytes.len() {
-            if matches!(bytes[i], b'\r' | b'\n' | b'\t') {
-                break;
-            }
-            let cluster_start = i;
-            let mut cluster_end = i;
-            let mut cluster_units = 0usize;
-            let mut chars = text[i..].char_indices();
-            if let Some((_, first)) = chars.next() {
-                cluster_end = i + first.len_utf8();
-                cluster_units = first.len_utf16();
-                let mut prev_was_zwj = first == '\u{200D}';
-                for (rel_idx, ch) in chars {
-                    if matches!(ch, '\r' | '\n' | '\t') {
-                        break;
-                    }
-                    if prev_was_zwj || is_cluster_extender(ch) {
-                        cluster_end = i + rel_idx + ch.len_utf8();
-                        cluster_units += ch.len_utf16();
-                        prev_was_zwj = ch == '\u{200D}';
-                    } else {
-                        break;
-                    }
-                }
-            }
+        let mut chars = text[i..].char_indices();
+        let Some((_, first)) = chars.next() else {
+            break;
+        };
+        let mut end = start + first.len_utf8();
+        let mut prev_was_zwj = first == '\u{200D}';
+        let mut ri_count = usize::from(is_regional_indicator(first));
 
-            if units > 0 && units + cluster_units > limit {
+        for (rel_idx, ch) in chars {
+            if matches!(ch, '\r' | '\n') {
                 break;
             }
-            if units == 0 && cluster_units > limit {
-                // Single grapheme cluster exceeds `limit` (pathological ZWJ
-                // sequence): split cleanly on scalar boundaries so we still
-                // respect `limit` without ever splitting a UTF-16 surrogate.
-                let mut s_end = cluster_start;
-                let mut s_units = 0;
-                for (rel_idx, ch) in text[cluster_start..cluster_end].char_indices() {
-                    let u = ch.len_utf16();
-                    if s_units > 0 && s_units + u > limit {
-                        break;
-                    }
-                    s_end = cluster_start + rel_idx + ch.len_utf8();
-                    s_units += u;
-                }
-                i = s_end;
+            if ri_count == 1 && is_regional_indicator(ch) {
+                end = start + rel_idx + ch.len_utf8();
+                ri_count = 2;
+                prev_was_zwj = false;
+                continue;
+            }
+            if prev_was_zwj || is_grapheme_extender(ch) {
+                end = start + rel_idx + ch.len_utf8();
+                prev_was_zwj = ch == '\u{200D}';
+                ri_count = 0;
+            } else {
                 break;
             }
-            i = cluster_end;
-            units += cluster_units;
         }
-        if i > start {
-            chunks.push(&text[start..i]);
+        clusters.push((start, &text[start..end]));
+        i = end;
+    }
+
+    clusters
+}
+
+/// Pack `text` into ordered `(byte_offset, slice)` chunks for
+/// `CGEventKeyboardSetUnicodeString`, each fitting within `max_utf16_units`
+/// UTF-16 code units without ever splitting an extended grapheme cluster or
+/// UTF-16 surrogate pair.
+///
+/// Returns `Err` if any single extended grapheme cluster exceeds
+/// `max_utf16_units` so the caller can rescue the full buffer before posting
+/// anything.
+pub fn chunk_for_cgevent(
+    text: &str,
+    max_utf16_units: usize,
+) -> Result<Vec<(usize, &str)>, String> {
+    let limit = max_utf16_units.max(2);
+    let clusters = grapheme_clusters(text);
+    let mut chunks = Vec::new();
+    let mut chunk_start: Option<usize> = None;
+    let mut chunk_end: usize = 0;
+    let mut chunk_units: usize = 0;
+
+    for (offset, cluster) in clusters {
+        let units = cluster.encode_utf16().count();
+        if units > limit {
+            return Err(format!(
+                "single grapheme cluster ({units} UTF-16 units) exceeds {limit}-unit event cap"
+            ));
+        }
+        if let Some(start) = chunk_start {
+            if chunk_units + units > limit {
+                chunks.push((start, &text[start..chunk_end]));
+                chunk_start = Some(offset);
+                chunk_end = offset + cluster.len();
+                chunk_units = units;
+                continue;
+            }
+            chunk_end = offset + cluster.len();
+            chunk_units += units;
+        } else {
+            chunk_start = Some(offset);
+            chunk_end = offset + cluster.len();
+            chunk_units = units;
         }
     }
 
-    chunks
+    if let Some(start) = chunk_start {
+        chunks.push((start, &text[start..chunk_end]));
+    }
+    Ok(chunks)
 }
 
-fn is_cluster_extender(ch: char) -> bool {
-    let cp = ch as u32;
-    matches!(
-        cp,
-        0x0300..=0x036F      // Combining Diacritical Marks
-            | 0x1AB0..=0x1AFF // Combining Diacritical Marks Extended
-            | 0x1DC0..=0x1DFF // Combining Diacritical Marks Supplement
-            | 0x200D          // Zero-Width Joiner
-            | 0x20D0..=0x20FF // Combining Diacritical Marks for Symbols
-            | 0xFE00..=0xFE0F // Variation Selectors
-            | 0xFE20..=0xFE2F // Combining Half Marks
-            | 0x1F3FB..=0x1F3FF // Emoji Fitzpatrick skin-tone modifiers
-    )
+fn verify_target_precondition(
+    expected_target: Option<&FocusTarget>,
+    check_selection: bool,
+    unsent_text: &str,
+) -> Result<(Option<String>, FocusedAxContext), DeliveryError> {
+    // Protected status ALWAYS takes precedence over every clipboard-eligible
+    // error (including FocusChanged) so text is never copied when a password
+    // field or Secure Keyboard Entry becomes active.
+    if is_secure_event_input_enabled() {
+        log::warn!("ax_paste: Secure Keyboard Entry active; withholding insertion");
+        return Err(DeliveryError::SecureInput);
+    }
+
+    let ax_ctx = ax_focused_context(check_selection);
+    if ax_ctx.is_secure_field {
+        log::warn!("ax_paste: focused element is AXSecureTextField; withholding insertion");
+        return Err(DeliveryError::SecureInput);
+    }
+
+    // Fail closed when the foreground application cannot be identified.
+    let Some((current_pid, current_bundle)) = frontmost_app() else {
+        log::warn!("ax_paste: foreground application unknown; withholding synthetic keystrokes");
+        return Err(DeliveryError::FocusChanged {
+            unsent: unsent_text.to_string(),
+        });
+    };
+
+    let self_pid = std::process::id() as i32;
+    if current_pid == self_pid {
+        log::warn!("ax_paste: Parakeet itself is frontmost; withholding synthetic keystrokes");
+        return Err(DeliveryError::FocusChanged {
+            unsent: unsent_text.to_string(),
+        });
+    }
+
+    if let Some(expected) = expected_target {
+        if current_pid != expected.pid {
+            log::warn!(
+                "ax_paste: focus moved from pid {} ({:?}) to pid {} ({:?}); withholding",
+                expected.pid,
+                expected.bundle_id,
+                current_pid,
+                current_bundle
+            );
+            return Err(DeliveryError::FocusChanged {
+                unsent: unsent_text.to_string(),
+            });
+        }
+        if let (Some(exp_elem), Some(cur_elem)) = (&expected.ax_element, &ax_ctx.element) {
+            if exp_elem != cur_elem {
+                log::warn!("ax_paste: focused AX element changed within pid {current_pid}; withholding");
+                return Err(DeliveryError::FocusChanged {
+                    unsent: unsent_text.to_string(),
+                });
+            }
+        }
+        if check_selection {
+            if let (Some(exp_sel), Some(cur_sel)) = (expected.selection, ax_ctx.selection) {
+                if exp_sel != cur_sel {
+                    log::warn!(
+                        "ax_paste: focused selection moved from {exp_sel:?} to {cur_sel:?}; withholding"
+                    );
+                    return Err(DeliveryError::FocusChanged {
+                        unsent: unsent_text.to_string(),
+                    });
+                }
+            }
+        }
+    }
+
+    if !has_post_event_access() {
+        log::warn!("ax_paste: CGPreflightPostEventAccess returned false; routing to clipboard rescue");
+        return Err(DeliveryError::AccessibilityDenied {
+            unsent: unsent_text.to_string(),
+        });
+    }
+
+    Ok((current_bundle, ax_ctx))
 }
 
-/// Insert `text` at the focused element's caret, verifying target focus,
-/// Secure Keyboard Entry, Accessibility access, and terminal multiline safety
-/// before posting any events.
+/// Insert `text` at the focused element's caret, verifying protection status,
+/// target focus/element/selection, Accessibility access, control-character
+/// safety, and grapheme chunking before and during posting.
 pub fn insert_text_with_target(
     text: &str,
     expected_target: Option<&FocusTarget>,
@@ -475,89 +772,93 @@ pub fn insert_text_with_target(
         return Ok(());
     }
 
-    if is_secure_event_input_enabled() {
-        log::warn!("ax_paste: Secure Keyboard Entry active; withholding insertion");
-        return Err(DeliveryError::SecureInput);
+    let (current_bundle, ax_ctx) = verify_target_precondition(expected_target, true, text)?;
+
+    // Reject Tab unconditionally (moves focus in AppKit/Web fields) and reject
+    // newlines unless targeting a positively identified multiline editor's
+    // `AXTextArea` view.
+    let has_tab = text.contains('\t');
+    let has_newline = text.contains(['\n', '\r']);
+    let safe_multiline = current_bundle
+        .as_deref()
+        .is_some_and(is_safe_multiline_editor)
+        && ax_ctx.is_multiline_text_area;
+    if has_tab || (has_newline && !safe_multiline) {
+        log::warn!(
+            "ax_paste: control chars (tab={has_tab}, nl={has_newline}) targeted at {:?} (multiline_area={}); routing to clipboard rescue",
+            current_bundle,
+            ax_ctx.is_multiline_text_area
+        );
+        return Err(DeliveryError::ControlCharsRequirePaste {
+            unsent: text.to_string(),
+        });
     }
 
-    let current_target = frontmost_app();
-    let is_terminal = current_target
-        .as_ref()
-        .and_then(|c| c.bundle_id.as_deref())
-        .is_some_and(is_terminal_bundle);
+    let selection_non_empty = ax_ctx.selection.is_some_and(|s| s.length > 0);
+    let added_leading_space = needs_leading_space(
+        ax_ctx.prev_prev_char,
+        ax_ctx.prev_char,
+        selection_non_empty,
+        text,
+    );
+    let deliver_text: Cow<'_, str> = if added_leading_space {
+        Cow::Owned(format!(" {text}"))
+    } else {
+        Cow::Borrowed(text)
+    };
 
-    if let Some(current) = &current_target {
-        let self_pid = std::process::id() as i32;
-        if current.pid == self_pid {
-            log::warn!("ax_paste: Parakeet itself is frontmost; withholding synthetic keystrokes");
-            return Err(DeliveryError::FocusChanged);
+    let preview = text_preview(&deliver_text);
+    let chunks = chunk_for_cgevent(&deliver_text, MAX_EVENT_UTF16_UNITS).map_err(|message| {
+        DeliveryError::EventCreationFailed {
+            message,
+            unsent: text.to_string(),
         }
-        if let Some(expected) = expected_target {
-            if current.pid != expected.pid {
-                log::warn!(
-                    "ax_paste: focus moved from pid {} ({:?}) to pid {} ({:?}); withholding",
-                    expected.pid,
-                    expected.bundle_id,
-                    current.pid,
-                    current.bundle_id
-                );
-                return Err(DeliveryError::FocusChanged);
-            }
-        }
-        if is_terminal && text.contains(['\n', '\r']) {
-            log::warn!(
-                "ax_paste: multiline text targeted at terminal {:?}; routing to clipboard rescue",
-                current.bundle_id
-            );
-            return Err(DeliveryError::MultilineInTerminal);
-        }
-    }
-
-    if !has_post_event_access() {
-        log::warn!("ax_paste: CGPreflightPostEventAccess returned false; routing to clipboard rescue");
-        return Err(DeliveryError::AccessibilityDenied);
-    }
-
-    let ax_ctx = ax_focused_context();
-    if ax_ctx.is_secure_field {
-        log::warn!("ax_paste: focused element is AXSecureTextField; withholding insertion");
-        return Err(DeliveryError::SecureInput);
-    }
-
-    let text: Cow<'_, str> =
-        if !is_terminal && needs_leading_space(ax_ctx.char_before_caret, text) {
-            Cow::Owned(format!(" {text}"))
-        } else {
-            Cow::Borrowed(text)
-        };
-
-    let preview = text_preview(&text);
-    let chunks = chunk_for_cgevent(&text, MAX_EVENT_UTF16_UNITS);
+    })?;
 
     // Private event source isolates synthetic insertion from physical held
     // modifiers (e.g. a lingering Command/Shift from the Hold hotkey release).
-    let source = CGEventSource::new(CGEventSourceStateID::Private)
-        .map_err(|()| DeliveryError::EventCreationFailed("CGEventSource::new failed".into()))?;
+    let source = CGEventSource::new(CGEventSourceStateID::Private).map_err(|()| {
+        DeliveryError::EventCreationFailed {
+            message: "CGEventSource::new failed".into(),
+            unsent: text.to_string(),
+        }
+    })?;
 
-    // Construct EVERY (keydown, keyup) pair before posting ANY of them so a
-    // creation failure stays atomic and never leaves half-typed text behind.
-    let mut pairs: Vec<(CGEvent, CGEvent)> = Vec::with_capacity(chunks.len());
-    for chunk in &chunks {
+    // Construct EVERY (keydown, keyup, orig_byte_offset) tuple before posting
+    // ANY event so creation errors remain atomic.
+    let mut pairs: Vec<(CGEvent, CGEvent, usize)> = Vec::with_capacity(chunks.len());
+    for (byte_offset, chunk) in &chunks {
         let keydown = CGEvent::new_keyboard_event(source.clone(), 0, true).map_err(|()| {
-            DeliveryError::EventCreationFailed("CGEventCreateKeyboardEvent keydown failed".into())
+            DeliveryError::EventCreationFailed {
+                message: "CGEventCreateKeyboardEvent keydown failed".into(),
+                unsent: text.to_string(),
+            }
         })?;
         let keyup = CGEvent::new_keyboard_event(source.clone(), 0, false).map_err(|()| {
-            DeliveryError::EventCreationFailed("CGEventCreateKeyboardEvent keyup failed".into())
+            DeliveryError::EventCreationFailed {
+                message: "CGEventCreateKeyboardEvent keyup failed".into(),
+                unsent: text.to_string(),
+            }
         })?;
         keydown.set_flags(CGEventFlags::CGEventFlagNull);
         keyup.set_flags(CGEventFlags::CGEventFlagNull);
         keydown.set_string(chunk);
         keyup.set_string("");
-        pairs.push((keydown, keyup));
+        let orig_offset = if added_leading_space {
+            byte_offset.saturating_sub(1)
+        } else {
+            *byte_offset
+        };
+        pairs.push((keydown, keyup, orig_offset));
     }
 
     let chunk_count = pairs.len();
-    for (idx, (keydown, keyup)) in pairs.into_iter().enumerate() {
+    for (idx, (keydown, keyup, orig_offset)) in pairs.into_iter().enumerate() {
+        // Re-verify protection, foreground PID/element, and post access right
+        // before every chunk so a focus switch or Secure Input toggle mid-burst
+        // halts immediately and rescues only the unposted suffix.
+        let unsent_slice = &text[orig_offset..];
+        let _ = verify_target_precondition(expected_target, idx == 0, unsent_slice)?;
         keydown.post(CGEventTapLocation::AnnotatedSession);
         keyup.post(CGEventTapLocation::AnnotatedSession);
         if idx + 1 < chunk_count {
@@ -567,7 +868,7 @@ pub fn insert_text_with_target(
 
     log::info!(
         "ax_paste: keystroke posted ({} chars in {chunk_count} chunk(s): {preview}) → AnnotatedSession",
-        text.len()
+        deliver_text.len()
     );
     Ok(())
 }
@@ -599,19 +900,25 @@ fn text_preview(text: &str) -> String {
 mod tests {
     use super::*;
 
+    fn chunk_slices(text: &str, max_units: usize) -> Vec<&str> {
+        chunk_for_cgevent(text, max_units)
+            .unwrap()
+            .into_iter()
+            .map(|(_, s)| s)
+            .collect()
+    }
+
     #[test]
     fn chunking_respects_utf16_limit_and_preserves_surrogate_pairs() {
-        // Emoji take 2 UTF-16 code units each; 11 emojis = 22 UTF-16 units -> must split at 10 + 1.
         let emojis = "😀".repeat(11);
-        let chunks = chunk_for_cgevent(&emojis, 20);
+        let chunks = chunk_slices(&emojis, 20);
         assert_eq!(chunks.len(), 2);
         assert_eq!(chunks[0].encode_utf16().count(), 20);
         assert_eq!(chunks[1].encode_utf16().count(), 2);
         assert_eq!(chunks.concat(), emojis);
 
-        // 19 ASCII + 1 emoji (2 units) must break BEFORE the emoji rather than splitting or exceeding 20.
         let mixed = format!("{}🚀tail", "a".repeat(19));
-        let chunks = chunk_for_cgevent(&mixed, 20);
+        let chunks = chunk_slices(&mixed, 20);
         assert_eq!(chunks, vec!["a".repeat(19).as_str(), "🚀tail"]);
         for c in &chunks {
             assert!(c.encode_utf16().count() <= 20);
@@ -620,9 +927,8 @@ mod tests {
 
     #[test]
     fn chunking_handles_65537_utf16_units_without_wrap_or_corruption() {
-        // Astra D4 reproduction: emoji + 65,535 ASCII = 65,537 UTF-16 units.
         let huge = format!("😀{}", "x".repeat(65_535));
-        let chunks = chunk_for_cgevent(&huge, MAX_EVENT_UTF16_UNITS);
+        let chunks = chunk_slices(&huge, MAX_EVENT_UTF16_UNITS);
         assert!(chunks.len() > 3_000);
         assert!(chunks
             .iter()
@@ -631,55 +937,83 @@ mod tests {
     }
 
     #[test]
-    fn chunking_isolates_crlf_lf_cr_and_tab_and_keeps_combining_marks() {
-        let text = "hello\r\nworld\nfoo\tbar\rbaz";
-        let chunks = chunk_for_cgevent(text, 20);
+    fn chunking_preserves_arabic_devanagari_flags_and_combining_clusters() {
+        // Astra grapheme counterexamples: Arabic fatha, Devanagari aa matra, US flag, combining acute.
         assert_eq!(
-            chunks,
-            vec!["hello", "\r\n", "world", "\n", "foo", "\t", "bar", "\r", "baz"]
+            chunk_slices(&format!("{}ب\u{064E}", "x".repeat(19)), 20),
+            vec!["x".repeat(19).as_str(), "ب\u{064E}"]
         );
-
-        // Combining acute accent stays attached to its base 'e' across the 20-unit boundary.
-        let combining = format!("{}e\u{0301}x", "a".repeat(19));
-        let chunks = chunk_for_cgevent(&combining, 20);
-        assert_eq!(chunks, vec!["a".repeat(19).as_str(), "e\u{0301}x"]);
+        assert_eq!(
+            chunk_slices(&format!("{}क\u{093E}", "x".repeat(19)), 20),
+            vec!["x".repeat(19).as_str(), "क\u{093E}"]
+        );
+        assert_eq!(
+            chunk_slices(&format!("{}🇺🇸", "x".repeat(18)), 20),
+            vec!["x".repeat(18).as_str(), "🇺🇸"]
+        );
+        assert_eq!(
+            chunk_slices(&format!("{}e\u{0301}", "x".repeat(19)), 20),
+            vec!["x".repeat(19).as_str(), "e\u{0301}"]
+        );
+        // Single cluster exceeding cap returns Err instead of splitting inside the cluster.
+        let oversized = format!("e{}", "\u{0301}".repeat(25));
+        assert!(chunk_for_cgevent(&oversized, 20).is_err());
     }
 
     #[test]
-    fn leading_space_inserts_only_in_confirmed_prose_contexts() {
-        assert!(needs_leading_space(Some('.'), "Second."));
-        assert!(needs_leading_space(Some('o'), "world"));
-        assert!(needs_leading_space(Some(')'), "next"));
-        assert!(needs_leading_space(Some('!'), "(note)"));
-
-        // Do not add space after whitespace, opening delimiters, or unknown context.
-        assert!(!needs_leading_space(None, "Hello"));
-        assert!(!needs_leading_space(Some(' '), "Hello"));
-        assert!(!needs_leading_space(Some('\n'), "Hello"));
-        assert!(!needs_leading_space(Some('('), "Hello"));
-        assert!(!needs_leading_space(Some('"'), "Hello"));
-        assert!(!needs_leading_space(Some(':'), "value"));
-        assert!(!needs_leading_space(Some('/'), "path"));
-        // Do not add space before punctuation.
-        assert!(!needs_leading_space(Some('a'), ", right?"));
-        assert!(!needs_leading_space(Some('a'), "."));
+    fn utf16_tail_decoder_handles_surrogates_and_ascii_after_emoji_without_panic() {
+        // "😀a" ends with UTF-16 units [0xD83D, 0xDE00, 0x0061]: last unit is 0x0061 ('a').
+        assert_eq!(decode_ax_utf16_tail(0x0061, None), Some('a'));
+        // "x😀" ends with UTF-16 units [0xD83D, 0xDE00].
+        assert_eq!(decode_ax_utf16_tail(0xDE00, Some(0xD83D)), Some('😀'));
+        // Unpaired low or high surrogate returns None instead of panicking.
+        assert_eq!(decode_ax_utf16_tail(0xDE00, None), None);
+        assert_eq!(decode_ax_utf16_tail(0xDE00, Some(0x0061)), None);
+        assert_eq!(decode_ax_utf16_tail(0xD83D, None), None);
     }
 
     #[test]
-    fn terminal_bundle_detection_covers_common_macos_terminals() {
-        assert!(is_terminal_bundle("com.mitchellh.ghostty"));
-        assert!(is_terminal_bundle("com.apple.Terminal"));
-        assert!(is_terminal_bundle("com.googlecode.iterm2"));
-        assert!(!is_terminal_bundle("com.apple.Notes"));
-        assert!(!is_terminal_bundle("com.tinyspeck.slackmacgap"));
+    fn leading_space_skips_selections_decimals_and_non_prose() {
+        assert!(needs_leading_space(Some('t'), Some('.'), false, "Second."));
+        assert!(needs_leading_space(Some('l'), Some('o'), false, "world"));
+        assert!(needs_leading_space(None, Some(')'), false, "next"));
+        assert!(needs_leading_space(None, Some('!'), false, "(note)"));
+
+        // Non-empty replacement selection ("bar" in "foobar" -> "baz") must not insert space.
+        assert!(!needs_leading_space(Some('o'), Some('o'), true, "baz"));
+        // Decimal continuation ("3." + "5" -> "3.5", not "3. 5").
+        assert!(!needs_leading_space(Some('3'), Some('.'), false, "5"));
+        assert!(!needs_leading_space(None, Some('.'), false, "5"));
+        assert!(!needs_leading_space(Some('3'), Some('.'), false, "five"));
+
+        // Do not add space after whitespace, opening delimiters, quotes, or unknown context.
+        assert!(!needs_leading_space(None, None, false, "Hello"));
+        assert!(!needs_leading_space(None, Some(' '), false, "Hello"));
+        assert!(!needs_leading_space(None, Some('\n'), false, "Hello"));
+        assert!(!needs_leading_space(None, Some('('), false, "Hello"));
+        assert!(!needs_leading_space(None, Some('"'), false, "Hello"));
+        assert!(!needs_leading_space(None, Some(':'), false, "value"));
+        assert!(!needs_leading_space(None, Some('/'), false, "path"));
+        assert!(!needs_leading_space(None, Some('a'), false, ", right?"));
     }
 
     #[test]
-    fn secure_input_withholds_clipboard_while_other_errors_rescue() {
-        assert!(!DeliveryError::SecureInput.should_rescue_to_clipboard());
-        assert!(DeliveryError::AccessibilityDenied.should_rescue_to_clipboard());
-        assert!(DeliveryError::FocusChanged.should_rescue_to_clipboard());
-        assert!(DeliveryError::MultilineInTerminal.should_rescue_to_clipboard());
-        assert!(DeliveryError::EventCreationFailed("err".into()).should_rescue_to_clipboard());
+    fn multiline_editor_allowlist_excludes_terminals_including_rex() {
+        assert!(is_safe_multiline_editor("com.apple.Notes"));
+        assert!(is_safe_multiline_editor("com.apple.TextEdit"));
+        assert!(!is_safe_multiline_editor("com.superlogical.rex"));
+        assert!(!is_safe_multiline_editor("com.mitchellh.ghostty"));
+        assert!(!is_safe_multiline_editor("com.apple.Terminal"));
+        assert!(!is_safe_multiline_editor("com.tinyspeck.slackmacgap"));
+        assert!(!is_safe_multiline_editor("com.unknown.app"));
+    }
+
+    #[test]
+    fn secure_input_withholds_clipboard_while_other_errors_carry_unsent_suffix() {
+        assert_eq!(DeliveryError::SecureInput.unsent_for_clipboard(), None);
+        let err = DeliveryError::FocusChanged {
+            unsent: "remaining suffix".into(),
+        };
+        assert_eq!(err.unsent_for_clipboard(), Some("remaining suffix"));
     }
 }

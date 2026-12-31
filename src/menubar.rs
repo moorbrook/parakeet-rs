@@ -83,6 +83,15 @@ define_class!(
             });
         }
 
+        #[unsafe(method(discardRescue:))]
+        fn discard_rescue(&self, _sender: *mut NSObject) {
+            crate::objc_util::selector_guard("discardRescue:", || {
+                if let Some(app) = AppHandle::get() {
+                    app.discard_pending_rescue();
+                }
+            });
+        }
+
         #[unsafe(method(openSettings:))]
         fn open_settings(&self, _sender: *mut NSObject) {
             let mtm = self.mtm();
@@ -124,13 +133,18 @@ impl MenuController {
 struct MenuBar {
     status_item: Retained<NSStatusItem>,
     status_header: Retained<NSMenuItem>,
-    /// Persistent outcome/warning line (clipboard rescue, secure input,
-    /// empty transcript, rewrite fallback) that survives `Idle` refreshes
-    /// until the next dictation starts or it is explicitly cleared.
+    /// Persistent dictation outcome/warning line (clipboard rescue, secure
+    /// input, empty recognition, rewrite fallback) that survives `Idle`
+    /// refreshes and is never overwritten by background maintenance notices.
     notice_item: Retained<NSMenuItem>,
+    /// Separate maintenance status line (vocabulary applied/failed, short
+    /// encoder buckets ready) so deferred reloads never erase a dictation
+    /// failure notice.
+    maintenance_item: Retained<NSMenuItem>,
     /// Shown only when a clipboard rescue write also failed so the user can
-    /// retry copying the unsent transcript kept in memory.
+    /// retry copying or explicitly discard the unsent transcript kept in memory.
     retry_copy_item: Retained<NSMenuItem>,
+    discard_rescue_item: Retained<NSMenuItem>,
     toggle_item: Retained<NSMenuItem>,
     mode_item: Retained<NSMenuItem>,
     _controller: Retained<MenuController>,
@@ -180,6 +194,8 @@ pub fn install(mtm: MainThreadMarker) -> Result<(), anyhow::Error> {
     let status_header = make_menu_item(mtm, "Model: loading…", None, None, false);
     let notice_item = make_menu_item(mtm, "", None, None, false);
     notice_item.setHidden(true);
+    let maintenance_item = make_menu_item(mtm, "", None, None, false);
+    maintenance_item.setHidden(true);
     let retry_copy_item = make_menu_item(
         mtm,
         "Retry Copy Last Transcript",
@@ -188,6 +204,14 @@ pub fn install(mtm: MainThreadMarker) -> Result<(), anyhow::Error> {
         true,
     );
     retry_copy_item.setHidden(true);
+    let discard_rescue_item = make_menu_item(
+        mtm,
+        "Discard Unsent Transcript",
+        Some(&controller),
+        Some(sel!(discardRescue:)),
+        true,
+    );
+    discard_rescue_item.setHidden(true);
     let mode_item = make_menu_item(mtm, "Mode: Tap (VAD)", None, None, false);
     let separator_1 = NSMenuItem::separatorItem(mtm);
     let toggle_item = make_menu_item(
@@ -224,6 +248,8 @@ pub fn install(mtm: MainThreadMarker) -> Result<(), anyhow::Error> {
     menu.addItem(&status_header);
     menu.addItem(&notice_item);
     menu.addItem(&retry_copy_item);
+    menu.addItem(&discard_rescue_item);
+    menu.addItem(&maintenance_item);
     menu.addItem(&mode_item);
     menu.addItem(&separator_1);
     menu.addItem(&toggle_item);
@@ -243,7 +269,9 @@ pub fn install(mtm: MainThreadMarker) -> Result<(), anyhow::Error> {
             status_item,
             status_header,
             notice_item,
+            maintenance_item,
             retry_copy_item,
+            discard_rescue_item,
             toggle_item,
             mode_item,
             _controller: controller,
@@ -384,10 +412,10 @@ pub fn set_status_text(text: &str) {
     });
 }
 
-/// Show a persistent notice line below the status header that survives
-/// returning to `Idle` (delivery failure, clipboard rescue, secure input,
-/// empty recognition, rewrite fallback, or reload warning). Pass an empty
-/// string (or call [`clear_notice`]) to hide it.
+/// Show a persistent dictation outcome/warning line below the status header
+/// that survives returning to `Idle` (delivery failure, clipboard rescue,
+/// secure input, empty recognition, rewrite fallback). Pass an empty string
+/// (or call [`clear_notice`]) to hide it.
 pub fn set_notice(text: &str) {
     let text = text.to_string();
     on_main(move |_mtm| {
@@ -400,26 +428,42 @@ pub fn set_notice(text: &str) {
     });
 }
 
-/// Hide the persistent notice and any retry-copy action.
+/// Show a maintenance status line (vocabulary applied/failed, encoder buckets
+/// ready) without overwriting any dictation outcome notice.
+pub fn set_maintenance_notice(text: &str) {
+    let text = text.to_string();
+    on_main(move |_mtm| {
+        MENU_BAR.with(|slot| {
+            if let Some(bar) = slot.borrow_mut().as_mut() {
+                bar.maintenance_item.setTitle(&NSString::from_str(&text));
+                bar.maintenance_item.setHidden(text.is_empty());
+            }
+        });
+    });
+}
+
+/// Hide the dictation notice line without discarding any pending Retry Copy
+/// transcript (which stays available until copied, explicitly discarded, or
+/// replaced by a newer transcript).
 pub fn clear_notice() {
     on_main(move |_mtm| {
         MENU_BAR.with(|slot| {
             if let Some(bar) = slot.borrow_mut().as_mut() {
                 bar.notice_item.setTitle(&NSString::from_str(""));
                 bar.notice_item.setHidden(true);
-                bar.retry_copy_item.setHidden(true);
             }
         });
     });
 }
 
-/// Show or hide the "Retry Copy Last Transcript" item after a clipboard
-/// rescue failure.
+/// Show or hide the "Retry Copy Last Transcript" and "Discard Unsent Transcript"
+/// items after a clipboard rescue failure.
 pub fn set_retry_copy_available(available: bool) {
     on_main(move |_mtm| {
         MENU_BAR.with(|slot| {
             if let Some(bar) = slot.borrow_mut().as_mut() {
                 bar.retry_copy_item.setHidden(!available);
+                bar.discard_rescue_item.setHidden(!available);
             }
         });
     });

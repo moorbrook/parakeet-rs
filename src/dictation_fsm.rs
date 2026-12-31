@@ -148,10 +148,36 @@ pub struct DictationFsm {
     inner: Mutex<Inner>,
 }
 
+/// Which trigger mode owns the currently listening session. Pinned at
+/// session start so changing Settings mid-Hold or mid-Tap never loses a
+/// Hold release or injects a spurious Finalize into a Tap session.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ActiveSessionMode {
+    Tap,
+    Hold,
+}
+
+/// Atomic verdict returned by [`DictationFsm::finish_session_checked`] when a
+/// session watcher delivers its outcome.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SessionFinishVerdict {
+    /// No late cancellation or secure-input interruption won; proceed with the
+    /// session outcome.
+    Accepted,
+    /// A late Tap cancel raced with speech end; veto `Outcome::Speech`.
+    Cancelled,
+    /// Secure Keyboard Entry interrupted the session; veto `Outcome::Speech`
+    /// and surface a protected-input notice.
+    SecureInterrupted,
+}
+
 struct Inner {
     state: DictationState,
     session: Option<Session>,
     pending_terminate: Option<TerminateKind>,
+    active_mode: Option<ActiveSessionMode>,
+    cancel_latched: bool,
+    secure_interrupted: bool,
     /// A recogniser reload was requested while the app was busy. Set by the
     /// failed claim under this lock and taken under it at the next `Idle`,
     /// so no return to `Idle` can run between "busy" and "recorded".
@@ -165,6 +191,9 @@ impl DictationFsm {
                 state: DictationState::ModelLoading,
                 session: None,
                 pending_terminate: None,
+                active_mode: None,
+                cancel_latched: false,
+                secure_interrupted: false,
                 reload_deferred: false,
             }),
         }
@@ -241,6 +270,7 @@ impl DictationFsm {
     pub fn on_press_tap(&self) -> TapPressOutcome {
         let mut inner = self.inner.lock();
         if inner.state == DictationState::Listening {
+            inner.cancel_latched = true;
             if inner.session.is_some() {
                 // SAFETY: just checked is_some. Send Cancel through
                 // the live session under the FSM lock so a concurrent
@@ -257,6 +287,9 @@ impl DictationFsm {
             return TapPressOutcome::Ignored(inner.state);
         }
         inner.state = DictationState::Listening;
+        inner.active_mode = Some(ActiveSessionMode::Tap);
+        inner.cancel_latched = false;
+        inner.secure_interrupted = false;
         TapPressOutcome::ClaimedListening
     }
 
@@ -268,11 +301,51 @@ impl DictationFsm {
             return HoldPressOutcome::Ignored(inner.state);
         }
         inner.state = DictationState::Listening;
+        inner.active_mode = Some(ActiveSessionMode::Hold);
+        inner.cancel_latched = false;
+        inner.secure_interrupted = false;
         HoldPressOutcome::ClaimedListening
     }
 
-    /// Hold-mode release handler. Finalises a live session or queues
-    /// the edge for the starter if we're in the cold-start gap.
+    /// Release handler for hotkey key-up: only finalizes when the active
+    /// session was started in Hold mode, immune to mid-session Settings edits.
+    pub fn on_release_active_hold(&self) -> HoldReleaseOutcome {
+        let mut inner = self.inner.lock();
+        if inner.active_mode != Some(ActiveSessionMode::Hold) {
+            return HoldReleaseOutcome::Ignored;
+        }
+        if let Some(s) = inner.session.as_ref() {
+            s.finalize();
+            return HoldReleaseOutcome::Finalised;
+        }
+        if inner.state == DictationState::Listening {
+            inner.pending_terminate = Some(TerminateKind::Finalize);
+            return HoldReleaseOutcome::QueuedFinalize;
+        }
+        HoldReleaseOutcome::Ignored
+    }
+
+    /// Cancel an active or starting session because macOS Secure Keyboard
+    /// Entry became active. Latches interruption so any racing Speech outcome
+    /// is vetoed atomically.
+    pub fn cancel_for_secure_input(&self) -> bool {
+        let mut inner = self.inner.lock();
+        if inner.state != DictationState::Listening {
+            return false;
+        }
+        inner.cancel_latched = true;
+        inner.secure_interrupted = true;
+        if let Some(s) = inner.session.as_ref() {
+            s.cancel();
+        } else {
+            inner.pending_terminate = Some(TerminateKind::Cancel);
+        }
+        true
+    }
+
+    /// Hold-mode release handler (also used by menu Stop Dictation to finalize
+    /// any mode). Finalises a live session or queues the edge for the starter
+    /// if we're in the cold-start gap.
     pub fn on_release_hold(&self) -> HoldReleaseOutcome {
         let mut inner = self.inner.lock();
         if let Some(s) = inner.session.as_ref() {
@@ -320,6 +393,9 @@ impl DictationFsm {
     pub fn abort_starter(&self, next_state: DictationState) {
         let mut inner = self.inner.lock();
         inner.pending_terminate = None;
+        inner.active_mode = None;
+        inner.cancel_latched = false;
+        inner.secure_interrupted = false;
         inner.state = next_state;
     }
 
@@ -331,15 +407,48 @@ impl DictationFsm {
         let mut inner = self.inner.lock();
         inner.state = next_state;
         inner.session = None;
+        inner.active_mode = None;
+        inner.cancel_latched = false;
+        inner.secure_interrupted = false;
     }
 
-    /// Worker-thread panic recovery. Clears all three pieces of state
+    /// Atomically finalize a session while checking whether a late Tap cancel
+    /// or Secure Input interruption won the race against `Outcome::Speech`.
+    pub fn finish_session_checked(
+        &self,
+        speech_target_state: DictationState,
+        resting_state: DictationState,
+    ) -> SessionFinishVerdict {
+        let mut inner = self.inner.lock();
+        let secure_interrupted = inner.secure_interrupted;
+        let cancel_latched = inner.cancel_latched;
+        inner.session = None;
+        inner.pending_terminate = None;
+        inner.active_mode = None;
+        inner.cancel_latched = false;
+        inner.secure_interrupted = false;
+        if secure_interrupted {
+            inner.state = resting_state;
+            SessionFinishVerdict::SecureInterrupted
+        } else if cancel_latched {
+            inner.state = resting_state;
+            SessionFinishVerdict::Cancelled
+        } else {
+            inner.state = speech_target_state;
+            SessionFinishVerdict::Accepted
+        }
+    }
+
+    /// Worker-thread panic recovery. Clears all pieces of state
     /// under one lock so the next hotkey press sees a clean baseline.
     pub fn recover(&self, next_state: DictationState) {
         let mut inner = self.inner.lock();
         inner.state = next_state;
         inner.session = None;
         inner.pending_terminate = None;
+        inner.active_mode = None;
+        inner.cancel_latched = false;
+        inner.secure_interrupted = false;
     }
 }
 
