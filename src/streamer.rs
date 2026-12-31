@@ -133,11 +133,10 @@ fn poll_signal(signal_rx: &Receiver<Signal>) -> Option<Signal> {
     observed
 }
 
-#[derive(Default)]
-struct EndpointTargetState {
-    started: bool,
-    ready: bool,
-    target: Option<FocusTarget>,
+enum EndpointTargetState {
+    Unstarted,
+    Capturing,
+    Ready(Option<FocusTarget>),
 }
 
 /// Release/Stop-edge target snapshot slot. `trigger_async_capture()` fires on
@@ -153,17 +152,17 @@ struct EndpointTargetSlot {
 impl EndpointTargetSlot {
     fn new() -> Self {
         Self {
-            state: Mutex::new(EndpointTargetState::default()),
+            state: Mutex::new(EndpointTargetState::Unstarted),
             ready_cv: Condvar::new(),
         }
     }
 
     fn trigger_async_capture(self: &Arc<Self>) {
         let mut state = self.state.lock();
-        if state.started {
+        if !matches!(*state, EndpointTargetState::Unstarted) {
             return;
         }
-        state.started = true;
+        *state = EndpointTargetState::Capturing;
         drop(state);
 
         let slot = Arc::clone(self);
@@ -172,35 +171,39 @@ impl EndpointTargetSlot {
             .spawn(move || {
                 let target = crate::ax_paste::capture_focus_target();
                 let mut state = slot.state.lock();
-                state.target = target;
-                state.ready = true;
+                *state = EndpointTargetState::Ready(target);
                 slot.ready_cv.notify_all();
             });
         if spawn.is_err() {
             let mut state = self.state.lock();
-            state.ready = true;
+            *state = EndpointTargetState::Ready(None);
             self.ready_cv.notify_all();
         }
     }
 
     fn wait_or_capture(&self) -> Option<FocusTarget> {
         let mut state = self.state.lock();
-        if !state.started {
-            state.started = true;
-            drop(state);
-            let target = crate::ax_paste::capture_focus_target();
-            let mut state = self.state.lock();
-            state.target = target.clone();
-            state.ready = true;
-            self.ready_cv.notify_all();
-            return target;
+        match &*state {
+            EndpointTargetState::Unstarted => {
+                *state = EndpointTargetState::Capturing;
+                drop(state);
+                let target = crate::ax_paste::capture_focus_target();
+                let mut state = self.state.lock();
+                *state = EndpointTargetState::Ready(target.clone());
+                self.ready_cv.notify_all();
+                target
+            }
+            EndpointTargetState::Capturing => {
+                let _ = self
+                    .ready_cv
+                    .wait_for(&mut state, Duration::from_millis(250));
+                match &*state {
+                    EndpointTargetState::Ready(target) => target.clone(),
+                    _ => None,
+                }
+            }
+            EndpointTargetState::Ready(target) => target.clone(),
         }
-        if !state.ready {
-            let _ = self
-                .ready_cv
-                .wait_for(&mut state, Duration::from_millis(250));
-        }
-        state.target.clone()
     }
 }
 
@@ -636,8 +639,13 @@ fn run_vad(run: VadRun) -> Outcome {
             };
 
             if effective_strategy == EndpointStrategy::Serial && !detected_now && saw_speech {
-                if matches!(poll_signal(&signal_rx), Some(Signal::Cancel)) {
-                    return finish(capture, Outcome::Cancelled);
+                match poll_signal(&signal_rx) {
+                    Some(Signal::Cancel) => return finish(capture, Outcome::Cancelled),
+                    Some(Signal::Finalize) => {
+                        let target = endpoint_target.wait_or_capture();
+                        return finish_at_vad_endpoint(capture, timer, None, target);
+                    }
+                    None => {}
                 }
                 let speech_end_sample = candidate_speech_end.unwrap_or_else(|| {
                     let confirmed_silence_samples =
@@ -676,10 +684,18 @@ fn run_vad(run: VadRun) -> Outcome {
                                 }
                             };
                             timer.mark_asr_done();
-                            // Check immediately for Cancel that arrived during
-                            // the blocking speculative ASR call.
-                            if matches!(poll_signal(&signal_rx), Some(Signal::Cancel)) {
-                                return finish(capture, Outcome::Cancelled);
+                            // Check immediately for Cancel or Finalize that
+                            // arrived during the blocking speculative ASR call
+                            // (never dropping a queued Finalize).
+                            match poll_signal(&signal_rx) {
+                                Some(Signal::Cancel) => {
+                                    return finish(capture, Outcome::Cancelled);
+                                }
+                                Some(Signal::Finalize) => {
+                                    let target = endpoint_target.wait_or_capture();
+                                    return finish_at_vad_endpoint(capture, timer, None, target);
+                                }
+                                None => {}
                             }
                         }
                     }
@@ -699,8 +715,13 @@ fn run_vad(run: VadRun) -> Outcome {
             }
 
             if effective_strategy == EndpointStrategy::Speculative && !detected_now && saw_speech {
-                if matches!(poll_signal(&signal_rx), Some(Signal::Cancel)) {
-                    return finish(capture, Outcome::Cancelled);
+                match poll_signal(&signal_rx) {
+                    Some(Signal::Cancel) => return finish(capture, Outcome::Cancelled),
+                    Some(Signal::Finalize) => {
+                        let target = endpoint_target.wait_or_capture();
+                        return finish_at_vad_endpoint(capture, timer, None, target);
+                    }
+                    None => {}
                 }
                 let committed_early = if candidate_detected == Some(true) {
                     None
@@ -750,18 +771,25 @@ struct WindowJob {
     is_tail: bool,
 }
 
+/// Explicit execution status of the Hold background window decoder.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) enum DecoderStatus {
+    #[default]
+    Active,
+    AbandonedOnSeam,
+    Cancelled,
+    Errored(String),
+}
+
 /// What the background decoder produced for a whole held recording.
 #[derive(Default)]
 struct WindowSummary {
     words: Vec<Word>,
     windows: usize,
     seams: Vec<SeamOutcome>,
-    /// True once any seam returned `needs_full_redecode()`, allowing subsequent
-    /// jobs to drain without wasting worker time on doomed windows.
-    abandoned: bool,
+    status: DecoderStatus,
     tail_queue_wait: Duration,
     tail_decode: Duration,
-    error: Option<String>,
 }
 
 struct WindowDecoder {
@@ -782,12 +810,14 @@ impl WindowDecoder {
                 let mut prev_cut: Option<SeamCut> = None;
                 for job in job_rx {
                     if cancel_worker.load(Ordering::Acquire) {
-                        summary.abandoned = true;
+                        if summary.status == DecoderStatus::Active {
+                            summary.status = DecoderStatus::Cancelled;
+                        }
                         continue;
                     }
                     let queued_for = job.queued_at.elapsed();
                     let started = Instant::now();
-                    if summary.error.is_none() && !summary.abandoned {
+                    if summary.status == DecoderStatus::Active {
                         match asr.recognize_window(&job.samples, SAMPLE_RATE, job.start_s) {
                             Ok(next) => {
                                 let (merged, seam) = merge_words_at_cut(
@@ -798,14 +828,13 @@ impl WindowDecoder {
                                 );
                                 summary.words = merged;
                                 if seam.needs_full_redecode() {
-                                    summary.abandoned = true;
+                                    summary.status = DecoderStatus::AbandonedOnSeam;
                                 }
                                 summary.seams.push(seam);
                                 prev_cut = job.cut_after_this;
                             }
                             Err(error) => {
-                                summary.error = Some(format!("{error:#}"));
-                                summary.abandoned = true;
+                                summary.status = DecoderStatus::Errored(format!("{error:#}"));
                             }
                         }
                         summary.windows += 1;
@@ -853,7 +882,7 @@ impl WindowDecoder {
     fn finish(mut self) -> WindowSummary {
         self.job_tx = None;
         self.join.join().unwrap_or_else(|_| WindowSummary {
-            error: Some("Hold window decoder panicked".to_string()),
+            status: DecoderStatus::Errored("Hold window decoder panicked".to_string()),
             ..WindowSummary::default()
         })
     }
@@ -980,7 +1009,7 @@ fn run_manual(
                     "hold windowing off: VAD inference failed: {error:#}; decoding the recording in one pass"
                 );
                 if let Some(disabled) = windowing.take() {
-                    let _ = disabled.decoder.finish();
+                    disabled.decoder.cancel_and_finish();
                 }
                 window_buf.clear();
                 cut_audio.clear();
@@ -1070,25 +1099,21 @@ fn finish_manual(
     let summary = decoder.finish();
     timer.mark_asr_done();
 
-    let unresolved = summary.abandoned
-        || summary
-            .seams
-            .iter()
-            .any(|seam| seam.needs_full_redecode());
-    let early_transcript = match summary.error {
-        Some(error) => {
+    let early_transcript = match summary.status {
+        DecoderStatus::Errored(error) => {
             log::warn!("hold window decode failed ({error}); decoding the recording in one pass");
             None
         }
-        None if unresolved => {
+        DecoderStatus::AbandonedOnSeam | DecoderStatus::Cancelled => {
             log::info!(
-                "hold windows={} seams={:?} had unresolved seam; decoding the recording in one pass",
+                "hold windows={} seams={:?} status={:?}; decoding the recording in one pass",
                 summary.windows,
-                summary.seams
+                summary.seams,
+                summary.status
             );
             None
         }
-        None => {
+        DecoderStatus::Active => {
             let text = words_to_text(&summary.words);
             log::info!(
                 "hold windows={} seams={:?} tail={tail_s:.2}s queued={:.1}ms decode={:.1}ms",
@@ -1151,6 +1176,205 @@ fn finish(capture: AudioCapture, outcome: Outcome) -> Outcome {
 pub(crate) enum TestSessionSignal {
     Cancel,
     Finalize,
+}
+
+/// Pure, hardware-free model of the VAD + Speculative ASR + Hold WindowDecoder
+/// session pipeline used to verify `docs/tla/StreamerLifecycle.tla` via
+/// `everystate conform`.
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum StreamerPhase {
+    AwaitingSpeech,
+    Speaking,
+    SpeculativeReady,
+    DoneSpeech,
+    DoneCancelled,
+    DoneSecure,
+    DoneNoSpeech,
+}
+
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TargetSlotPhase {
+    Unstarted,
+    Capturing,
+    Ready,
+}
+
+#[cfg(test)]
+pub(crate) struct StreamerPipelineModel {
+    pub phase: StreamerPhase,
+    pub saw_speech: bool,
+    pub has_early: bool,
+    pub candidate_degraded: bool,
+    pub decoder_status: DecoderStatus,
+    pub target_slot: TargetSlotPhase,
+    pub committed_stale_early: bool,
+    pub decoded_after_abandon: bool,
+}
+
+#[cfg(test)]
+impl StreamerPipelineModel {
+    pub(crate) fn new() -> Self {
+        Self {
+            phase: StreamerPhase::AwaitingSpeech,
+            saw_speech: false,
+            has_early: false,
+            candidate_degraded: false,
+            decoder_status: DecoderStatus::Active,
+            target_slot: TargetSlotPhase::Unstarted,
+            committed_stale_early: false,
+            decoded_after_abandon: false,
+        }
+    }
+
+    pub(crate) fn confirm_speech(&mut self) {
+        if matches!(
+            self.phase,
+            StreamerPhase::AwaitingSpeech
+                | StreamerPhase::Speaking
+                | StreamerPhase::SpeculativeReady
+        ) {
+            self.saw_speech = true;
+            self.has_early = false;
+            self.phase = StreamerPhase::Speaking;
+        }
+    }
+
+    pub(crate) fn speculative_decode_ok(&mut self) {
+        if self.phase == StreamerPhase::Speaking && self.saw_speech && !self.candidate_degraded {
+            self.has_early = true;
+            self.phase = StreamerPhase::SpeculativeReady;
+        }
+    }
+
+    pub(crate) fn positive_frame_invalidates(&mut self) {
+        if self.phase == StreamerPhase::SpeculativeReady {
+            self.has_early = false;
+            self.phase = StreamerPhase::Speaking;
+        }
+    }
+
+    pub(crate) fn degrade_candidate_vad(&mut self) {
+        if matches!(
+            self.phase,
+            StreamerPhase::AwaitingSpeech
+                | StreamerPhase::Speaking
+                | StreamerPhase::SpeculativeReady
+        ) {
+            self.candidate_degraded = true;
+            self.has_early = false;
+            if self.phase == StreamerPhase::SpeculativeReady {
+                self.phase = StreamerPhase::Speaking;
+            }
+        }
+    }
+
+    pub(crate) fn signal_cancel(&mut self) {
+        if matches!(
+            self.phase,
+            StreamerPhase::AwaitingSpeech
+                | StreamerPhase::Speaking
+                | StreamerPhase::SpeculativeReady
+        ) {
+            self.has_early = false;
+            if self.decoder_status == DecoderStatus::Active {
+                self.decoder_status = DecoderStatus::Cancelled;
+            }
+            self.phase = StreamerPhase::DoneCancelled;
+        }
+    }
+
+    pub(crate) fn secure_interrupt(&mut self) {
+        if matches!(
+            self.phase,
+            StreamerPhase::AwaitingSpeech
+                | StreamerPhase::Speaking
+                | StreamerPhase::SpeculativeReady
+        ) {
+            self.has_early = false;
+            if self.decoder_status == DecoderStatus::Active {
+                self.decoder_status = DecoderStatus::Cancelled;
+            }
+            self.phase = StreamerPhase::DoneSecure;
+        }
+    }
+
+    pub(crate) fn trigger_finalize(&mut self) {
+        if matches!(
+            self.phase,
+            StreamerPhase::AwaitingSpeech
+                | StreamerPhase::Speaking
+                | StreamerPhase::SpeculativeReady
+        ) {
+            if self.target_slot == TargetSlotPhase::Unstarted {
+                self.target_slot = TargetSlotPhase::Capturing;
+            }
+            self.has_early = false;
+            self.target_slot = TargetSlotPhase::Ready;
+            self.phase = StreamerPhase::DoneSpeech;
+        }
+    }
+
+    pub(crate) fn commit_vad_endpoint(&mut self) {
+        if matches!(
+            self.phase,
+            StreamerPhase::Speaking | StreamerPhase::SpeculativeReady
+        ) && self.saw_speech
+        {
+            if self.has_early && self.candidate_degraded {
+                self.committed_stale_early = true;
+            }
+            self.target_slot = TargetSlotPhase::Ready;
+            self.phase = StreamerPhase::DoneSpeech;
+        }
+    }
+
+    pub(crate) fn no_speech_timeout(&mut self) {
+        if self.phase == StreamerPhase::AwaitingSpeech && !self.saw_speech {
+            self.phase = StreamerPhase::DoneNoSpeech;
+        }
+    }
+
+    pub(crate) fn hold_seam_disputed(&mut self) {
+        if matches!(
+            self.phase,
+            StreamerPhase::AwaitingSpeech
+                | StreamerPhase::Speaking
+                | StreamerPhase::SpeculativeReady
+        ) && self.decoder_status == DecoderStatus::Active
+        {
+            self.decoder_status = DecoderStatus::AbandonedOnSeam;
+        }
+    }
+
+    pub(crate) fn hold_window_err(&mut self) {
+        if matches!(
+            self.phase,
+            StreamerPhase::AwaitingSpeech
+                | StreamerPhase::Speaking
+                | StreamerPhase::SpeculativeReady
+        ) && self.decoder_status == DecoderStatus::Active
+        {
+            self.decoder_status = DecoderStatus::Errored("window error".into());
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn poll_signal_gives_cancel_precedence_and_preserves_finalize() {
+        let (tx, rx) = channel();
+        tx.send(Signal::Finalize).unwrap();
+        assert_eq!(poll_signal(&rx), Some(Signal::Finalize));
+
+        tx.send(Signal::Finalize).unwrap();
+        tx.send(Signal::Cancel).unwrap();
+        assert_eq!(poll_signal(&rx), Some(Signal::Cancel));
+    }
 }
 
 #[cfg(test)]

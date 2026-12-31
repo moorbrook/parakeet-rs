@@ -10,6 +10,7 @@ use hegel::generators as gs;
 use hegel::{Database, Hegel, Settings, TestCase};
 use serde_json::json;
 
+use crate::audio::CaptureCutoffHandle;
 use crate::coreml_worker::{WorkerLifecycleModel, WorkerPhase};
 use crate::dictation_fsm::{
     ActiveSessionMode, DictationFsm, DictationState, HoldPressOutcome, HoldReleaseOutcome,
@@ -23,7 +24,10 @@ use crate::permissions::{
 use crate::recognizer_fsm::{
     LoadedRecognizer, RecognizerFsm, RecognizerPhaseName, ReloadCheck,
 };
-use crate::streamer::{Session, TestSessionSignal};
+use crate::streamer::{
+    DecoderStatus, Session, StreamerPhase, StreamerPipelineModel, TargetSlotPhase,
+    TestSessionSignal,
+};
 
 // ---------------------------------------------------------------------------
 // 1. Permission state machine model + Hegel stateful PBT
@@ -2289,6 +2293,328 @@ fn planted_out_of_spec_traces_fail_everystate_conform() {
         "desynced Ready worker trace must fail everystate conform; stdout={}",
         String::from_utf8_lossy(&out.stdout)
     );
+
+    // 6. Speculative transcript before confirmed speech must fail StreamerLifecycle.
+    let broken_streamer = vec![
+        json!({
+            "state": {
+                "phase": "AwaitingSpeech",
+                "sawSpeech": false,
+                "hasEarly": false,
+                "candidateDegraded": false,
+                "decoderStatus": "Active",
+                "targetSlot": "Unstarted",
+                "committedStaleEarly": false,
+                "decodedAfterAbandon": false
+            }
+        }),
+        json!({
+            "state": {
+                "phase": "SpeculativeReady",
+                "sawSpeech": false,
+                "hasEarly": true
+            }
+        }),
+    ];
+    let out = run_everystate_conform(
+        "docs/tla/StreamerLifecycle.tla",
+        "docs/tla/StreamerLifecycle.cfg",
+        &broken_streamer,
+    );
+    assert!(
+        !out.status.success(),
+        "pre-speech speculative trace must fail everystate conform; stdout={}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+
+    // 7. Audio capture buffer/tap mismatch after freeze must fail AudioCaptureCutoff.
+    let broken_cutoff = vec![
+        json!({
+            "state": {
+                "frozen": false,
+                "accepted": 0,
+                "cutoff": -1,
+                "bufferLen": 0,
+                "tapLen": 0,
+                "cbInLock": false,
+                "cbPendingChunk": 0,
+                "streamStopped": false,
+                "flushed": false
+            }
+        }),
+        json!({
+            "state": {
+                "frozen": true,
+                "accepted": 1,
+                "cutoff": 1,
+                "bufferLen": 2,
+                "tapLen": 1
+            }
+        }),
+    ];
+    let out = run_everystate_conform(
+        "docs/tla/AudioCaptureCutoff.tla",
+        "docs/tla/AudioCaptureCutoff.cfg",
+        &broken_cutoff,
+    );
+    assert!(
+        !out.status.success(),
+        "post-freeze buffer/tap divergence must fail everystate conform; stdout={}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+}
+
+#[test]
+fn streamer_randomized_traces_conform_to_tla_spec() {
+    if !require_everystate_available() {
+        eprintln!("skipping everystate conform check: `everystate` binary not on PATH");
+        return;
+    }
+
+    let phase_str = |p: StreamerPhase| match p {
+        StreamerPhase::AwaitingSpeech => "AwaitingSpeech",
+        StreamerPhase::Speaking => "Speaking",
+        StreamerPhase::SpeculativeReady => "SpeculativeReady",
+        StreamerPhase::DoneSpeech => "DoneSpeech",
+        StreamerPhase::DoneCancelled => "DoneCancelled",
+        StreamerPhase::DoneSecure => "DoneSecure",
+        StreamerPhase::DoneNoSpeech => "DoneNoSpeech",
+    };
+    let dec_str = |d: &DecoderStatus| match d {
+        DecoderStatus::Active => "Active",
+        DecoderStatus::AbandonedOnSeam => "AbandonedOnSeam",
+        DecoderStatus::Cancelled => "Cancelled",
+        DecoderStatus::Errored(_) => "Errored",
+    };
+    let slot_str = |s: TargetSlotPhase| match s {
+        TargetSlotPhase::Unstarted => "Unstarted",
+        TargetSlotPhase::Capturing => "Capturing",
+        TargetSlotPhase::Ready => "Ready",
+    };
+
+    for seed in 1_u64..=16 {
+        let mut rng = Rng64(seed.wrapping_mul(0xd6e8_feb8_6659_fd93));
+        let mut model = StreamerPipelineModel::new();
+
+        let snapshot = |m: &StreamerPipelineModel| {
+            json!({
+                "phase": phase_str(m.phase),
+                "sawSpeech": m.saw_speech,
+                "hasEarly": m.has_early,
+                "candidateDegraded": m.candidate_degraded,
+                "decoderStatus": dec_str(&m.decoder_status),
+                "targetSlot": slot_str(m.target_slot),
+                "committedStaleEarly": m.committed_stale_early,
+                "decodedAfterAbandon": m.decoded_after_abandon
+            })
+        };
+
+        let mut trace = vec![json!({ "state": snapshot(&model) })];
+
+        for _ in 0..24 {
+            let mut choices: Vec<&'static str> = Vec::new();
+            let active = matches!(
+                model.phase,
+                StreamerPhase::AwaitingSpeech
+                    | StreamerPhase::Speaking
+                    | StreamerPhase::SpeculativeReady
+            );
+            if !active {
+                break;
+            }
+            choices.push("ConfirmSpeech");
+            if model.phase == StreamerPhase::Speaking
+                && model.saw_speech
+                && !model.candidate_degraded
+            {
+                choices.push("SpeculativeDecodeOk");
+            }
+            if model.phase == StreamerPhase::SpeculativeReady {
+                choices.push("PositiveFrameInvalidates");
+            }
+            if !model.candidate_degraded {
+                choices.push("DegradeCandidateVad");
+            }
+            if model.decoder_status == DecoderStatus::Active {
+                choices.push("HoldSeamDisputed");
+                choices.push("HoldWindowErr");
+            }
+            if model.phase == StreamerPhase::AwaitingSpeech && !model.saw_speech {
+                choices.push("NoSpeechTimeout");
+            }
+            if matches!(
+                model.phase,
+                StreamerPhase::Speaking | StreamerPhase::SpeculativeReady
+            ) && model.saw_speech
+            {
+                choices.push("CommitVadEndpoint");
+            }
+            choices.push("SignalCancel");
+            choices.push("SecureInterrupt");
+            choices.push("TriggerFinalize");
+
+            let action = choices[rng.range(choices.len())];
+            match action {
+                "ConfirmSpeech" => model.confirm_speech(),
+                "SpeculativeDecodeOk" => model.speculative_decode_ok(),
+                "PositiveFrameInvalidates" => model.positive_frame_invalidates(),
+                "DegradeCandidateVad" => model.degrade_candidate_vad(),
+                "HoldSeamDisputed" => model.hold_seam_disputed(),
+                "HoldWindowErr" => model.hold_window_err(),
+                "NoSpeechTimeout" => model.no_speech_timeout(),
+                "CommitVadEndpoint" => model.commit_vad_endpoint(),
+                "SignalCancel" => model.signal_cancel(),
+                "SecureInterrupt" => model.secure_interrupt(),
+                "TriggerFinalize" => model.trigger_finalize(),
+                _ => unreachable!(),
+            }
+            trace.push(json!({
+                "action": action,
+                "state": snapshot(&model)
+            }));
+        }
+
+        let output = run_everystate_conform(
+            "docs/tla/StreamerLifecycle.tla",
+            "docs/tla/StreamerLifecycle.cfg",
+            &trace,
+        );
+        assert!(
+            output.status.success(),
+            "seed {seed} streamer trace failed everystate conform (code={:?}):\nstdout:\n{}\nstderr:\n{}",
+            output.status.code(),
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+}
+
+#[test]
+fn audio_cutoff_randomized_traces_conform_to_tla_spec() {
+    if !require_everystate_available() {
+        eprintln!("skipping everystate conform check: `everystate` binary not on PATH");
+        return;
+    }
+
+    for seed in 1_u64..=16 {
+        let mut rng = Rng64(seed.wrapping_mul(0xa076_1d64_78bd_642f));
+        let handle = CaptureCutoffHandle::new();
+        let mut accepted: usize = 0;
+        let mut buffer_len: usize = 0;
+        let mut tap_len: usize = 0;
+        let mut cb_in_lock = false;
+        let mut cb_pending: usize = 0;
+        let mut stream_stopped = false;
+        let mut flushed = false;
+
+        let snapshot = |handle: &CaptureCutoffHandle,
+                        accepted: usize,
+                        buffer_len: usize,
+                        tap_len: usize,
+                        cb_in_lock: bool,
+                        cb_pending: usize,
+                        stream_stopped: bool,
+                        flushed: bool| {
+            let cutoff_val: i64 = handle.cutoff().map_or(-1, |c| c as i64);
+            json!({
+                "frozen": handle.is_frozen(),
+                "accepted": accepted,
+                "cutoff": cutoff_val,
+                "bufferLen": buffer_len,
+                "tapLen": tap_len,
+                "cbInLock": cb_in_lock,
+                "cbPendingChunk": cb_pending,
+                "streamStopped": stream_stopped,
+                "flushed": flushed
+            })
+        };
+
+        let mut trace = vec![json!({
+            "state": snapshot(
+                &handle,
+                accepted,
+                buffer_len,
+                tap_len,
+                cb_in_lock,
+                cb_pending,
+                stream_stopped,
+                flushed,
+            )
+        })];
+
+        for _ in 0..20 {
+            if stream_stopped {
+                break;
+            }
+            let mut choices: Vec<&'static str> = Vec::new();
+            if !cb_in_lock && accepted < 4 {
+                choices.push("CallbackTryAccept");
+            }
+            if cb_in_lock {
+                choices.push("CallbackCommitChunk");
+            }
+            choices.push("FreezeNow");
+            if !cb_in_lock {
+                choices.push("StopCapture");
+            }
+            let action = choices[rng.range(choices.len())];
+            match action {
+                "CallbackTryAccept" => {
+                    if handle.try_accept(1) {
+                        accepted += 1;
+                        cb_in_lock = true;
+                        cb_pending = 1;
+                    }
+                }
+                "CallbackCommitChunk" => {
+                    buffer_len += cb_pending;
+                    tap_len += cb_pending;
+                    cb_in_lock = false;
+                    cb_pending = 0;
+                }
+                "FreezeNow" => {
+                    let limit = handle.freeze_now();
+                    assert_eq!(limit, accepted);
+                }
+                "StopCapture" => {
+                    stream_stopped = true;
+                    if let Some(limit) = handle.cutoff() {
+                        buffer_len = buffer_len.min(limit);
+                        flushed = false;
+                    } else {
+                        flushed = true;
+                    }
+                }
+                _ => unreachable!(),
+            }
+            trace.push(json!({
+                "action": action,
+                "state": snapshot(
+                    &handle,
+                    accepted,
+                    buffer_len,
+                    tap_len,
+                    cb_in_lock,
+                    cb_pending,
+                    stream_stopped,
+                    flushed,
+                )
+            }));
+        }
+
+        let output = run_everystate_conform(
+            "docs/tla/AudioCaptureCutoff.tla",
+            "docs/tla/AudioCaptureCutoff.cfg",
+            &trace,
+        );
+        assert!(
+            output.status.success(),
+            "seed {seed} audio cutoff trace failed everystate conform (code={:?}):\nstdout:\n{}\nstderr:\n{}",
+            output.status.code(),
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
 }
 
 #[test]

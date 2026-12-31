@@ -69,14 +69,24 @@ pub enum EndpointEvent {
     },
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum EndpointPhase {
+    BeforeSpeech,
+    Speaking,
+    CandidateSilence {
+        speech_end_sample: u64,
+        silent_windows: u32,
+    },
+    Confirmed {
+        speech_end_sample: u64,
+    },
+}
+
 #[derive(Debug)]
 pub struct EndpointTracker {
     confirmation_windows: u32,
     processed_samples: u64,
-    saw_speech: bool,
-    candidate_speech_end: Option<u64>,
-    consecutive_silent_windows: u32,
-    confirmed: bool,
+    phase: EndpointPhase,
 }
 
 impl Default for EndpointTracker {
@@ -94,46 +104,65 @@ impl EndpointTracker {
         Self {
             confirmation_windows: confirmation_windows(confirmation_ms),
             processed_samples: 0,
-            saw_speech: false,
-            candidate_speech_end: None,
-            consecutive_silent_windows: 0,
-            confirmed: false,
+            phase: EndpointPhase::BeforeSpeech,
         }
     }
 
     pub fn observe(&mut self, detected: bool) -> EndpointEvent {
+        let frame_start = self.processed_samples;
         self.processed_samples = self
             .processed_samples
             .saturating_add(u64::from(WINDOW_SAMPLES));
 
         if detected {
-            self.saw_speech = true;
-            self.consecutive_silent_windows = 0;
-            self.confirmed = false;
-            return if self.candidate_speech_end.take().is_some() {
+            let resumed = matches!(
+                self.phase,
+                EndpointPhase::CandidateSilence { .. } | EndpointPhase::Confirmed { .. }
+            );
+            self.phase = EndpointPhase::Speaking;
+            return if resumed {
                 EndpointEvent::SpeechResumed
             } else {
                 EndpointEvent::None
             };
         }
 
-        if !self.saw_speech || self.confirmed {
-            return EndpointEvent::None;
-        }
-
-        self.consecutive_silent_windows = self.consecutive_silent_windows.saturating_add(1);
-        let speech_end_sample = *self.candidate_speech_end.get_or_insert_with(|| {
-            self.processed_samples
-                .saturating_sub(u64::from(WINDOW_SAMPLES))
-        });
-
-        if self.consecutive_silent_windows >= self.confirmation_windows {
-            self.confirmed = true;
-            EndpointEvent::Confirmed { speech_end_sample }
-        } else if self.consecutive_silent_windows == 1 {
-            EndpointEvent::Candidate { speech_end_sample }
-        } else {
-            EndpointEvent::None
+        match self.phase {
+            EndpointPhase::BeforeSpeech | EndpointPhase::Confirmed { .. } => EndpointEvent::None,
+            EndpointPhase::Speaking => {
+                if 1 >= self.confirmation_windows {
+                    self.phase = EndpointPhase::Confirmed {
+                        speech_end_sample: frame_start,
+                    };
+                    EndpointEvent::Confirmed {
+                        speech_end_sample: frame_start,
+                    }
+                } else {
+                    self.phase = EndpointPhase::CandidateSilence {
+                        speech_end_sample: frame_start,
+                        silent_windows: 1,
+                    };
+                    EndpointEvent::Candidate {
+                        speech_end_sample: frame_start,
+                    }
+                }
+            }
+            EndpointPhase::CandidateSilence {
+                speech_end_sample,
+                silent_windows,
+            } => {
+                let next_silent = silent_windows.saturating_add(1);
+                if next_silent >= self.confirmation_windows {
+                    self.phase = EndpointPhase::Confirmed { speech_end_sample };
+                    EndpointEvent::Confirmed { speech_end_sample }
+                } else {
+                    self.phase = EndpointPhase::CandidateSilence {
+                        speech_end_sample,
+                        silent_windows: next_silent,
+                    };
+                    EndpointEvent::None
+                }
+            }
         }
     }
 }

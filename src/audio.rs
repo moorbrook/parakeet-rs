@@ -52,7 +52,7 @@ pub struct CaptureCutoffHandle {
 }
 
 impl CaptureCutoffHandle {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             state: Arc::new(AtomicU64::new(0)),
         }
@@ -65,18 +65,18 @@ impl CaptureCutoffHandle {
         (prev & !CUTOFF_FROZEN_BIT) as usize
     }
 
-    fn is_frozen(&self) -> bool {
+    pub(crate) fn is_frozen(&self) -> bool {
         (self.state.load(Ordering::Acquire) & CUTOFF_FROZEN_BIT) != 0
     }
 
-    fn cutoff(&self) -> Option<usize> {
+    pub(crate) fn cutoff(&self) -> Option<usize> {
         let state = self.state.load(Ordering::Acquire);
         ((state & CUTOFF_FROZEN_BIT) != 0).then_some((state & !CUTOFF_FROZEN_BIT) as usize)
     }
 
     /// Atomically accept `sample_count` more samples iff the handle is not yet
     /// frozen. Called under `buffer.lock()` right before extending `buffer`.
-    fn try_accept(&self, sample_count: usize) -> bool {
+    pub(crate) fn try_accept(&self, sample_count: usize) -> bool {
         let add = sample_count as u64;
         let mut cur = self.state.load(Ordering::Acquire);
         loop {

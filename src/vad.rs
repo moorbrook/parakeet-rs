@@ -21,18 +21,41 @@ pub struct Vad {
     state: SpeechState,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SpeechPhase {
+    Silence,
+    PendingSpeech { start: u64 },
+    Speaking,
+    PendingSilence { end: u64 },
+}
+
 /// Duration confirmation stays independent of the inference implementation.
 struct SpeechState {
     sample: u64,
-    start: Option<u64>,
-    end: Option<u64>,
-    detected: bool,
+    phase: SpeechPhase,
     last_positive: bool,
     min_speech: u64,
     min_silence: u64,
 }
 
 impl SpeechState {
+    fn new(min_speech: u64, min_silence: u64) -> Self {
+        Self {
+            sample: 0,
+            phase: SpeechPhase::Silence,
+            last_positive: false,
+            min_speech,
+            min_silence,
+        }
+    }
+
+    fn detected(&self) -> bool {
+        matches!(
+            self.phase,
+            SpeechPhase::Speaking | SpeechPhase::PendingSilence { .. }
+        )
+    }
+
     fn observe(&mut self, probability: f32) {
         // Credit the full duration of the qualifying frame (starting at
         // `frame_start = self.sample` before advancing by `WINDOW_SIZE`) so
@@ -41,23 +64,51 @@ impl SpeechState {
         let frame_start = self.sample;
         self.sample += WINDOW_SIZE as u64;
         self.last_positive = probability > 0.5;
-        if probability > 0.5 {
-            self.end = None;
-            let start = *self.start.get_or_insert(frame_start);
-            if self.sample - start >= self.min_speech {
-                self.detected = true;
+        self.phase = if probability > 0.5 {
+            match self.phase {
+                SpeechPhase::Silence => {
+                    if self.sample - frame_start >= self.min_speech {
+                        SpeechPhase::Speaking
+                    } else {
+                        SpeechPhase::PendingSpeech { start: frame_start }
+                    }
+                }
+                SpeechPhase::PendingSpeech { start } => {
+                    if self.sample - start >= self.min_speech {
+                        SpeechPhase::Speaking
+                    } else {
+                        SpeechPhase::PendingSpeech { start }
+                    }
+                }
+                SpeechPhase::Speaking | SpeechPhase::PendingSilence { .. } => SpeechPhase::Speaking,
             }
-        } else if probability < 0.5 && !self.detected {
-            self.start = None;
-            self.end = None;
         } else if probability <= 0.35 {
-            let end = *self.end.get_or_insert(frame_start);
-            if self.sample - end >= self.min_silence {
-                self.detected = false;
-                self.start = None;
-                self.end = None;
+            match self.phase {
+                SpeechPhase::Silence | SpeechPhase::PendingSpeech { .. } => SpeechPhase::Silence,
+                SpeechPhase::Speaking => {
+                    if self.sample - frame_start >= self.min_silence {
+                        SpeechPhase::Silence
+                    } else {
+                        SpeechPhase::PendingSilence { end: frame_start }
+                    }
+                }
+                SpeechPhase::PendingSilence { end } => {
+                    if self.sample - end >= self.min_silence {
+                        SpeechPhase::Silence
+                    } else {
+                        SpeechPhase::PendingSilence { end }
+                    }
+                }
             }
-        }
+        } else {
+            // Hysteresis deadband (0.35, 0.5]: reset unconfirmed speech starts
+            // (including exact 0.5), while holding confirmed speech states.
+            match self.phase {
+                SpeechPhase::Silence | SpeechPhase::PendingSpeech { .. } => SpeechPhase::Silence,
+                SpeechPhase::Speaking => SpeechPhase::Speaking,
+                SpeechPhase::PendingSilence { end } => SpeechPhase::PendingSilence { end },
+            }
+        };
     }
 }
 
@@ -100,15 +151,10 @@ impl Vad {
         })?;
         Ok(Self {
             process,
-            state: SpeechState {
-                sample: 0,
-                start: None,
-                end: None,
-                detected: false,
-                last_positive: false,
-                min_speech: (min_speech * VAD_SAMPLE_RATE as f32) as u64,
-                min_silence: (min_silence * VAD_SAMPLE_RATE as f32) as u64,
-            },
+            state: SpeechState::new(
+                (min_speech * VAD_SAMPLE_RATE as f32) as u64,
+                (min_silence * VAD_SAMPLE_RATE as f32) as u64,
+            ),
         })
     }
 
@@ -126,7 +172,7 @@ impl Vad {
     }
 
     pub fn detected(&self) -> bool {
-        self.state.detected
+        self.state.detected()
     }
 
     /// True if the most recently observed frame crossed the speech threshold
@@ -147,63 +193,52 @@ mod tests {
 
     #[test]
     fn confirmation_rejects_a_click_and_waits_through_a_short_pause() {
-        let mut state = SpeechState {
-            sample: 0,
-            start: None,
-            end: None,
-            detected: false,
-            last_positive: false,
-            min_speech: 3200,
-            min_silence: 8800,
-        };
+        let mut state = SpeechState::new(3200, 8800);
         state.observe(0.9);
-        assert!(!state.detected);
+        assert!(!state.detected());
         assert!(state.last_positive);
-        state.observe(0.0);
-        assert!(!state.detected);
+        // Exact 0.5 boundary resets unconfirmed speech start cleanly.
+        state.observe(0.5);
+        assert!(!state.detected());
         assert!(!state.last_positive);
+        assert_eq!(state.phase, SpeechPhase::Silence);
         // 6 frames = 3072 samples (< 3200): not yet detected.
         for _ in 0..6 {
             state.observe(0.9);
         }
-        assert!(!state.detected);
+        assert!(!state.detected());
         // 7th frame = 3584 samples (224 ms >= 200 ms): speech confirmed.
         state.observe(0.9);
-        assert!(state.detected);
+        assert!(state.detected());
         state.observe(0.0);
         state.observe(0.0);
-        assert!(state.detected);
+        assert!(state.detected());
         state.observe(0.9);
-        assert!(state.detected);
+        assert!(state.detected());
         // 17 silent frames = 8704 samples (< 8800): still waiting.
         for _ in 0..17 {
             state.observe(0.0);
         }
-        assert!(state.detected);
+        assert!(state.detected());
         // 18th silent frame = 9216 samples (576 ms >= 550 ms): silence confirmed.
         state.observe(0.0);
-        assert!(!state.detected);
+        assert!(!state.detected());
     }
 
     #[test]
     fn tap_fast_silence_confirms_in_three_frames_and_single_frame_candidate_works() {
-        let mut fast = SpeechState {
-            sample: 0,
-            start: None,
-            end: None,
-            detected: false,
-            last_positive: false,
-            min_speech: (MIN_SPEECH_S * VAD_SAMPLE_RATE as f32) as u64,
-            min_silence: (0.090 * VAD_SAMPLE_RATE as f32) as u64,
-        };
+        let mut fast = SpeechState::new(
+            (MIN_SPEECH_S * VAD_SAMPLE_RATE as f32) as u64,
+            (0.090 * VAD_SAMPLE_RATE as f32) as u64,
+        );
         for _ in 0..7 {
             fast.observe(0.9);
         }
-        assert!(fast.detected);
+        assert!(fast.detected());
         fast.observe(0.0);
         fast.observe(0.0);
-        assert!(fast.detected, "2 quiet frames (64 ms) < 90 ms");
+        assert!(fast.detected(), "2 quiet frames (64 ms) < 90 ms");
         fast.observe(0.0);
-        assert!(!fast.detected, "3 quiet frames (96 ms) >= 90 ms");
+        assert!(!fast.detected(), "3 quiet frames (96 ms) >= 90 ms");
     }
 }
