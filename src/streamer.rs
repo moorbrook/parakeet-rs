@@ -1362,22 +1362,6 @@ impl StreamerPipelineModel {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn poll_signal_gives_cancel_precedence_and_preserves_finalize() {
-        let (tx, rx) = channel();
-        tx.send(Signal::Finalize).unwrap();
-        assert_eq!(poll_signal(&rx), Some(Signal::Finalize));
-
-        tx.send(Signal::Finalize).unwrap();
-        tx.send(Signal::Cancel).unwrap();
-        assert_eq!(poll_signal(&rx), Some(Signal::Cancel));
-    }
-}
-
-#[cfg(test)]
 impl Session {
     /// Construct an in-memory stub session without touching CoreAudio or worker threads.
     pub(crate) fn test_stub() -> (Self, Receiver<TestSessionSignal>) {
@@ -1403,5 +1387,21 @@ impl Session {
             },
             test_rx,
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn poll_signal_gives_cancel_precedence_and_preserves_finalize() {
+        let (tx, rx) = channel();
+        tx.send(Signal::Finalize).unwrap();
+        assert_eq!(poll_signal(&rx), Some(Signal::Finalize));
+
+        tx.send(Signal::Finalize).unwrap();
+        tx.send(Signal::Cancel).unwrap();
+        assert_eq!(poll_signal(&rx), Some(Signal::Cancel));
     }
 }

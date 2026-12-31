@@ -16,6 +16,7 @@ use crate::dictation_fsm::{
     ActiveSessionMode, DictationFsm, DictationState, HoldPressOutcome, HoldReleaseOutcome,
     InstallOutcome, ListeningVeto, SessionFinishVerdict, TapPressOutcome, TerminateKind,
 };
+use crate::hotkey::{Binding, HeldTrigger, HotkeyLatchFsm, LatchAction, TapHealth};
 use crate::permissions::{
     primary_action_for, run_permission_event, DashboardScope, Permission, PermissionAction,
     PermissionEffect, PermissionEvent, PermissionMachine, PermissionState, PermissionStatus,
@@ -24,6 +25,8 @@ use crate::permissions::{
 use crate::recognizer_fsm::{
     LoadedRecognizer, RecognizerFsm, RecognizerPhaseName, ReloadCheck,
 };
+use crate::settings::TriggerMode;
+use crate::settings_ui::ModePopupState;
 use crate::streamer::{
     DecoderStatus, Session, StreamerPhase, StreamerPipelineModel, TargetSlotPhase,
     TestSessionSignal,
@@ -2362,6 +2365,314 @@ fn planted_out_of_spec_traces_fail_everystate_conform() {
         "post-freeze buffer/tap divergence must fail everystate conform; stdout={}",
         String::from_utf8_lossy(&out.stdout)
     );
+
+    // 8. Disabled tap still holding Chord must fail HotkeySettingsLifecycle.
+    let broken_hotkey = vec![
+        json!({
+            "state": {
+                "binding": "Chord",
+                "held": "Idle",
+                "tapHealth": "Active",
+                "recorderPhase": "Idle",
+                "liveWindowId": 0,
+                "closingWindowIds": [],
+                "nextWindowId": 1,
+                "popupLocked": false,
+                "preservedMode": "Tap",
+                "triggeredWhileSuppressed": false,
+                "droppedLiveWindow": false
+            }
+        }),
+        json!({
+            "state": {
+                "tapHealth": "DisabledByUserInput",
+                "held": "Chord"
+            }
+        }),
+    ];
+    let out = run_everystate_conform(
+        "docs/tla/HotkeySettingsLifecycle.tla",
+        "docs/tla/HotkeySettingsLifecycle.cfg",
+        &broken_hotkey,
+    );
+    assert!(
+        !out.status.success(),
+        "disabled tap holding Chord must fail everystate conform; stdout={}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+}
+
+#[test]
+fn hotkey_settings_randomized_traces_conform_to_tla_spec() {
+    if !require_everystate_available() {
+        eprintln!("skipping everystate conform check: `everystate` binary not on PATH");
+        return;
+    }
+
+    let chord_flags = core_graphics::event::CGEventFlags::CGEventFlagCommand
+        | core_graphics::event::CGEventFlags::CGEventFlagShift;
+    let chord_key: u16 = core_graphics::event::KeyCode::SPACE;
+    let chord_binding = Binding::Chord {
+        required_mods: chord_flags,
+        main_key: chord_key,
+    };
+
+    let binding_str = |b: Binding| match b {
+        Binding::Chord { .. } => "Chord",
+        Binding::CapsLockToggle => "CapsLock",
+        Binding::Eject => "Eject",
+    };
+    let held_str = |h: HeldTrigger| match h {
+        HeldTrigger::Idle => "Idle",
+        HeldTrigger::Chord(_) => "Chord",
+        HeldTrigger::Eject => "Eject",
+    };
+    let health_str = |h: TapHealth| match h {
+        TapHealth::Active => "Active",
+        TapHealth::DisabledByUserInput => "DisabledByUserInput",
+    };
+
+    for seed in 1_u64..=16 {
+        let mut rng = Rng64(seed.wrapping_mul(0x2545_f491_4f6c_dd1d));
+        let mut latch = HotkeyLatchFsm::new(chord_binding);
+        let mut recorder_phase = "Idle";
+        let mut live_window_id: u64 = 0;
+        let mut closing_ids: Vec<u64> = Vec::new();
+        let mut next_window_id: u64 = 1;
+        let mut popup_state = ModePopupState::Editable(TriggerMode::Tap);
+
+        let snapshot = |latch: &HotkeyLatchFsm,
+                        recorder_phase: &str,
+                        live_window_id: u64,
+                        closing_ids: &[u64],
+                        next_window_id: u64,
+                        popup_state: ModePopupState| {
+            let popup_locked = matches!(popup_state, ModePopupState::LockedForCapsLock { .. });
+            let preserved = match popup_state {
+                ModePopupState::Editable(m) | ModePopupState::LockedForCapsLock { preserved: m } => {
+                    match m {
+                        TriggerMode::Tap => "Tap",
+                        TriggerMode::TapFast => "TapFast",
+                        TriggerMode::Hold => "Hold",
+                    }
+                }
+            };
+            json!({
+                "binding": binding_str(latch.binding()),
+                "held": held_str(latch.held()),
+                "tapHealth": health_str(latch.tap_health()),
+                "recorderPhase": recorder_phase,
+                "liveWindowId": live_window_id,
+                "closingWindowIds": closing_ids,
+                "nextWindowId": next_window_id,
+                "popupLocked": popup_locked,
+                "preservedMode": preserved,
+                "triggeredWhileSuppressed": false,
+                "droppedLiveWindow": false
+            })
+        };
+
+        let mut trace = vec![json!({
+            "state": snapshot(
+                &latch,
+                recorder_phase,
+                live_window_id,
+                &closing_ids,
+                next_window_id,
+                popup_state,
+            )
+        })];
+
+        for _ in 0..32 {
+            let mut choices: Vec<&'static str> = Vec::new();
+            choices.push("RebindTo");
+            if latch.tap_health() == TapHealth::Active
+                && matches!(latch.binding(), Binding::Chord { .. })
+                && latch.held() == HeldTrigger::Idle
+            {
+                choices.push("HidKeyDown");
+            }
+            if matches!(latch.held(), HeldTrigger::Chord(_)) {
+                choices.push("HidKeyUp");
+            }
+            if matches!(latch.binding(), Binding::Eject) && latch.held() == HeldTrigger::Idle {
+                choices.push("EjectKeyDown");
+            }
+            if latch.held() == HeldTrigger::Eject {
+                choices.push("EjectKeyUp");
+            }
+            if latch.held() != HeldTrigger::Idle {
+                choices.push("ClearHeld");
+            }
+            if latch.tap_health() == TapHealth::Active {
+                choices.push("TapDisabledTimeout");
+                choices.push("TapDisabledUserInput");
+            }
+            if live_window_id == 0 && next_window_id <= 2 {
+                choices.push("OpenSettings");
+            }
+            if live_window_id != 0 && recorder_phase != "Recording" {
+                choices.push("BeginRecording");
+            }
+            if live_window_id != 0 && recorder_phase == "Recording" {
+                choices.push("CaptureShortcutCapsLock");
+                choices.push("CaptureShortcutNonCaps");
+            }
+            if recorder_phase == "PostCaptureSuppress" {
+                choices.push("ExpireSuppression");
+            }
+            if live_window_id != 0 {
+                choices.push("CloseSettings");
+            }
+            if !closing_ids.is_empty() {
+                choices.push("RunDeferredDrop");
+            }
+
+            let picked = choices[rng.range(choices.len())];
+            let mut params: Option<serde_json::Value> = None;
+            match picked {
+                "RebindTo" => {
+                    let targets: Vec<Binding> = [
+                        chord_binding,
+                        Binding::CapsLockToggle,
+                        Binding::Eject,
+                    ]
+                    .into_iter()
+                    .filter(|&b| binding_str(b) != binding_str(latch.binding()))
+                    .collect();
+                    let next_b = targets[rng.range(targets.len())];
+                    latch.rebind(next_b);
+                    params = Some(json!([binding_str(next_b)]));
+                }
+                "HidKeyDown" => {
+                    let suppressed = recorder_phase != "Idle";
+                    let action = latch.on_hid_key_down(chord_key, chord_flags, false, suppressed);
+                    if suppressed {
+                        assert_eq!(action, LatchAction::None);
+                    } else {
+                        assert_eq!(action, LatchAction::FirePress);
+                    }
+                }
+                "HidKeyUp" => {
+                    assert_eq!(latch.on_hid_key_up(chord_key), LatchAction::FireRelease);
+                }
+                "EjectKeyDown" => {
+                    let suppressed = recorder_phase != "Idle";
+                    let action = latch.on_eject_down(false, suppressed);
+                    if suppressed {
+                        assert_eq!(action, LatchAction::None);
+                    } else {
+                        assert_eq!(action, LatchAction::FirePress);
+                    }
+                }
+                "EjectKeyUp" => {
+                    assert_eq!(latch.on_eject_up(), LatchAction::FireRelease);
+                }
+                "ClearHeld" => {
+                    latch.clear_held();
+                }
+                "TapDisabledTimeout" => {
+                    let was_chord = matches!(latch.held(), HeldTrigger::Chord(_));
+                    assert_eq!(
+                        latch.on_tap_disabled_timeout(),
+                        LatchAction::ReenableTap {
+                            fire_release: was_chord
+                        }
+                    );
+                }
+                "TapDisabledUserInput" => {
+                    let was_chord = matches!(latch.held(), HeldTrigger::Chord(_));
+                    assert_eq!(
+                        latch.on_tap_disabled_user_input(),
+                        LatchAction::NotifyTapDisabled {
+                            fire_release: was_chord
+                        }
+                    );
+                }
+                "OpenSettings" => {
+                    live_window_id = next_window_id;
+                    next_window_id += 1;
+                    let is_caps = matches!(latch.binding(), Binding::CapsLockToggle);
+                    popup_state = popup_state.on_hotkey_selected(is_caps, TriggerMode::Tap);
+                }
+                "BeginRecording" => {
+                    recorder_phase = "Recording";
+                }
+                "CaptureShortcutCapsLock" => {
+                    recorder_phase = "PostCaptureSuppress";
+                    let visible_popup = if matches!(
+                        popup_state,
+                        ModePopupState::LockedForCapsLock { .. }
+                    ) {
+                        TriggerMode::Hold
+                    } else {
+                        TriggerMode::Tap
+                    };
+                    popup_state = popup_state.on_hotkey_selected(true, visible_popup);
+                }
+                "CaptureShortcutNonCaps" => {
+                    recorder_phase = "PostCaptureSuppress";
+                    let visible_popup = if matches!(
+                        popup_state,
+                        ModePopupState::LockedForCapsLock { .. }
+                    ) {
+                        TriggerMode::Hold
+                    } else {
+                        TriggerMode::Tap
+                    };
+                    popup_state = popup_state.on_hotkey_selected(false, visible_popup);
+                }
+                "ExpireSuppression" => {
+                    recorder_phase = "Idle";
+                }
+                "CloseSettings" => {
+                    closing_ids.push(live_window_id);
+                    closing_ids.sort_unstable();
+                    live_window_id = 0;
+                    if recorder_phase == "Recording" {
+                        recorder_phase = "Idle";
+                    }
+                    popup_state = ModePopupState::Editable(TriggerMode::Tap);
+                }
+                "RunDeferredDrop" => {
+                    let idx = rng.range(closing_ids.len());
+                    let id = closing_ids.remove(idx);
+                    assert_ne!(id, live_window_id);
+                    params = Some(json!([id]));
+                }
+                _ => unreachable!(),
+            }
+
+            let mut entry = json!({
+                "action": picked,
+                "state": snapshot(
+                    &latch,
+                    recorder_phase,
+                    live_window_id,
+                    &closing_ids,
+                    next_window_id,
+                    popup_state,
+                )
+            });
+            if let Some(p) = params {
+                entry["params"] = p;
+            }
+            trace.push(entry);
+        }
+
+        let output = run_everystate_conform(
+            "docs/tla/HotkeySettingsLifecycle.tla",
+            "docs/tla/HotkeySettingsLifecycle.cfg",
+            &trace,
+        );
+        assert!(
+            output.status.success(),
+            "seed {seed} hotkey/settings trace failed everystate conform (code={:?}):\nstdout:\n{}\nstderr:\n{}",
+            output.status.code(),
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
 }
 
 #[test]

@@ -17,7 +17,6 @@
 
 use std::cell::{Cell, RefCell};
 use std::ptr::{self, NonNull};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use block2::RcBlock;
@@ -42,73 +41,124 @@ use crate::app::{
 use crate::hotkey::key_name_for_keycode;
 use crate::settings::TriggerMode;
 
-/// Cross-thread guard checked by the global hotkey tap and media monitor so
-/// recording a new shortcut (including the currently bound one) never triggers
-/// or cancels dictation.
-static RECORDING_SHORTCUT: AtomicBool = AtomicBool::new(false);
-
-/// Brief post-capture suppression window (300 ms) so a passive HID tap event
-/// that arrives slightly after the local AppKit monitor disarmed the recorder
-/// cannot start or cancel dictation on the captured keypress.
-#[derive(Clone, Copy)]
-struct CapturedSuppression {
-    keycode: Option<u16>,
-    eject: bool,
-    until: Instant,
+/// Single source of truth for shortcut-recording armed state and the brief
+/// post-capture suppression window (300 ms) checked across threads by the
+/// global HID tap, Eject monitor, and main-thread Settings controller.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RecorderState {
+    Idle,
+    Recording,
+    PostCaptureSuppress {
+        keycode: Option<u16>,
+        eject: bool,
+        until: Instant,
+    },
 }
 
-static RECENT_CAPTURE: Mutex<Option<CapturedSuppression>> = Mutex::new(None);
+static RECORDER_STATE: Mutex<RecorderState> = Mutex::new(RecorderState::Idle);
 const POST_CAPTURE_SUPPRESS: Duration = Duration::from_millis(300);
 
 pub fn is_recording_shortcut() -> bool {
-    RECORDING_SHORTCUT.load(Ordering::Acquire)
+    matches!(*RECORDER_STATE.lock(), RecorderState::Recording)
+}
+
+fn arm_shortcut_recorder() {
+    *RECORDER_STATE.lock() = RecorderState::Recording;
+}
+
+fn disarm_shortcut_recorder_idle() {
+    let mut state = RECORDER_STATE.lock();
+    if matches!(*state, RecorderState::Recording) {
+        *state = RecorderState::Idle;
+    }
+}
+
+fn disarm_with_post_capture_suppression(keycode: Option<u16>, eject: bool) {
+    *RECORDER_STATE.lock() = RecorderState::PostCaptureSuppress {
+        keycode,
+        eject,
+        until: Instant::now() + POST_CAPTURE_SUPPRESS,
+    };
 }
 
 /// True when the passive HID event tap should ignore a fresh `KeyDown` /
 /// Caps Lock `FlagsChanged` because shortcut recording is armed or just
 /// captured `keycode` moments ago.
 pub fn should_suppress_hid_trigger(keycode: u16) -> bool {
-    if is_recording_shortcut() {
-        return true;
-    }
-    let mut guard = RECENT_CAPTURE.lock();
-    if let Some(sup) = *guard {
-        if Instant::now() <= sup.until {
-            if sup.keycode == Some(keycode) {
-                return true;
+    let mut state = RECORDER_STATE.lock();
+    match *state {
+        RecorderState::Idle => false,
+        RecorderState::Recording => true,
+        RecorderState::PostCaptureSuppress {
+            keycode: captured,
+            until,
+            ..
+        } => {
+            if Instant::now() <= until {
+                captured == Some(keycode)
+            } else {
+                *state = RecorderState::Idle;
+                false
             }
-        } else {
-            *guard = None;
         }
     }
-    false
 }
 
 /// True when the Eject media monitor should ignore a fresh press because
 /// shortcut recording is armed or just captured Eject moments ago.
 pub fn should_suppress_eject_trigger() -> bool {
-    if is_recording_shortcut() {
-        return true;
-    }
-    let mut guard = RECENT_CAPTURE.lock();
-    if let Some(sup) = *guard {
-        if Instant::now() <= sup.until {
-            if sup.eject {
-                return true;
+    let mut state = RECORDER_STATE.lock();
+    match *state {
+        RecorderState::Idle => false,
+        RecorderState::Recording => true,
+        RecorderState::PostCaptureSuppress { eject, until, .. } => {
+            if Instant::now() <= until {
+                eject
+            } else {
+                *state = RecorderState::Idle;
+                false
             }
-        } else {
-            *guard = None;
         }
     }
-    false
 }
 
-fn record_post_capture_suppression(keycode: Option<u16>, eject: bool) {
-    *RECENT_CAPTURE.lock() = Some(CapturedSuppression {
-        keycode,
-        eject,
-        until: Instant::now() + POST_CAPTURE_SUPPRESS,
-    });
+/// Explicit state of the trigger-mode popup so selecting Caps Lock temporarily
+/// locks the popup visually to Hold without ever overwriting the user's saved
+/// Tap/TapFast/Hold choice.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ModePopupState {
+    Editable(TriggerMode),
+    LockedForCapsLock { preserved: TriggerMode },
+}
+
+impl Default for ModePopupState {
+    fn default() -> Self {
+        Self::Editable(TriggerMode::Tap)
+    }
+}
+
+impl ModePopupState {
+    pub(crate) fn on_hotkey_selected(self, is_capslock: bool, current_popup: TriggerMode) -> Self {
+        if is_capslock {
+            let preserved = match self {
+                Self::Editable(_) => current_popup,
+                Self::LockedForCapsLock { preserved } => preserved,
+            };
+            Self::LockedForCapsLock { preserved }
+        } else {
+            match self {
+                Self::Editable(_) => Self::Editable(current_popup),
+                Self::LockedForCapsLock { preserved } => Self::Editable(preserved),
+            }
+        }
+    }
+
+    pub(crate) fn persisted_mode(self, current_popup: TriggerMode) -> TriggerMode {
+        match self {
+            Self::Editable(_) => current_popup,
+            Self::LockedForCapsLock { preserved } => preserved,
+        }
+    }
 }
 
 const WINDOW_W: f64 = 480.0;
@@ -119,16 +169,10 @@ const PAD: f64 = 20.0;
 
 #[derive(Default)]
 struct Ivars {
-    /// True only while the shortcut button is actively waiting for the next
-    /// keypress. Disarms immediately after the first valid capture or cancel.
-    is_recording: Cell<bool>,
     /// Newly captured hotkey token waiting for Save, or `None` if unchanged.
     pending_hotkey: RefCell<Option<String>>,
-    /// The user's underlying non-Caps-Lock trigger mode preference so picking
-    /// Caps Lock temporarily never overwrites their saved Tap/TapFast choice.
-    saved_trigger_mode: Cell<TriggerMode>,
-    /// Whether the popup is currently locked to Caps Lock's forced-Hold view.
-    popup_locked_for_capslock: Cell<bool>,
+    /// Explicit popup lock state preserving the user's non-Caps-Lock mode.
+    mode_popup_state: Cell<ModePopupState>,
     shortcut_button: RefCell<Option<Retained<NSButton>>>,
     mode_popup: RefCell<Option<Retained<NSPopUpButton>>>,
     rewrite_popup: RefCell<Option<Retained<NSPopUpButton>>>,
@@ -147,6 +191,10 @@ struct LiveSettings {
 
 thread_local! {
     static LIVE_SETTINGS: RefCell<Option<LiveSettings>> = const { RefCell::new(None) };
+    /// Detached closing Settings instances retained on the main thread until
+    /// `windowWillClose:` returns, so deferred drops never touch a newly opened
+    /// `LIVE_SETTINGS` window.
+    static CLOSING_SETTINGS: RefCell<Vec<LiveSettings>> = const { RefCell::new(Vec::new()) };
     /// Local NSEvent monitor installed only while shortcut recording is armed.
     /// Kept in main-thread TLS so teardown can be safely deferred past the
     /// monitor's own dispatch frame.
@@ -166,17 +214,6 @@ fn remove_local_recorder_monitor() {
     }
 }
 
-fn drop_live_settings() {
-    RECORDING_SHORTCUT.store(false, Ordering::Release);
-    remove_local_recorder_monitor();
-    LIVE_SETTINGS.with(|slot| {
-        // Drop both handles in one shot — taking out of the RefCell first
-        // so any windowWillClose callback re-entrant through here finds an
-        // empty slot and short-circuits.
-        let _ = slot.borrow_mut().take();
-    });
-}
-
 define_class!(
     /// Window delegate + action target. One per Settings window.
     #[unsafe(super = NSResponder)]
@@ -190,7 +227,7 @@ define_class!(
         #[unsafe(method(windowDidResignKey:))]
         fn window_did_resign_key(&self, _note: &NSNotification) {
             crate::objc_util::selector_guard("windowDidResignKey:", || {
-                if self.ivars().is_recording.get() {
+                if is_recording_shortcut() {
                     self.cancel_recording();
                 }
             });
@@ -200,15 +237,18 @@ define_class!(
         fn window_will_close(&self, _note: &NSNotification) {
             crate::objc_util::selector_guard("windowWillClose:", || {
                 self.stop_recording();
-                // Defer the drop. AppKit is mid-dispatch on `self`
-                // here; if this happens to be the call path that also
-                // drops the only strong ref (e.g. user clicked the red
-                // close button rather than Cancel), releasing
-                // synchronously would dangle the receiver pointer ObjC
-                // is still using. Bouncing through the main GCD queue
-                // postpones the drop until after the selector has
-                // fully returned.
-                DispatchQueue::main().exec_async(drop_live_settings);
+                // Detach `LIVE_SETTINGS` synchronously into `CLOSING_SETTINGS`
+                // so a racing `open()` immediately creates a fresh window
+                // instead of resurrecting this closing one, while deferring the
+                // actual `Drop` of the detached handles past `windowWillClose:`
+                // so ObjC's active receiver pointer stays valid until return.
+                let closing = LIVE_SETTINGS.with(|slot| slot.borrow_mut().take());
+                if let Some(closing) = closing {
+                    CLOSING_SETTINGS.with(|queue| queue.borrow_mut().push(closing));
+                    DispatchQueue::main().exec_async(|| {
+                        CLOSING_SETTINGS.with(|queue| queue.borrow_mut().clear());
+                    });
+                }
             });
         }
     }
@@ -274,8 +314,7 @@ define_class!(
                         let _ = live.window.makeFirstResponder(None);
                     }
                 });
-                self.ivars().is_recording.set(true);
-                RECORDING_SHORTCUT.store(true, Ordering::Release);
+                arm_shortcut_recorder();
                 install_local_recorder_monitor();
                 if let Some(btn) = self.ivars().shortcut_button.borrow().as_ref() {
                     btn.setTitle(&NSString::from_str("Press a shortcut… (Esc to cancel)"));
@@ -288,18 +327,18 @@ define_class!(
         #[unsafe(method(captureKey:))]
         fn capture_key(&self, event: &NSEvent) {
             crate::objc_util::selector_guard("captureKey:", || {
-                if !self.ivars().is_recording.get() {
+                if !is_recording_shortcut() {
                     return;
                 }
                 if is_bare_escape(event) {
-                    record_post_capture_suppression(Some(KeyCode::ESCAPE), false);
+                    disarm_with_post_capture_suppression(Some(KeyCode::ESCAPE), false);
                     self.cancel_recording();
                     return;
                 }
                 if let Some(token) = ns_event_to_token(event) {
                     let is_eject = is_eject_keydown(event);
                     let captured_code = (!is_eject).then(|| event.keyCode());
-                    record_post_capture_suppression(captured_code, is_eject);
+                    disarm_with_post_capture_suppression(captured_code, is_eject);
                     let glyphs = glyphs_for_shortcut(&token);
                     *self.ivars().pending_hotkey.borrow_mut() = Some(token.clone());
                     self.stop_recording();
@@ -329,8 +368,7 @@ impl SettingsController {
     }
 
     fn stop_recording(&self) {
-        self.ivars().is_recording.set(false);
-        RECORDING_SHORTCUT.store(false, Ordering::Release);
+        disarm_shortcut_recorder_idle();
         // Remove the local event monitor on the next main-queue turn so we
         // never call `removeMonitor:` re-entrantly from inside its own block.
         DispatchQueue::main().exec_async(|| {
@@ -370,11 +408,21 @@ impl SettingsController {
         }
         // Preserve the user's underlying Tap/TapFast/Hold preference when Caps
         // Lock is bound (Caps Lock's Hold semantics are applied at runtime only).
-        if is_capslock_token(&new.hotkey) {
-            new.trigger_mode = self.ivars().saved_trigger_mode.get();
-        } else if let Some(popup) = self.ivars().mode_popup.borrow().as_ref() {
-            new.trigger_mode = popup_index_to_mode(popup.indexOfSelectedItem());
-            self.ivars().saved_trigger_mode.set(new.trigger_mode);
+        let current_popup_mode = self
+            .ivars()
+            .mode_popup
+            .borrow()
+            .as_ref()
+            .map_or(new.trigger_mode, |p| popup_index_to_mode(p.indexOfSelectedItem()));
+        new.trigger_mode = self
+            .ivars()
+            .mode_popup_state
+            .get()
+            .persisted_mode(current_popup_mode);
+        if !is_capslock_token(&new.hotkey) {
+            self.ivars()
+                .mode_popup_state
+                .set(ModePopupState::Editable(new.trigger_mode));
         }
         if let Some(popup) = self.ivars().rewrite_popup.borrow().as_ref() {
             new.rewrite_enabled = popup.indexOfSelectedItem() == 1;
@@ -431,26 +479,27 @@ impl SettingsController {
     }
 
     /// Lock or unlock the trigger-mode popup based on the active binding while
-    /// preserving the user's underlying preference in `saved_trigger_mode`.
+    /// preserving the user's underlying preference inside [`ModePopupState`].
     fn refresh_mode_popup_for(&self, token: &str) {
         let Some(popup) = self.ivars().mode_popup.borrow().clone() else {
             return;
         };
-        if is_capslock_token(token) {
-            if !self.ivars().popup_locked_for_capslock.get() {
-                self.ivars()
-                    .saved_trigger_mode
-                    .set(popup_index_to_mode(popup.indexOfSelectedItem()));
-                self.ivars().popup_locked_for_capslock.set(true);
+        let current_popup = popup_index_to_mode(popup.indexOfSelectedItem());
+        let next = self
+            .ivars()
+            .mode_popup_state
+            .get()
+            .on_hotkey_selected(is_capslock_token(token), current_popup);
+        self.ivars().mode_popup_state.set(next);
+        match next {
+            ModePopupState::LockedForCapsLock { .. } => {
+                popup.selectItemAtIndex(2); // 2 = Hold (visual indicator only)
+                popup.setEnabled(false);
             }
-            popup.selectItemAtIndex(2); // 2 = Hold (visual indicator only)
-            popup.setEnabled(false);
-        } else {
-            if self.ivars().popup_locked_for_capslock.get() {
-                popup.selectItemAtIndex(mode_to_popup_index(self.ivars().saved_trigger_mode.get()));
-                self.ivars().popup_locked_for_capslock.set(false);
+            ModePopupState::Editable(mode) => {
+                popup.selectItemAtIndex(mode_to_popup_index(mode));
+                popup.setEnabled(true);
             }
-            popup.setEnabled(true);
         }
     }
 
@@ -718,7 +767,10 @@ pub fn open(mtm: MainThreadMarker) {
     let saved_mode = settings
         .as_ref()
         .map_or(TriggerMode::Tap, |s| s.trigger_mode);
-    controller.ivars().saved_trigger_mode.set(saved_mode);
+    controller
+        .ivars()
+        .mode_popup_state
+        .set(ModePopupState::Editable(saved_mode));
 
     let popup = make_popup(
         mtm,

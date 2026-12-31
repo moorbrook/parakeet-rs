@@ -99,6 +99,11 @@ const BAR_TICK: Duration = Duration::from_millis(33);
 /// write side is a single atomic store with no allocation.
 static AUDIO_LEVEL: AtomicU32 = AtomicU32::new(0);
 
+/// Monotonically-increasing state-projection sequence number. Prevents an
+/// older off-main `dispatch_to_main` closure from overwriting a newer
+/// main-thread `show_state` update that executed inline.
+static HUD_STATE_SEQ: AtomicU64 = AtomicU64::new(0);
+
 /// Monotonically-increasing animation epoch. Bumped by `show_state`
 /// each time we enter Listening so a stale tick from a previous
 /// Listening session can recognise itself and bail.
@@ -126,6 +131,13 @@ define_class!(
     unsafe impl NSObjectProtocol for HudPanel {}
 );
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HudPhase {
+    Hidden,
+    ListeningAnimating,
+    StaticShown,
+}
+
 struct Hud {
     panel: Retained<HudPanel>,
     label: Retained<NSTextField>,
@@ -138,7 +150,8 @@ struct Hud {
     /// audio-driven target. Kept in `f32` (not the frame's `f64`) to
     /// match the audio domain and avoid drift from repeated rounding.
     bar_heights: [f32; BARS_COUNT],
-    visible: bool,
+    phase: HudPhase,
+    applied_seq: u64,
 }
 
 thread_local! {
@@ -311,38 +324,42 @@ pub fn install(mtm: MainThreadMarker) {
             label,
             bars,
             bar_heights: [BAR_HEIGHT_MIN as f32; BARS_COUNT],
-            visible: false,
+            phase: HudPhase::Hidden,
+            applied_seq: 0,
         });
     });
 }
 
 /// Show/hide + re-label the HUD based on the current dictation state.
-/// Safe to call from any thread.
+/// Safe to call from any thread; stamped with a monotonic sequence number so
+/// queued off-main dispatches never overwrite a newer main-thread update.
 pub fn show_state(state: DictationState) {
-    dispatch_to_main(move || show_state_main(state));
+    let seq = HUD_STATE_SEQ.fetch_add(1, Ordering::AcqRel) + 1;
+    dispatch_to_main(move || show_state_main(seq, state));
 }
 
-fn show_state_main(state: DictationState) {
+fn show_state_main(seq: u64, state: DictationState) {
     let mut start_animation = false;
     HUD.with(|slot| {
         let mut slot = slot.borrow_mut();
         let Some(hud) = slot.as_mut() else {
             return;
         };
+        if seq < hud.applied_seq {
+            return;
+        }
+        hud.applied_seq = seq;
 
-        let label = match state {
-            DictationState::Listening => Some("●  Listening…"),
-            DictationState::Transcribing => Some("Transcribing…"),
-            DictationState::Rewriting => Some("✨  Rewriting…"),
-            DictationState::Idle | DictationState::ModelLoading => None,
+        let (next_phase, label) = match state {
+            DictationState::Listening => (HudPhase::ListeningAnimating, Some("●  Listening…")),
+            DictationState::Transcribing => (HudPhase::StaticShown, Some("Transcribing…")),
+            DictationState::Rewriting => (HudPhase::StaticShown, Some("✨  Rewriting…")),
+            DictationState::Idle | DictationState::ModelLoading => (HudPhase::Hidden, None),
         };
 
-        // Bars only animate during Listening. Show them while the
-        // panel is up (Transcribing / Rewriting keep them frozen at
-        // the minimum height — recording is over, no more audio to
-        // visualise). Hide them entirely when the panel hides.
-        let want_animation = matches!(state, DictationState::Listening);
-        let want_bars_visible = label.is_some();
+        let was_visible = hud.phase != HudPhase::Hidden;
+        let want_animation = next_phase == HudPhase::ListeningAnimating;
+        let want_bars_visible = next_phase != HudPhase::Hidden;
         for bar in &hud.bars {
             bar.setHidden(!want_bars_visible);
         }
@@ -350,7 +367,7 @@ fn show_state_main(state: DictationState) {
         match label {
             Some(text) => {
                 hud.label.setStringValue(&NSString::from_str(text));
-                if !hud.visible {
+                if !was_visible {
                     // Re-position before showing in case the user moved
                     // their main display since install (e.g. unplugged
                     // an external monitor).
@@ -358,16 +375,15 @@ fn show_state_main(state: DictationState) {
                         position_on_screen(mtm, &hud.panel);
                     }
                     hud.panel.orderFrontRegardless();
-                    hud.visible = true;
                 }
             }
             None => {
-                if hud.visible {
+                if was_visible {
                     hud.panel.orderOut(None);
-                    hud.visible = false;
                 }
             }
         }
+        hud.phase = next_phase;
 
         if want_animation {
             // Bump the generation BEFORE scheduling the first tick so

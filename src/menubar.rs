@@ -10,6 +10,7 @@
 //! so the AppKit runtime doesn't have to carry any Rust state.
 
 use std::cell::RefCell;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use objc2::rc::Retained;
 use objc2::{define_class, msg_send, sel, MainThreadOnly};
@@ -148,7 +149,18 @@ struct MenuBar {
     toggle_item: Retained<NSMenuItem>,
     mode_item: Retained<NSMenuItem>,
     _controller: Retained<MenuController>,
+    applied_refresh_seq: u64,
+    applied_status_seq: u64,
+    applied_notice_seq: u64,
+    applied_maintenance_seq: u64,
+    applied_retry_seq: u64,
 }
+
+static REFRESH_SEQ: AtomicU64 = AtomicU64::new(0);
+static STATUS_SEQ: AtomicU64 = AtomicU64::new(0);
+static NOTICE_SEQ: AtomicU64 = AtomicU64::new(0);
+static MAINTENANCE_SEQ: AtomicU64 = AtomicU64::new(0);
+static RETRY_SEQ: AtomicU64 = AtomicU64::new(0);
 
 // The `MenuBar` holds AppKit objects that aren't `Send` and must only be
 // mutated from the main thread. A `thread_local!` slot keeps the storage
@@ -275,6 +287,11 @@ pub fn install(mtm: MainThreadMarker) -> Result<(), anyhow::Error> {
             toggle_item,
             mode_item,
             _controller: controller,
+            applied_refresh_seq: 0,
+            applied_status_seq: 0,
+            applied_notice_seq: 0,
+            applied_maintenance_seq: 0,
+            applied_retry_seq: 0,
         });
         Ok(())
     })
@@ -311,7 +328,8 @@ fn make_menu_item(
 }
 
 /// Refresh icon + labels for the given app state. Safe to call from any
-/// thread; the actual AppKit work happens on the main queue.
+/// thread; stamped with monotonic sequence numbers so queued off-main updates
+/// never overwrite a newer main-thread refresh.
 pub fn refresh(
     state: DictationState,
     asr_ready: bool,
@@ -319,8 +337,21 @@ pub fn refresh(
     trigger_mode: TriggerMode,
     is_capslock: bool,
 ) {
+    let seq = REFRESH_SEQ.fetch_add(1, Ordering::AcqRel) + 1;
+    let status_seq = STATUS_SEQ.fetch_add(1, Ordering::AcqRel) + 1;
     let shortcut = shortcut.to_string();
-    on_main(move |mtm| refresh_on_main(mtm, state, asr_ready, &shortcut, trigger_mode, is_capslock));
+    on_main(move |mtm| {
+        refresh_on_main(
+            mtm,
+            seq,
+            status_seq,
+            state,
+            asr_ready,
+            &shortcut,
+            trigger_mode,
+            is_capslock,
+        );
+    });
 }
 
 fn mode_labels(trigger_mode: TriggerMode, is_capslock: bool) -> (&'static str, &'static str) {
@@ -335,8 +366,11 @@ fn mode_labels(trigger_mode: TriggerMode, is_capslock: bool) -> (&'static str, &
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn refresh_on_main(
     mtm: MainThreadMarker,
+    seq: u64,
+    status_seq: u64,
     state: DictationState,
     asr_ready: bool,
     shortcut: &str,
@@ -348,6 +382,10 @@ fn refresh_on_main(
         let Some(bar) = slot.as_mut() else {
             return;
         };
+        if seq < bar.applied_refresh_seq {
+            return;
+        }
+        bar.applied_refresh_seq = seq;
 
         let (mode_verb, mode_label) = mode_labels(trigger_mode, is_capslock);
         let (symbol, header_label, toggle_label, toggle_enabled) = match state {
@@ -392,8 +430,11 @@ fn refresh_on_main(
                 button.setImage(Some(&img));
             }
         }
-        bar.status_header
-            .setTitle(&NSString::from_str(&header_label));
+        if status_seq >= bar.applied_status_seq {
+            bar.applied_status_seq = status_seq;
+            bar.status_header
+                .setTitle(&NSString::from_str(&header_label));
+        }
         bar.mode_item.setTitle(&NSString::from_str(mode_label));
         bar.toggle_item.setTitle(&NSString::from_str(&toggle_label));
         bar.toggle_item.setEnabled(toggle_enabled);
@@ -402,10 +443,15 @@ fn refresh_on_main(
 
 /// Update the transient status header (e.g. model download/warm-up progress).
 pub fn set_status_text(text: &str) {
+    let seq = STATUS_SEQ.fetch_add(1, Ordering::AcqRel) + 1;
     let text = text.to_string();
     on_main(move |_mtm| {
         MENU_BAR.with(|slot| {
             if let Some(bar) = slot.borrow_mut().as_mut() {
+                if seq < bar.applied_status_seq {
+                    return;
+                }
+                bar.applied_status_seq = seq;
                 bar.status_header.setTitle(&NSString::from_str(&text));
             }
         });
@@ -417,10 +463,15 @@ pub fn set_status_text(text: &str) {
 /// secure input, empty recognition, rewrite fallback). Pass an empty string
 /// (or call [`clear_notice`]) to hide it.
 pub fn set_notice(text: &str) {
+    let seq = NOTICE_SEQ.fetch_add(1, Ordering::AcqRel) + 1;
     let text = text.to_string();
     on_main(move |_mtm| {
         MENU_BAR.with(|slot| {
             if let Some(bar) = slot.borrow_mut().as_mut() {
+                if seq < bar.applied_notice_seq {
+                    return;
+                }
+                bar.applied_notice_seq = seq;
                 bar.notice_item.setTitle(&NSString::from_str(&text));
                 bar.notice_item.setHidden(text.is_empty());
             }
@@ -431,10 +482,15 @@ pub fn set_notice(text: &str) {
 /// Show a maintenance status line (vocabulary applied/failed, encoder buckets
 /// ready) without overwriting any dictation outcome notice.
 pub fn set_maintenance_notice(text: &str) {
+    let seq = MAINTENANCE_SEQ.fetch_add(1, Ordering::AcqRel) + 1;
     let text = text.to_string();
     on_main(move |_mtm| {
         MENU_BAR.with(|slot| {
             if let Some(bar) = slot.borrow_mut().as_mut() {
+                if seq < bar.applied_maintenance_seq {
+                    return;
+                }
+                bar.applied_maintenance_seq = seq;
                 bar.maintenance_item.setTitle(&NSString::from_str(&text));
                 bar.maintenance_item.setHidden(text.is_empty());
             }
@@ -446,22 +502,20 @@ pub fn set_maintenance_notice(text: &str) {
 /// transcript (which stays available until copied, explicitly discarded, or
 /// replaced by a newer transcript).
 pub fn clear_notice() {
-    on_main(move |_mtm| {
-        MENU_BAR.with(|slot| {
-            if let Some(bar) = slot.borrow_mut().as_mut() {
-                bar.notice_item.setTitle(&NSString::from_str(""));
-                bar.notice_item.setHidden(true);
-            }
-        });
-    });
+    set_notice("");
 }
 
 /// Show or hide the "Retry Copy Last Transcript" and "Discard Unsent Transcript"
 /// items after a clipboard rescue failure.
 pub fn set_retry_copy_available(available: bool) {
+    let seq = RETRY_SEQ.fetch_add(1, Ordering::AcqRel) + 1;
     on_main(move |_mtm| {
         MENU_BAR.with(|slot| {
             if let Some(bar) = slot.borrow_mut().as_mut() {
+                if seq < bar.applied_retry_seq {
+                    return;
+                }
+                bar.applied_retry_seq = seq;
                 bar.retry_copy_item.setHidden(!available);
                 bar.discard_rescue_item.setHidden(!available);
             }
