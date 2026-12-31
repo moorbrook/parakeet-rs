@@ -306,8 +306,18 @@ private struct WorkerResponse: Encodable {
         )
     }
 
+    /// Upper bound on echoed diagnostic vocabulary entries so large custom
+    /// vocabularies (e.g. 100k terms within the 1 MiB request cap) never blow
+    /// past `maximumResponseBytes` while still reporting the exact
+    /// `vocabularyAccepted` count.
+    static let maximumDiagnosticTerms = 256
+
     static func vocabulary(_ report: ContextBiasStore.Report) -> Self {
-        Self(
+        let boundedRejected = Array(report.rejected.prefix(maximumDiagnosticTerms))
+        let boundedEncoded = report.encoded.prefix(maximumDiagnosticTerms).map {
+            EncodedTerm(term: $0.term, pieces: $0.pieces)
+        }
+        return Self(
             kind: "vocabulary",
             ok: true,
             text: nil,
@@ -317,10 +327,8 @@ private struct WorkerResponse: Encodable {
             resampleSeconds: nil,
             stages: nil,
             vocabularyAccepted: report.accepted,
-            vocabularyRejected: report.rejected,
-            vocabularyEncoded: report.encoded.map {
-                EncodedTerm(term: $0.term, pieces: $0.pieces)
-            },
+            vocabularyRejected: boundedRejected,
+            vocabularyEncoded: boundedEncoded,
             tokenSpans: nil
         )
     }
@@ -541,11 +549,17 @@ private struct ParakeetCoreMLWorker {
                         modelDirectory: modelDirectory,
                         pieces: &pieces
                     )
-                    for entry in report.encoded {
+                    for entry in report.encoded.prefix(WorkerResponse.maximumDiagnosticTerms) {
                         let pieces = entry.pieces.joined(separator: " ")
                         let line =
                             "parakeet-coreml-worker: vocabulary \(entry.term) -> \(pieces)\n"
                         FileHandle.standardError.write(Data(line.utf8))
+                    }
+                    if report.encoded.count > WorkerResponse.maximumDiagnosticTerms {
+                        let omitted = report.encoded.count - WorkerResponse.maximumDiagnosticTerms
+                        let note =
+                            "parakeet-coreml-worker: vocabulary omitted \(omitted) additional diagnostic entries\n"
+                        FileHandle.standardError.write(Data(note.utf8))
                     }
                     try writeResponse(WorkerResponse.vocabulary(report))
                 } catch {

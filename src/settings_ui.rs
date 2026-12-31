@@ -17,7 +17,6 @@
 
 use std::cell::{Cell, RefCell};
 use std::ptr::{self, NonNull};
-use std::time::{Duration, Instant};
 
 use block2::RcBlock;
 use core_graphics::event::KeyCode;
@@ -41,85 +40,152 @@ use crate::app::{
 use crate::hotkey::key_name_for_keycode;
 use crate::settings::TriggerMode;
 
-/// Single source of truth for shortcut-recording armed state and the brief
-/// post-capture suppression window (300 ms) checked across threads by the
-/// global HID tap, Eject monitor, and main-thread Settings controller.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum RecorderState {
-    Idle,
-    Recording,
-    PostCaptureSuppress {
-        keycode: Option<u16>,
-        eject: bool,
-        until: Instant,
-    },
+/// Monotonic system uptime in seconds (`CLOCK_UPTIME_RAW`), matching the clock
+/// domain used by both `NSEvent::timestamp()` and `CGEventGetTimestamp()`.
+fn monotonic_uptime_secs() -> f64 {
+    let mut ts = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: `ts` is a valid writable `timespec` for Darwin `CLOCK_UPTIME_RAW`.
+    let rc = unsafe { libc::clock_gettime(libc::CLOCK_UPTIME_RAW, &mut ts) };
+    if rc == 0 {
+        ts.tv_sec as f64 + ts.tv_nsec as f64 / 1_000_000_000.0
+    } else {
+        0.0
+    }
 }
 
-static RECORDER_STATE: Mutex<RecorderState> = Mutex::new(RecorderState::Idle);
-const POST_CAPTURE_SUPPRESS: Duration = Duration::from_millis(300);
+/// Exact hardware-timestamped edge captured by the Settings shortcut recorder.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct CapturedEdge {
+    keycode: Option<u16>,
+    eject: bool,
+    event_ts: f64,
+}
+
+/// Tolerance (seconds) between `NSEvent::timestamp()` and
+/// `CGEventGetTimestamp() / 1e9` for the same underlying HID event.
+const EVENT_TS_MATCH_TOLERANCE_S: f64 = 0.005;
+
+/// Maximum age (seconds) for retaining unmatched captured edges before pruning
+/// (prevents unbounded stale matches while surviving long callback stalls).
+const CAPTURE_RETENTION_S: f64 = 15.0;
+
+/// Maximum number of recent captured edges retained concurrently so a second
+/// capture never overwrites an unprocessed first capture.
+const MAX_RECENT_CAPTURES: usize = 8;
+
+/// Single source of truth for shortcut-recording armed state and native
+/// event-timestamp suppression checked across threads by the global HID tap,
+/// Eject monitor, and main-thread Settings controller.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct RecorderSuppressor {
+    recording_started_ts: Option<f64>,
+    recent_captures: Vec<CapturedEdge>,
+}
+
+impl RecorderSuppressor {
+    const fn new() -> Self {
+        Self {
+            recording_started_ts: None,
+            recent_captures: Vec::new(),
+        }
+    }
+
+    fn is_recording(&self) -> bool {
+        self.recording_started_ts.is_some()
+    }
+
+    fn arm(&mut self, now_ts: f64) {
+        self.recording_started_ts = Some(now_ts);
+    }
+
+    fn disarm_idle(&mut self) {
+        self.recording_started_ts = None;
+    }
+
+    fn record_capture(&mut self, keycode: Option<u16>, eject: bool, event_ts: f64) {
+        self.recording_started_ts = None;
+        self.prune_older_than(event_ts - CAPTURE_RETENTION_S);
+        self.recent_captures.push(CapturedEdge {
+            keycode,
+            eject,
+            event_ts,
+        });
+        if self.recent_captures.len() > MAX_RECENT_CAPTURES {
+            let excess = self.recent_captures.len() - MAX_RECENT_CAPTURES;
+            self.recent_captures.drain(..excess);
+        }
+    }
+
+    fn prune_older_than(&mut self, cutoff_ts: f64) {
+        self.recent_captures.retain(|c| c.event_ts >= cutoff_ts);
+    }
+
+    fn should_suppress_hid(&mut self, keycode: u16, event_ts: f64) -> bool {
+        if self.recording_started_ts.is_some() {
+            return true;
+        }
+        self.prune_older_than(event_ts - CAPTURE_RETENTION_S);
+        if let Some(pos) = self.recent_captures.iter().position(|c| {
+            !c.eject
+                && c.keycode == Some(keycode)
+                && (event_ts - c.event_ts).abs() <= EVENT_TS_MATCH_TOLERANCE_S
+        }) {
+            self.recent_captures.remove(pos);
+            return true;
+        }
+        false
+    }
+
+    fn should_suppress_eject(&mut self, event_ts: f64) -> bool {
+        if self.recording_started_ts.is_some() {
+            return true;
+        }
+        self.prune_older_than(event_ts - CAPTURE_RETENTION_S);
+        if let Some(pos) = self.recent_captures.iter().position(|c| {
+            c.eject && (event_ts - c.event_ts).abs() <= EVENT_TS_MATCH_TOLERANCE_S
+        }) {
+            self.recent_captures.remove(pos);
+            return true;
+        }
+        false
+    }
+}
+
+static RECORDER_STATE: Mutex<RecorderSuppressor> = Mutex::new(RecorderSuppressor::new());
 
 pub fn is_recording_shortcut() -> bool {
-    matches!(*RECORDER_STATE.lock(), RecorderState::Recording)
+    RECORDER_STATE.lock().is_recording()
 }
 
 fn arm_shortcut_recorder() {
-    *RECORDER_STATE.lock() = RecorderState::Recording;
+    RECORDER_STATE.lock().arm(monotonic_uptime_secs());
 }
 
 fn disarm_shortcut_recorder_idle() {
-    let mut state = RECORDER_STATE.lock();
-    if matches!(*state, RecorderState::Recording) {
-        *state = RecorderState::Idle;
-    }
+    RECORDER_STATE.lock().disarm_idle();
 }
 
-fn disarm_with_post_capture_suppression(keycode: Option<u16>, eject: bool) {
-    *RECORDER_STATE.lock() = RecorderState::PostCaptureSuppress {
-        keycode,
-        eject,
-        until: Instant::now() + POST_CAPTURE_SUPPRESS,
-    };
+fn disarm_with_captured_event(keycode: Option<u16>, eject: bool, event_ts: f64) {
+    RECORDER_STATE
+        .lock()
+        .record_capture(keycode, eject, event_ts);
 }
 
 /// True when the passive HID event tap should ignore a fresh `KeyDown` /
-/// Caps Lock `FlagsChanged` because shortcut recording is armed or just
-/// captured `keycode` moments ago.
-pub fn should_suppress_hid_trigger(keycode: u16) -> bool {
-    let mut state = RECORDER_STATE.lock();
-    match *state {
-        RecorderState::Idle => false,
-        RecorderState::Recording => true,
-        RecorderState::PostCaptureSuppress {
-            keycode: captured,
-            until,
-            ..
-        } => {
-            if Instant::now() <= until {
-                captured == Some(keycode)
-            } else {
-                *state = RecorderState::Idle;
-                false
-            }
-        }
-    }
+/// Caps Lock `FlagsChanged` because shortcut recording is armed or `event_ts`
+/// matches a recently recorded event.
+pub fn should_suppress_hid_trigger(keycode: u16, event_ts: f64) -> bool {
+    RECORDER_STATE.lock().should_suppress_hid(keycode, event_ts)
 }
 
 /// True when the Eject media monitor should ignore a fresh press because
-/// shortcut recording is armed or just captured Eject moments ago.
-pub fn should_suppress_eject_trigger() -> bool {
-    let mut state = RECORDER_STATE.lock();
-    match *state {
-        RecorderState::Idle => false,
-        RecorderState::Recording => true,
-        RecorderState::PostCaptureSuppress { eject, until, .. } => {
-            if Instant::now() <= until {
-                eject
-            } else {
-                *state = RecorderState::Idle;
-                false
-            }
-        }
-    }
+/// shortcut recording is armed or `event_ts` matches a recently recorded
+/// Eject event.
+pub fn should_suppress_eject_trigger(event_ts: f64) -> bool {
+    RECORDER_STATE.lock().should_suppress_eject(event_ts)
 }
 
 /// Explicit state of the trigger-mode popup so selecting Caps Lock temporarily
@@ -331,14 +397,14 @@ define_class!(
                     return;
                 }
                 if is_bare_escape(event) {
-                    disarm_with_post_capture_suppression(Some(KeyCode::ESCAPE), false);
+                    disarm_with_captured_event(Some(KeyCode::ESCAPE), false, event.timestamp());
                     self.cancel_recording();
                     return;
                 }
                 if let Some(token) = ns_event_to_token(event) {
                     let is_eject = is_eject_keydown(event);
                     let captured_code = (!is_eject).then(|| event.keyCode());
-                    disarm_with_post_capture_suppression(captured_code, is_eject);
+                    disarm_with_captured_event(captured_code, is_eject, event.timestamp());
                     let glyphs = glyphs_for_shortcut(&token);
                     *self.ivars().pending_hotkey.borrow_mut() = Some(token.clone());
                     self.stop_recording();
@@ -390,7 +456,11 @@ impl SettingsController {
     /// validation or persistence failure, displays an alert and keeps the
     /// Settings window open so the user can correct the problem.
     fn save_inner(&self) {
-        self.stop_recording();
+        if is_recording_shortcut() {
+            self.cancel_recording();
+        } else {
+            self.stop_recording();
+        }
         let Some(app) = AppHandle::get() else {
             return;
         };
@@ -1163,5 +1233,28 @@ mod tests {
             format_chord_token(NSEventModifierFlags::empty(), KeyCode::F20).as_deref(),
             Some("F20")
         );
+    }
+
+    #[test]
+    fn event_timestamp_suppressor_survives_stalls_allows_fresh_press_and_keeps_multiple_captures() {
+        let mut sup = RecorderSuppressor::new();
+
+        // Capture 1: Space at t=100.000s.
+        sup.arm(99.5);
+        sup.record_capture(Some(KeyCode::SPACE), false, 100.000);
+        // Capture 2: F5 at t=100.200s (must NOT erase Capture 1!).
+        sup.arm(100.1);
+        sup.record_capture(Some(KeyCode::F5), false, 100.200);
+
+        // Even after a 500ms stall, the recorded Space (t=100.001s) is suppressed.
+        assert!(sup.should_suppress_hid(KeyCode::SPACE, 100.001));
+        // A genuinely fresh Space immediately afterwards (t=100.050s) is NOT suppressed.
+        assert!(!sup.should_suppress_hid(KeyCode::SPACE, 100.050));
+        // Capture 2 (F5 at t=100.200s) is still independently suppressed.
+        assert!(sup.should_suppress_hid(KeyCode::F5, 100.200));
+        // Fresh Eject is not suppressed; captured Eject is suppressed by exact timestamp.
+        sup.record_capture(None, true, 101.000);
+        assert!(sup.should_suppress_eject(101.002));
+        assert!(!sup.should_suppress_eject(101.040));
     }
 }

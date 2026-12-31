@@ -43,9 +43,38 @@ const MANUAL_MAX_RECORDING: Duration = Duration::from_secs(30);
 /// sleep that used to cost 12-14 ms of the measured baseline.
 const MANUAL_POLL: Duration = Duration::from_millis(3);
 
-/// How often active capture polls Secure Keyboard Entry so a protected input
-/// field opening mid-Hold cancels dictation even if macOS hides key-up.
-const SECURE_POLL_INTERVAL: Duration = Duration::from_millis(150);
+/// Failure stage reported by [`start`] so the app can give distinct notices
+/// for microphone permission/device errors, Silero VAD load failures, and
+/// watcher thread spawn failures.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StartFailureStage {
+    Microphone,
+    Vad,
+    WatcherSpawn,
+}
+
+#[derive(Debug)]
+pub struct StartStageError {
+    pub stage: StartFailureStage,
+    pub source: anyhow::Error,
+}
+
+impl std::fmt::Display for StartStageError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.source)
+    }
+}
+
+impl std::error::Error for StartStageError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(self.source.as_ref())
+    }
+}
+
+/// How often active capture polls protection status (Carbon Secure Keyboard
+/// Entry + `AXSecureTextField`) so a protected input field opening mid-session
+/// cancels dictation even if macOS hides key-up.
+const SECURE_POLL_INTERVAL: Duration = Duration::from_millis(50);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mode {
@@ -158,6 +187,10 @@ impl EndpointTargetSlot {
     }
 
     fn trigger_async_capture(self: &Arc<Self>) {
+        // Synchronously pin the frontmost app PID + bundle ID at the exact
+        // release/Stop edge BEFORE spawning the async AX enrichment thread so
+        // an app switch while the thread schedules can never bind to app B.
+        let pinned = crate::ax_paste::frontmost_app();
         let mut state = self.state.lock();
         if !matches!(*state, EndpointTargetState::Unstarted) {
             return;
@@ -169,7 +202,9 @@ impl EndpointTargetSlot {
         let spawn = std::thread::Builder::new()
             .name("focus-snapshot".into())
             .spawn(move || {
-                let target = crate::ax_paste::capture_focus_target();
+                let target = pinned.map(|(pid, bundle_id)| {
+                    crate::ax_paste::capture_focus_target_for_pinned(pid, bundle_id)
+                });
                 let mut state = slot.state.lock();
                 *state = EndpointTargetState::Ready(target);
                 slot.ready_cv.notify_all();
@@ -240,6 +275,13 @@ impl Session {
         }
         let _ = self.signal_tx.send(Signal::Finalize);
     }
+    /// Freeze capture, send `Signal::Cancel`, and detach the watcher thread
+    /// without blocking on `JoinHandle::join()`. Used on `applicationWillTerminate:`
+    /// so the main thread never joins a background watcher during shutdown.
+    pub fn cancel_detached(mut self) {
+        self.cancel();
+        let _ = self.join.take();
+    }
 }
 
 impl Drop for Session {
@@ -295,7 +337,13 @@ pub fn start_with_strategy_on_device(
         Some(name) => AudioCapture::start_with_tap_on_device(tap_tx, Some(name)),
         None => AudioCapture::start_with_tap(tap_tx),
     }
-    .context("starting capture")?;
+    .context("starting capture")
+    .map_err(|source| {
+        anyhow::Error::new(StartStageError {
+            stage: StartFailureStage::Microphone,
+            source,
+        })
+    })?;
     let capture_started_at = Instant::now();
     let cutoff = capture.cutoff_handle();
     let endpoint_target = Arc::new(EndpointTargetSlot::new());
@@ -315,7 +363,13 @@ pub fn start_with_strategy_on_device(
         // Silero is a small RNN; two single-threaded states cost far less than
         // the ASR pass they allow us to hide behind endpoint confirmation.
         let confirming = Vad::load_confirming(vad_model, confirmation_ms)
-            .context("loading confirming Silero VAD")?;
+            .context("loading confirming Silero VAD")
+            .map_err(|source| {
+                anyhow::Error::new(StartStageError {
+                    stage: StartFailureStage::Vad,
+                    source,
+                })
+            })?;
         let candidate = match Vad::load_candidate(vad_model) {
             Ok(vad) => Some(vad),
             Err(error) => {
@@ -390,7 +444,13 @@ pub fn start_with_strategy_on_device(
             };
             let _ = outcome_tx.send(outcome);
         })
-        .context("spawning session watcher")?;
+        .context("spawning session watcher")
+        .map_err(|source| {
+            anyhow::Error::new(StartStageError {
+                stage: StartFailureStage::WatcherSpawn,
+                source,
+            })
+        })?;
 
     Ok((
         Session {
@@ -556,8 +616,8 @@ fn run_vad(run: VadRun) -> Outcome {
 
         if last_secure_check.elapsed() >= SECURE_POLL_INTERVAL {
             last_secure_check = Instant::now();
-            if crate::ax_paste::is_secure_event_input_enabled() {
-                log::warn!("run_vad: Secure Keyboard Entry became active; cancelling session");
+            if crate::ax_paste::is_protected_input_active() {
+                log::warn!("run_vad: protected input became active; cancelling session");
                 return finish(capture, Outcome::SecureInterrupted);
             }
         }
@@ -927,8 +987,8 @@ fn run_manual(
 
         if last_secure_check.elapsed() >= SECURE_POLL_INTERVAL {
             last_secure_check = Instant::now();
-            if crate::ax_paste::is_secure_event_input_enabled() {
-                log::warn!("run_manual: Secure Keyboard Entry became active; cancelling Hold");
+            if crate::ax_paste::is_protected_input_active() {
+                log::warn!("run_manual: protected input became active; cancelling Hold");
                 if let Some(windowing) = windowing {
                     windowing.decoder.cancel_and_finish();
                 }
@@ -1032,7 +1092,24 @@ fn finish_manual(
     windowing: Option<HoldWindowing>,
     endpoint_target: &EndpointTargetSlot,
 ) -> Outcome {
+    if crate::ax_paste::is_protected_input_active() {
+        log::warn!("finish_manual: protected input active at release; discarding Hold");
+        if let Some(windowing) = windowing {
+            windowing.decoder.cancel_and_finish();
+        }
+        return finish(capture, Outcome::SecureInterrupted);
+    }
     let focus_target = endpoint_target.wait_or_capture();
+    if focus_target
+        .as_ref()
+        .is_some_and(|t| t.protection == crate::ax_paste::ProtectionStatus::Protected)
+    {
+        log::warn!("finish_manual: endpoint focus target was protected; discarding Hold");
+        if let Some(windowing) = windowing {
+            windowing.decoder.cancel_and_finish();
+        }
+        return finish(capture, Outcome::SecureInterrupted);
+    }
     let recording = match capture.stop() {
         Ok(recording) => recording,
         Err(error) => {

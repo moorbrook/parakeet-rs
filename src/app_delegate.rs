@@ -127,13 +127,18 @@ define_class!(
         #[unsafe(method(applicationWillTerminate:))]
         fn application_will_terminate(&self, _notification: &NSNotification) {
             crate::objc_util::selector_guard("applicationWillTerminate:", || {
+                // Mark terminating FIRST so any off-main protection query fails
+                // closed immediately without waiting on the main queue.
+                crate::ax_paste::mark_app_terminating();
                 if let Some(app) = AppHandle::get() {
-                    // Drop the session if one is in flight. Dropping the
-                    // Session sends Signal::Cancel through the watcher
-                    // channel and joins the audio thread — see
-                    // `streamer::Session::Drop`. `recover` clears the
-                    // session slot atomically.
-                    app.fsm.recover(crate::app::DictationState::Idle);
+                    // Extract any live session under lock, then cancel detached
+                    // without joining on the main thread (eliminating any
+                    // shutdown deadlock cycle with capture watchers).
+                    if let Some(session) =
+                        app.fsm.take_for_shutdown(crate::app::DictationState::Idle)
+                    {
+                        session.cancel_detached();
+                    }
                 }
                 log::info!("Parakeet Dictation terminating");
             });
@@ -284,14 +289,19 @@ fn install_runtime_state(mtm: MainThreadMarker) -> anyhow::Result<()> {
 
     let app_for_press = Arc::clone(&app);
     let app_for_release = Arc::clone(&app);
-    let on_press: hotkey::EventFn = Arc::new(move || {
+    let on_press: hotkey::PressFn = Arc::new(move |latch_id| {
         if app_for_press.fsm.state() != crate::app::DictationState::Idle
             || permissions::ensure_dictation_ready()
         {
-            app_for_press.on_hotkey_press();
+            app_for_press.on_hotkey_press_with_latch(latch_id);
+        } else if let Some(id) = latch_id {
+            if let Some(handle) = app_for_press.hotkey.lock().as_ref() {
+                handle.release_unclaimed_latch(id);
+            }
         }
     });
-    let on_release: hotkey::EventFn = Arc::new(move || app_for_release.on_hotkey_release());
+    let on_release: hotkey::ReleaseFn =
+        Arc::new(move |session_gen| app_for_release.on_hotkey_release_for(session_gen));
     let input_monitoring_granted = match hotkey::register(&effective_hotkey, on_press, on_release, mtm)
     {
         Ok(handle) => {

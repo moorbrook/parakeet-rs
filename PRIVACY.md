@@ -55,17 +55,30 @@ macOS microphone indicator in the menu bar reflects this accurately.
 Held in memory, delivered to the focused app, and dropped. Parakeet
 keeps **no transcript history** — there is no log file, no database, no
 "recent dictations" list, and therefore nothing to browse, export, or
-leak. If you dictate a password into a text field, Parakeet retains no
-record of it.
+leak. Dictation captured while Secure Keyboard Entry or a password field
+(`AXSecureTextField`) is active is cancelled and discarded without
+rewriting, pasting, or retaining any copy.
 
-Two consequences worth being explicit about:
+Three retention and recovery boundaries worth being explicit about:
 
-- If delivery to the focused app fails, Parakeet's fallback is to put
-  the transcript on your clipboard so your words aren't lost (see
-  below). That is the one case where a transcript outlives the session,
-  and it lives exactly as long as anything else you copy.
-- There is no way to recover a transcript after the fact. That is the
-  intended tradeoff, not an oversight.
+- If delivery to a verified ordinary destination fails (for example,
+  focus moved or the text contains unsupported control characters),
+  Parakeet's fallback puts only the **unposted suffix** on your
+  clipboard so your words aren't lost without duplicating text already
+  typed (see below). That copy lives on the pasteboard until you copy
+  something else.
+- If automatic clipboard rescue is not allowed or fails — because the
+  destination could not be verified, a protected field appeared
+  mid-delivery, or the pasteboard write errored — Parakeet does **not**
+  write to your clipboard. Instead, it keeps only the unposted suffix in
+  volatile RAM (never on disk) and exposes **Retry Copy Last
+  Transcript** and **Discard Unsent Transcript** in the menu bar. That
+  single slot persists across subsequent sessions until you explicitly
+  copy it (blocked while protected input is active), click **Discard
+  Unsent Transcript**, supersede it with another failed delivery, or
+  quit Parakeet.
+- Once posted or discarded, there is no way to recover a transcript
+  after the fact. That is the intended tradeoff, not an oversight.
 
 Transcript text is written to the log at INFO level as a **32-character
 preview** (`src/ax_paste.rs`) for debugging delivery problems. That goes
@@ -113,14 +126,27 @@ which the bundled app discards. If you turn it on from a terminal, that
 terminal will show keycodes for everything you type until you close it.
 
 **Accessibility** — required to post the synthesized keystroke that
-inserts your transcript at the cursor. Parakeet does not read the
-contents of other applications through the Accessibility API. An
-earlier version did use `AXUIElementSetAttributeValue` to write text
-directly; that path was removed (see
-[ADR-0019](docs/ADR.md#0019--paste-delivery-synthetic-unicode-keystroke-annotatedsession)
-because it silently failed in terminals, not for privacy reasons — but
-the practical effect is that the current code touches less of the AX
-API, not more.
+inserts your transcript at the cursor and to verify that the destination
+is safe before and during delivery. Parakeet performs only tightly
+scoped, read-only Accessibility checks on the focused UI element:
+
+- Element identity (`AXFocusedUIElement`, owning PID), role (`AXRole`),
+  and security subrole (`AXSubrole`) so Parakeet detects password fields
+  (`AXSecureTextField`), verifies multiline `AXTextArea` eligibility,
+  and halts immediately if focus moves to another app or field.
+- Caret range (`AXSelectedTextRange`) to confirm the selection did not
+  move unexpectedly before or during multi-chunk posting.
+- At most the **1–2 characters immediately before the caret** via
+  `AXStringForRange` (only when no text is selected, `length == 0`, and
+  the field is verified non-secure) so Parakeet can decide whether to
+  prepend a space between sentences without breaking decimals or
+  identifiers.
+
+Parakeet never reads whole documents, window hierarchies, or contents of
+protected fields, and never caches those 1–2 characters past the single
+spacing decision. An earlier version used `AXUIElementSetAttributeValue`
+to write text directly; that path was removed (see
+[ADR-0019](docs/ADR.md#0019--paste-delivery-synthetic-unicode-keystroke-annotatedsession)).
 
 The exact macOS state model and recovery/QA matrix are documented in
 [`docs/macos-permissions.md`](docs/macos-permissions.md).
@@ -131,12 +157,18 @@ On the normal path, Parakeet **does not touch your clipboard.** Text is
 inserted as a synthetic Unicode keystroke, so whatever you had copied
 stays copied.
 
-The exception is delivery failure. If the keystroke can't be
-constructed or posted, Parakeet writes the transcript to the clipboard and says so
-in the menu bar, because losing what you just said is worse than
-overwriting a clipboard entry. Your previous clipboard contents are
-**not** restored afterwards: the transcript has to stay there until you
-paste it.
+The exception is delivery failure to a **verified ordinary** destination.
+If the keystroke can't be constructed or posted (or focus moved after
+verification), Parakeet rechecks that neither Secure Keyboard Entry nor
+an `AXSecureTextField` is active and that the destination status is not
+unknown, then writes only the **unposted suffix** to the clipboard and
+says so in the menu bar. Your previous clipboard contents are **not**
+restored afterwards: the suffix stays there until you paste or replace
+it. When protection status is active or unknown, Parakeet never writes
+to the clipboard automatically; instead it retains only the unposted
+suffix privately in memory until you explicitly choose **Retry Copy Last
+Transcript** (when no protected field is active) or **Discard Unsent
+Transcript**.
 
 **With the rewrite off, this is the one path where a transcript can
 leave your Mac.** The

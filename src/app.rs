@@ -9,15 +9,17 @@
 
 use std::sync::Arc;
 use std::sync::OnceLock;
+use std::time::Duration;
 
 use parking_lot::Mutex;
+use sha2::{Digest as _, Sha256};
 
 use crate::asr::Asr;
 use crate::asr_tuning::{TuningProfile, WindowPlan};
-use crate::ax_paste::{DeliveryError, FocusTarget};
-use crate::coreml_worker::{load_coreml_worker, CoreMlWorkerConfig};
+use crate::ax_paste::{DeliveryError, FocusTarget, ProtectionStatus};
+use crate::coreml_worker::{load_coreml_worker, CoreMlWorkerConfig, VocabularyLoadError};
 use crate::dictation_fsm::{
-    DictationFsm, HoldPressOutcome, InstallOutcome, SessionFinishVerdict, TapPressOutcome,
+    ActiveSessionMode, DictationFsm, PressOutcome, SessionFinishVerdict,
 };
 use crate::hotkey::HotkeyHandle;
 use crate::hud;
@@ -26,15 +28,26 @@ use crate::model_fetch::{self, Progress};
 use crate::performance::PhaseTimer;
 use crate::recognizer_fsm::{LoadedRecognizer, RecognizerFsm, ReloadCheck};
 use crate::settings::{Settings, SettingsStore, TriggerMode};
-use crate::streamer::{self, Mode as StreamerMode, Outcome, OutcomeRx};
+use crate::streamer::{self, Mode as StreamerMode, Outcome, OutcomeRx, StartFailureStage, StartStageError};
 use crate::{paste, rewrite, warmup};
 
 pub use crate::dictation_fsm::DictationState;
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct PendingRescue {
+    id: u64,
+    text: String,
+}
+
+#[derive(Default)]
+struct RescueState {
+    next_id: u64,
+    pending: Option<PendingRescue>,
+}
+
 pub struct App {
-    /// State machine that owns the (state, session, pending_terminate)
-    /// triple atomically. See `crate::dictation_fsm` for the lock-
-    /// protocol rationale.
+    /// State machine that owns the (state, session, pending_terminate, veto,
+    /// session_gen) tuple atomically. See `crate::dictation_fsm`.
     pub fsm: DictationFsm,
     pub settings: SettingsStore,
     /// Single-lock state machine owning the active recogniser, loaded inputs,
@@ -44,11 +57,13 @@ pub struct App {
     /// Lives for the program's lifetime; held here so the Settings UI can
     /// rebind it after the user records a new hotkey combo.
     pub hotkey: Mutex<Option<HotkeyHandle>>,
-    /// Unsent transcript retained in volatile memory when both synthetic
-    /// insertion AND clipboard rescue fail, exposed via "Retry Copy Last
-    /// Transcript" / "Discard Unsent Transcript" in the menu bar until copied,
-    /// discarded, or superseded by a newer transcript.
-    pending_rescue_text: Mutex<Option<String>>,
+    /// Versioned unsent transcript retained in volatile memory when delivery
+    /// cannot auto-copy (clipboard unavailable, unverified target, or secure
+    /// input interrupting mid-delivery), exposed via Retry Copy / Discard.
+    rescue: Mutex<RescueState>,
+    /// Serializes clipboard writes off the FSM and rescue locks so concurrent
+    /// Retry Copy and delivery rescue cannot interleave pasteboard writes.
+    clipboard_io: Mutex<()>,
     /// The tuning profile read at launch, and the buckets to keep and the
     /// Hold window it chose (every bucket and 6 s without one; kata 4s2q).
     tuning: RuntimeTuning,
@@ -57,18 +72,21 @@ pub struct App {
     engine_primer: warmup::EnginePrimer,
 }
 
+/// Content-based fingerprint of `vocabulary.txt` so edits that preserve file
+/// size and modification timestamp (`touch -r`) still trigger a reload on Save.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum VocabFingerprint {
+    Absent,
+    Content([u8; 32]),
+    Unreadable,
+}
+
 /// The inputs a recogniser was built from. Two recognisers with equal
 /// `BuildInputs` decode identically, which is the whole point — it's the
 /// comparison that decides whether a rebuild is needed.
 #[derive(Clone, Debug, PartialEq)]
 struct BuildInputs {
-    /// (len, mtime) of `vocabulary.txt`, or `None` when absent.
-    ///
-    /// Not a content hash: the file is hand-edited in a text editor, so
-    /// any real edit moves one of them. The residual blind spot is a
-    /// same-length edit with a preserved mtime (`touch -r`), which no
-    /// realistic editing workflow produces.
-    vocab: Option<(u64, std::time::SystemTime)>,
+    vocab: VocabFingerprint,
     score: f32,
     /// `App::approved_encoder_buckets` when the build started; the build
     /// loads those of them that verify on disk.
@@ -76,17 +94,16 @@ struct BuildInputs {
 }
 
 impl BuildInputs {
-    /// Sample the current on-disk vocabulary + configured score.
-    ///
-    /// Callers must sample this **before** building, never after: the
-    /// user can edit `vocabulary.txt` while a build is in flight, and
-    /// recording the post-build state would mark a newer vocabulary as
-    /// loaded when it wasn't — permanently, since the mismatch that
-    /// would have triggered a retry is exactly what got erased.
     fn sample(settings: &SettingsStore, encoder_buckets: Vec<u32>) -> Self {
-        let vocab = std::fs::metadata(settings.vocabulary_path())
-            .ok()
-            .and_then(|m| Some((m.len(), m.modified().ok()?)));
+        let path = settings.vocabulary_path();
+        let vocab = match std::fs::read(&path) {
+            Ok(bytes) => {
+                let digest: [u8; 32] = Sha256::digest(&bytes).into();
+                VocabFingerprint::Content(digest)
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => VocabFingerprint::Absent,
+            Err(_) => VocabFingerprint::Unreadable,
+        };
         Self {
             vocab,
             score: settings.load().hotword_score,
@@ -123,7 +140,8 @@ impl App {
             settings,
             recognizer: RecognizerFsm::new(),
             hotkey: Mutex::new(None),
-            pending_rescue_text: Mutex::new(None),
+            rescue: Mutex::new(RescueState::default()),
+            clipboard_io: Mutex::new(()),
             engine_primer: warmup::EnginePrimer::new(),
         }
     }
@@ -181,101 +199,91 @@ impl App {
     /// inside any lock acquired by this path — doing so freezes the
     /// menu bar.
     pub fn on_hotkey_press(self: &Arc<Self>) {
+        self.on_hotkey_press_with_latch(None);
+    }
+
+    /// Hotkey-press edge carrying the physical `latch_id` (if triggered by a
+    /// chord or Eject key-down) so the latch can be bound to the claimed
+    /// `session_gen` or released immediately if the press is ignored/rejected.
+    pub fn on_hotkey_press_with_latch(self: &Arc<Self>, latch_id: Option<u64>) {
+        let release_unclaimed = |app: &Arc<Self>| {
+            if let Some(id) = latch_id {
+                if let Some(handle) = app.hotkey.lock().as_ref() {
+                    handle.release_unclaimed_latch(id);
+                }
+            }
+        };
+
         // Reject starting a fresh dictation while macOS Secure Keyboard Entry
-        // is active, while still allowing a live Listening session to stop or
-        // cancel cleanly.
+        // or `AXSecureTextField` is active, while still allowing a live
+        // Listening session to stop or cancel cleanly.
         if self.fsm.state() == DictationState::Idle
-            && crate::ax_paste::is_secure_event_input_enabled()
+            && crate::ax_paste::is_protected_input_active()
         {
-            log::warn!("hotkey start rejected: Secure Keyboard Entry is active");
+            release_unclaimed(self);
+            log::warn!("hotkey start rejected: protected input is active");
             menubar::set_notice("Secure input active — dictation withheld");
             return;
         }
 
         let settings = self.settings.load();
-        // Caps Lock only fires a single FlagsChanged event per physical tap,
-        // so route it by actual FSM state: tap while Idle starts a Manual
-        // session; tap while Listening finalizes it; busy states are ignored
-        // without flipping any local toggle latch out of phase.
-        if is_capslock_token(&settings.hotkey) {
-            match self.fsm.state() {
-                DictationState::Listening => {
-                    let _ = self.fsm.on_release_hold();
-                }
-                DictationState::Idle => {
-                    let outcome = self.fsm.on_press_hold();
-                    if outcome.primes_engine() {
-                        self.prime_engine();
-                    }
-                    if matches!(outcome, HoldPressOutcome::ClaimedListening) {
-                        // Clear only transient dictation notice (keep any
-                        // pending Retry Copy transcript until superseded or
-                        // explicitly discarded).
-                        if self.pending_rescue_text.lock().is_none() {
-                            menubar::clear_notice();
-                        }
-                        self.announce_state(DictationState::Listening);
-                        self.start_session(
-                            StreamerMode::Manual,
-                            TriggerMode::Hold.endpoint_policy(),
-                        );
-                    }
-                }
-                state => {
-                    log::debug!("capslock press ignored from state {state:?}");
-                }
+        let is_capslock = is_capslock_token(&settings.hotkey);
+        let desired_mode = if is_capslock {
+            ActiveSessionMode::CapsLock
+        } else {
+            match effective_trigger_mode(&settings) {
+                TriggerMode::Tap | TriggerMode::TapFast => ActiveSessionMode::Tap,
+                TriggerMode::Hold => ActiveSessionMode::Hold,
             }
-            return;
-        }
+        };
 
-        let mode = effective_trigger_mode(&settings);
-        match mode {
-            TriggerMode::Tap | TriggerMode::TapFast => {
-                let outcome = self.fsm.on_press_tap();
-                if outcome.primes_engine() {
-                    self.prime_engine();
-                }
-                match outcome {
-                    TapPressOutcome::ClaimedListening => {
-                        if self.pending_rescue_text.lock().is_none() {
-                            menubar::clear_notice();
-                        }
-                        self.announce_state(DictationState::Listening);
-                        self.start_session(StreamerMode::VadAutoStop, mode.endpoint_policy());
-                    }
-                    TapPressOutcome::CancelledLive | TapPressOutcome::QueuedCancel => {}
-                    TapPressOutcome::Ignored(state) => {
-                        log::debug!("hotkey press ignored from state {state:?}");
+        let outcome = self.fsm.on_press_for_mode(desired_mode);
+        if outcome.primes_engine() {
+            self.prime_engine();
+        }
+        match outcome {
+            PressOutcome::ClaimedListening { session_gen, mode } => {
+                if let Some(id) = latch_id {
+                    if let Some(handle) = self.hotkey.lock().as_ref() {
+                        handle.bind_latch_to_session(id, session_gen);
                     }
                 }
+                if self.rescue.lock().pending.is_none() {
+                    menubar::clear_notice();
+                }
+                self.announce_state(DictationState::Listening);
+                let (streamer_mode, policy) = match mode {
+                    ActiveSessionMode::Tap => {
+                        let effective = effective_trigger_mode(&settings);
+                        (StreamerMode::VadAutoStop, effective.endpoint_policy())
+                    }
+                    ActiveSessionMode::Hold | ActiveSessionMode::CapsLock => {
+                        (StreamerMode::Manual, TriggerMode::Hold.endpoint_policy())
+                    }
+                };
+                self.start_session(session_gen, streamer_mode, policy);
             }
-            TriggerMode::Hold => {
-                let outcome = self.fsm.on_press_hold();
-                if outcome.primes_engine() {
-                    self.prime_engine();
-                }
-                match outcome {
-                    HoldPressOutcome::ClaimedListening => {
-                        if self.pending_rescue_text.lock().is_none() {
-                            menubar::clear_notice();
-                        }
-                        self.announce_state(DictationState::Listening);
-                        self.start_session(StreamerMode::Manual, mode.endpoint_policy());
-                    }
-                    HoldPressOutcome::Ignored(state) => {
-                        log::debug!("hotkey press ignored from state {state:?}");
-                    }
-                }
+            PressOutcome::CancelledLive
+            | PressOutcome::QueuedCancel
+            | PressOutcome::FinalisedLive
+            | PressOutcome::QueuedFinalize => {
+                release_unclaimed(self);
+            }
+            PressOutcome::Ignored(state) => {
+                release_unclaimed(self);
+                log::debug!("hotkey press ignored from state {state:?}");
             }
         }
     }
 
     /// Hotkey-release edge. Finalizes ONLY if the currently listening session
-    /// was started in Hold mode, immune to mid-session Settings trigger-mode
-    /// changes (Hold -> Tap never drops release; Tap -> Hold never spuriously
-    /// finalizes).
+    /// was started in Hold mode and matches `owner_gen` (if provided).
+    pub fn on_hotkey_release_for(self: &Arc<Self>, owner_gen: Option<u64>) {
+        let _ = self.fsm.on_release_active_hold_for(owner_gen);
+    }
+
     pub fn on_hotkey_release(self: &Arc<Self>) {
-        let _ = self.fsm.on_release_active_hold();
+        self.on_hotkey_release_for(None);
     }
 
     /// Menu-bar "Stop Dictation" action: finalize and transcribe captured
@@ -285,21 +293,34 @@ impl App {
         let _ = self.fsm.on_release_hold();
     }
 
-    /// Retry writing the last unsent transcript to the clipboard after a
-    /// previous clipboard write failed.
+    /// Retry writing the last unsent transcript to the clipboard using its
+    /// versioned rescue ID so completing an older Retry Copy can never erase a
+    /// newer failed transcript.
     pub fn retry_copy_pending_transcript(&self) {
-        let Some(text) = self.pending_rescue_text.lock().clone() else {
+        self.retry_copy_pending_transcript_with(crate::clipboard::put);
+    }
+
+    fn retry_copy_pending_transcript_with<F>(&self, write_clipboard: F)
+    where
+        F: FnOnce(&str) -> anyhow::Result<()>,
+    {
+        let Some(snapshot) = self.rescue.lock().pending.clone() else {
             menubar::set_retry_copy_available(false);
             return;
         };
-        if crate::ax_paste::is_secure_event_input_enabled() {
+        if crate::ax_paste::is_protected_input_active() {
             menubar::set_notice("Secure input active — retry copy after leaving password field");
             return;
         }
-        match crate::clipboard::put(&text) {
+        let copy_result = {
+            let _io_guard = self.clipboard_io.lock();
+            write_clipboard(&snapshot.text)
+        };
+        match copy_result {
             Ok(()) => {
-                self.clear_pending_rescue();
-                menubar::set_notice("Transcript copied to clipboard (⌘V)");
+                if self.clear_pending_rescue_if(Some(snapshot.id)) {
+                    menubar::set_notice("Transcript copied to clipboard (⌘V)");
+                }
             }
             Err(e) => {
                 log::error!("retry clipboard copy failed: {e:#}");
@@ -308,37 +329,92 @@ impl App {
         }
     }
 
-    /// Explicitly discard a pending unsent transcript retained after clipboard
-    /// rescue failure.
+    /// Explicitly discard a pending unsent transcript retained in memory.
     pub fn discard_pending_rescue(&self) {
-        self.clear_pending_rescue();
+        let _ = self.clear_pending_rescue_if(None);
         menubar::clear_notice();
     }
 
-    fn clear_pending_rescue(&self) {
-        *self.pending_rescue_text.lock() = None;
-        menubar::set_retry_copy_available(false);
+    fn set_pending_rescue(&self, text: String) -> u64 {
+        let mut rescue = self.rescue.lock();
+        rescue.next_id = rescue.next_id.wrapping_add(1).max(1);
+        let id = rescue.next_id;
+        rescue.pending = Some(PendingRescue { id, text });
+        menubar::set_retry_copy_available(true);
+        id
+    }
+
+    fn clear_pending_rescue_if(&self, expected_id: Option<u64>) -> bool {
+        let mut rescue = self.rescue.lock();
+        let should_clear = match (expected_id, &rescue.pending) {
+            (None, _) => true,
+            (Some(id), Some(cur)) => cur.id == id,
+            (Some(_), None) => false,
+        };
+        if should_clear {
+            rescue.pending = None;
+            menubar::set_retry_copy_available(false);
+            true
+        } else {
+            menubar::set_retry_copy_available(rescue.pending.is_some());
+            false
+        }
     }
 
     fn handle_delivery_error(&self, err: DeliveryError) {
+        self.handle_delivery_error_with(
+            err,
+            crate::ax_paste::current_protection_status,
+            crate::clipboard::put,
+        );
+    }
+
+    fn handle_delivery_error_with<P, C>(
+        &self,
+        err: DeliveryError,
+        check_protection: P,
+        write_clipboard: C,
+    ) where
+        P: FnOnce() -> ProtectionStatus,
+        C: FnOnce(&str) -> anyhow::Result<()>,
+    {
         log::error!("deliver failed: {err}");
-        let Some(unsent) = err.unsent_for_clipboard() else {
-            // Secure input: never write to clipboard automatically.
+        let Some(private_suffix) = err.private_rescue_suffix() else {
             menubar::set_notice(err.user_notice());
             return;
         };
-        if unsent.is_empty() {
+
+        // Automatic clipboard copy is permitted ONLY for clipboard-eligible
+        // errors when current destination protection is positively re-verified
+        // as `ProtectionStatus::VerifiedOrdinary`. On `Protected` or `Unknown`
+        // status, keep the exact unposted suffix privately in volatile memory
+        // for explicit user Retry Copy / Discard once safe.
+        let can_auto_copy = err.unsent_for_clipboard().is_some()
+            && check_protection() == ProtectionStatus::VerifiedOrdinary;
+        if !can_auto_copy {
+            self.set_pending_rescue(private_suffix.to_string());
+            let notice = match err {
+                DeliveryError::SecureInput { .. } | DeliveryError::UnverifiedTarget { .. } => {
+                    err.user_notice()
+                }
+                _ => "Destination unverified — use Retry Copy in menu",
+            };
+            menubar::set_notice(notice);
             return;
         }
-        match crate::clipboard::put(unsent) {
+
+        let copy_result = {
+            let _io_guard = self.clipboard_io.lock();
+            write_clipboard(private_suffix)
+        };
+        match copy_result {
             Ok(()) => {
-                self.clear_pending_rescue();
+                let _ = self.clear_pending_rescue_if(None);
                 menubar::set_notice(err.user_notice());
             }
             Err(e) => {
                 log::error!("clipboard rescue also failed: {e:#}");
-                *self.pending_rescue_text.lock() = Some(unsent.to_string());
-                menubar::set_retry_copy_available(true);
+                self.set_pending_rescue(private_suffix.to_string());
                 menubar::set_notice("Paste & clipboard failed — use Retry Copy in menu");
             }
         }
@@ -363,19 +439,15 @@ impl App {
     /// the slot is populated.
     fn start_session(
         self: &Arc<Self>,
+        session_gen: u64,
         mode: StreamerMode,
         endpoint_policy: crate::endpointing::EndpointPolicy,
     ) {
         let next = self.resting_state();
         if matches!(next, DictationState::ModelLoading) {
-            // Defensive: a press got past `try_claim_listening` even
-            // though the recogniser isn't loaded. Reachable only via a
-            // race against the boot transition (asr is set before the
-            // state goes Idle), so unlikely — but the wrong recovery
-            // state would mislead the menubar.
             log::warn!("hotkey ignored: model still loading");
             self.fsm.abort_starter(next);
-            self.announce_state(next);
+            self.announce_state_for(next, Some(session_gen));
             return;
         }
         let vad_path = self.settings.vad_path();
@@ -383,21 +455,44 @@ impl App {
             self.recognizer.loaded_buckets().as_deref(),
             self.settings.load().hold_windows_enabled,
         );
+        // Independent protection monitor runs from session claim through the
+        // entire Listening phase — even while mic/VAD setup or blocking ASR
+        // executes — latching SecureInterrupted for `session_gen` immediately.
+        self.spawn_supervised(
+            "protection-monitor",
+            WorkerPanicPolicy::BackgroundOnly,
+            move |app| {
+                while app.fsm.active_session_gen() == Some(session_gen) {
+                    if crate::ax_paste::is_protected_input_active() {
+                        if app.fsm.cancel_for_secure_input_for(Some(session_gen)) {
+                            log::warn!(
+                                "protection-monitor: protected input detected; interrupted session {session_gen}"
+                            );
+                        }
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+            },
+        );
         self.spawn_supervised(
             "session-starter",
             WorkerPanicPolicy::ResetDictationFsm,
             move |app| {
-                app.start_session_blocking(mode, endpoint_policy, vad_path, hold_windows);
+                app.start_session_blocking(
+                    session_gen,
+                    mode,
+                    endpoint_policy,
+                    vad_path,
+                    hold_windows,
+                );
             },
         );
     }
 
-    /// Synchronous body of `start_session`. Runs on the
-    /// `session-starter` worker; never call from the AppKit main
-    /// thread or the CGEventTap callback — `streamer::start` opens
-    /// the mic and loads Silero VAD (~100-300 ms cold).
     fn start_session_blocking(
         self: Arc<Self>,
+        session_gen: u64,
         mode: StreamerMode,
         endpoint_policy: crate::endpointing::EndpointPolicy,
         vad_path: std::path::PathBuf,
@@ -407,32 +502,45 @@ impl App {
             log::error!("start session failed: recognizer unavailable");
             let next = self.resting_state();
             self.fsm.abort_starter(next);
-            self.announce_state(next);
+            self.announce_state_for(next, Some(session_gen));
             return;
         };
+        if crate::ax_paste::is_protected_input_active() {
+            let _ = self.fsm.cancel_for_secure_input_for(Some(session_gen));
+            let next = self.resting_state();
+            self.fsm.abort_starter(next);
+            self.announce_state_for(next, Some(session_gen));
+            menubar::set_notice("Secure input active — dictation withheld");
+            return;
+        }
         let (session, outcome_rx) =
             match streamer::start(&vad_path, mode, asr, endpoint_policy, hold_windows) {
                 Ok(pair) => pair,
                 Err(e) => {
                     log::error!("start session failed: {e:#}");
+                    let notice = match e.downcast_ref::<StartStageError>().map(|s| s.stage) {
+                        Some(StartFailureStage::Vad) => {
+                            "Could not load speech detector — try again"
+                        }
+                        Some(StartFailureStage::WatcherSpawn) => {
+                            "Could not start recording worker — try again"
+                        }
+                        Some(StartFailureStage::Microphone) | None => {
+                            "Could not start microphone — check permissions"
+                        }
+                    };
                     let next = self.resting_state();
                     self.fsm.abort_starter(next);
-                    self.announce_state(next);
-                    menubar::set_notice("Could not start microphone — check permissions");
+                    self.announce_state_for(next, Some(session_gen));
+                    menubar::set_notice(notice);
                     return;
                 }
             };
 
-        // Install the freshly-built session and atomically drain any
-        // press/release edge that arrived during the cold-start gap.
-        // The FSM holds the (session, pending_terminate) pair behind
-        // one lock so the drain can't slip past the install; the
-        // drained edge is delivered through the freshly-installed
-        // session under that same lock.
-        match self.fsm.install_session(session) {
-            InstallOutcome::Installed(_) => {}
-            InstallOutcome::Rejected(state) => {
-                log::warn!("dropping stale dictation session: FSM is {state:?}, not Listening");
+        match self.fsm.install_session_for(Some(session_gen), session) {
+            crate::dictation_fsm::InstallOutcome::Installed(_) => {}
+            crate::dictation_fsm::InstallOutcome::Rejected(state) => {
+                log::warn!("dropping stale dictation session: FSM is {state:?}, not Listening({session_gen})");
                 return;
             }
         }
@@ -444,29 +552,21 @@ impl App {
                 let OutcomeRx(rx) = outcome_rx;
                 let outcome = rx.recv().ok();
 
-                // FSM atomically transitions state out of Listening AND
-                // clears the session slot. This closes two opposite TOCTOU
-                // windows:
-                //
-                //   (a) `state=Listening` AND `session=None` (queue writes
-                //       leak to next session).
-                //   (b) `state=Idle/Transcribing` AND `session=Some`
-                //       (hotkey claims a slot the old watcher is about to
-                //       clear; the old watcher's drop then cancels the new
-                //       session).
                 let resting = app.resting_state();
                 let speech_target = match &outcome {
                     Some(Outcome::Speech { .. }) => DictationState::Transcribing,
                     _ => resting,
                 };
-                let verdict = app.fsm.finish_session_checked(speech_target, resting);
+                let (verdict, finished_gen) = app
+                    .fsm
+                    .finish_session_checked_with_gen(speech_target, resting);
                 let final_state = match verdict {
                     SessionFinishVerdict::Accepted => speech_target,
                     SessionFinishVerdict::Cancelled | SessionFinishVerdict::SecureInterrupted => {
                         resting
                     }
                 };
-                app.announce_state(final_state);
+                app.announce_state_for(final_state, finished_gen.or(Some(session_gen)));
 
                 match verdict {
                     SessionFinishVerdict::Cancelled => {
@@ -474,7 +574,7 @@ impl App {
                         return;
                     }
                     SessionFinishVerdict::SecureInterrupted => {
-                        log::warn!("secure input interrupted active dictation session");
+                        log::warn!("protected input interrupted active dictation session");
                         menubar::set_notice("Secure input active — dictation withheld");
                         return;
                     }
@@ -489,10 +589,19 @@ impl App {
                         focus_target,
                         timer,
                     }) => {
-                        // Carry the exact endpoint-captured target without
-                        // re-sampling after blocking ASR; `deliver_to_target`
-                        // fails closed if the original target could not be captured.
+                        // Discard protected captures outright without rewrite,
+                        // clipboard rescue, or private pending retention.
+                        if focus_target
+                            .as_ref()
+                            .is_some_and(|t| t.protection == ProtectionStatus::Protected)
+                        {
+                            log::warn!("endpoint focus target was protected; discarding speech");
+                            menubar::set_notice("Secure input active — dictation withheld");
+                            app.on_session_finished(finished_gen.or(Some(session_gen)));
+                            return;
+                        }
                         app.transcribe_and_paste(
+                            finished_gen.or(Some(session_gen)),
                             samples,
                             sample_rate,
                             early_transcript,
@@ -502,7 +611,7 @@ impl App {
                     }
                     Some(Outcome::Cancelled) => {}
                     Some(Outcome::SecureInterrupted) => {
-                        log::warn!("capture interrupted by Secure Keyboard Entry");
+                        log::warn!("capture interrupted by protected input");
                         menubar::set_notice("Secure input active — dictation withheld");
                     }
                     Some(Outcome::NoSpeech) => {
@@ -512,7 +621,10 @@ impl App {
                         log::error!("session error: {e:#}");
                         menubar::set_notice(&format!("Recording error: {e}"));
                     }
-                    None => {}
+                    None => {
+                        log::error!("session watcher exited without sending an outcome");
+                        menubar::set_notice("Recording stopped unexpectedly — try again");
+                    }
                 }
             },
         );
@@ -520,6 +632,7 @@ impl App {
 
     fn transcribe_and_paste(
         self: &Arc<Self>,
+        session_gen: Option<u64>,
         samples: Vec<f32>,
         sample_rate: u32,
         early_transcript: Option<String>,
@@ -530,12 +643,13 @@ impl App {
             "transcribe",
             WorkerPanicPolicy::ResetDictationFsm,
             move |app| {
-                // Withhold transcription/rewrite/delivery if Secure Keyboard
-                // Entry became active before post-processing began.
-                if crate::ax_paste::is_secure_event_input_enabled() {
-                    log::warn!("transcribe: Secure Keyboard Entry active; withholding");
+                // Withhold transcription/rewrite/delivery if Carbon Secure
+                // Input OR `AXSecureTextField` became active before
+                // post-processing began.
+                if crate::ax_paste::is_protected_input_active() {
+                    log::warn!("transcribe: protected input active; withholding");
                     menubar::set_notice("Secure input active — paste withheld");
-                    app.on_session_finished();
+                    app.on_session_finished(session_gen);
                     return;
                 }
 
@@ -545,7 +659,7 @@ impl App {
                         let Some(asr) = app.recognizer.active_asr() else {
                             log::error!("transcribe: model gone");
                             menubar::set_notice("Recognition unavailable — model not loaded");
-                            app.on_session_finished();
+                            app.on_session_finished(session_gen);
                             return;
                         };
                         timer.mark_asr_start();
@@ -554,7 +668,7 @@ impl App {
                             Err(e) => {
                                 log::error!("recognise failed: {e:#}");
                                 menubar::set_notice("Recognition failed — try again");
-                                app.on_session_finished();
+                                app.on_session_finished(session_gen);
                                 return;
                             }
                         };
@@ -566,16 +680,17 @@ impl App {
                 if raw.trim().is_empty() {
                     log::info!("transcribe: recognizer returned empty text");
                     menubar::set_notice("No text recognized");
-                    app.on_session_finished();
+                    app.on_session_finished(session_gen);
                     return;
                 }
 
-                // Re-check Secure Keyboard Entry before sending text to an
-                // external OpenCode rewrite process.
-                if crate::ax_paste::is_secure_event_input_enabled() {
-                    log::warn!("transcribe: Secure Keyboard Entry active before rewrite; withholding");
+                // Re-check BOTH Carbon Secure Keyboard Entry AND
+                // `AXSecureTextField` before sending text to OpenCode rewrite
+                // or attempting delivery.
+                if crate::ax_paste::is_protected_input_active() {
+                    log::warn!("transcribe: protected input active before rewrite; withholding");
                     menubar::set_notice("Secure input active — paste withheld");
-                    app.on_session_finished();
+                    app.on_session_finished(session_gen);
                     return;
                 }
 
@@ -592,7 +707,7 @@ impl App {
                 timer.emit();
                 match result {
                     Ok(()) => {
-                        app.clear_pending_rescue();
+                        let _ = app.clear_pending_rescue_if(None);
                         if rewrite_fell_back {
                             menubar::set_notice("Rewrite unavailable — pasted local transcript");
                         } else {
@@ -603,13 +718,15 @@ impl App {
                         app.handle_delivery_error(err);
                     }
                 }
-                app.on_session_finished();
+                app.on_session_finished(session_gen);
             },
         );
     }
 
-    fn on_session_finished(self: &Arc<Self>) {
-        self.set_state(self.resting_state());
+    fn on_session_finished(self: &Arc<Self>, session_gen: Option<u64>) {
+        let resting = self.resting_state();
+        self.fsm.set_state(resting);
+        self.announce_state_for(resting, session_gen);
     }
 
     /// Force-recover after a worker thread panic. The three spawned
@@ -628,21 +745,17 @@ impl App {
             self.recognizer.abort_reload_panic();
         }
         let next_state = self.resting_state();
-        // Atomically clear session + pending_terminate + state under
-        // the FSM lock so a concurrent hotkey press observes a clean
-        // baseline.
+        let active_gen = self.fsm.active_session_gen();
         self.fsm.recover(next_state);
-        self.announce_state(next_state);
+        self.announce_state_for(next_state, active_gen);
         menubar::set_notice(&format!("{source} crashed — try again"));
     }
 
     pub fn set_state(self: &Arc<Self>, new_state: DictationState) {
         self.fsm.set_state(new_state);
-        self.announce_state(new_state);
+        self.announce_state_for(new_state, None);
     }
 
-    /// The post-session resting state: `Idle` if the recogniser is
-    /// loaded, `ModelLoading` otherwise.
     fn resting_state(&self) -> DictationState {
         if self.recognizer.is_ready() {
             DictationState::Idle
@@ -651,26 +764,18 @@ impl App {
         }
     }
 
-    /// Push the given state to both the menu-bar refresh and the HUD.
-    /// Every state transition that surfaces to the user wants both
-    /// updates back-to-back; extracted to keep them in lock-step (the
-    /// pre-refactor code had a real bug where panic recovery refreshed
-    /// the menu but not the HUD, leaving the listening waveform on
-    /// screen).
-    ///
-    /// Every return to `Idle` passes through here, so this is also where a
-    /// reload deferred while busy (`DictationFsm::take_deferred_reload`) is
-    /// drained: after a
-    /// transcription, but equally after a cancelled, silent or failed
-    /// session, a failed start, or panic recovery. Draining only after a
-    /// transcription left a vocabulary edit or an encoder-bucket swap
-    /// unapplied until some later dictation finished.
     fn announce_state(self: &Arc<Self>, state: DictationState) {
+        self.announce_state_for(state, None);
+    }
+
+    fn announce_state_for(self: &Arc<Self>, state: DictationState, finished_gen: Option<u64>) {
         self.refresh_menu();
         hud::show_state(state);
         if state == DictationState::Idle {
-            if let Some(handle) = self.hotkey.lock().as_ref() {
-                handle.clear_held_state();
+            if let Some(session_gen) = finished_gen {
+                if let Some(handle) = self.hotkey.lock().as_ref() {
+                    handle.clear_held_for_session(session_gen);
+                }
             }
             if self.fsm.take_deferred_reload() {
                 self.reload_asr_if_stale();
@@ -1024,7 +1129,7 @@ fn load_asr_blocking(
         Err(error) => {
             log::error!("vocabulary unreadable at boot, decoding without biasing: {error:#}");
             menubar::set_maintenance_notice("Vocabulary unreadable — biasing off");
-            inputs.vocab = None;
+            inputs.vocab = VocabFingerprint::Absent;
             Vec::new()
         }
     };
@@ -1032,22 +1137,40 @@ fn load_asr_blocking(
     if let Err(error) = crate::coreml_worker::validate_vocabulary_payload_size(&terms, inputs.score)
     {
         if is_reload {
-            return Err(error.context("vocabulary exceeds worker limit during reload"));
+            return Err(error.context("vocabulary invalid during reload"));
         }
-        log::error!("vocabulary exceeds limit at boot, decoding without biasing: {error:#}");
-        menubar::set_maintenance_notice("Vocabulary exceeds 1 MiB limit — biasing off");
-        inputs.vocab = None;
+        log::error!("vocabulary invalid at boot, decoding without biasing: {error:#}");
+        menubar::set_maintenance_notice("Vocabulary invalid or over limit — biasing off");
+        inputs.vocab = VocabFingerprint::Absent;
         terms.clear();
     }
 
-    let (asr, buckets) = load_optimized_asr(
+    let (asr, buckets) = match load_optimized_asr(
         settings,
         tuning,
         &terms,
         inputs.score,
         &inputs.encoder_buckets,
-    )
-    .map_err(|error| anyhow::anyhow!("Core ML setup failed: {error:#}"))?;
+    ) {
+        Ok(pair) => pair,
+        Err(error) if !is_reload && !terms.is_empty() && error.is::<VocabularyLoadError>() => {
+            log::error!(
+                "worker rejected vocabulary at boot, retrying once without biasing: {error:#}"
+            );
+            menubar::set_maintenance_notice("Vocabulary rejected by worker — biasing off");
+            inputs.vocab = VocabFingerprint::Absent;
+            terms.clear();
+            load_optimized_asr(
+                settings,
+                tuning,
+                &terms,
+                inputs.score,
+                &inputs.encoder_buckets,
+            )
+            .map_err(|retry_err| anyhow::anyhow!("Core ML setup failed: {retry_err:#}"))?
+        }
+        Err(error) => return Err(anyhow::anyhow!("Core ML setup failed: {error:#}")),
+    };
     Ok(LoadedAsr {
         asr: Arc::new(asr),
         inputs,
@@ -1389,6 +1512,11 @@ pub fn validate_rewrite_settings(model: &str, variant: &str) -> Result<(String, 
                 "OpenCode model {trimmed_model:?} must be formatted as provider/model without spaces."
             ));
         }
+    }
+    if trimmed_model.is_empty() && !trimmed_variant.is_empty() {
+        return Err(
+            "OpenCode variant requires a named OpenCode model (provider/model).".to_string(),
+        );
     }
     if trimmed_variant.chars().any(char::is_whitespace) {
         return Err(format!(
@@ -1781,7 +1909,7 @@ mod tests {
         app.fsm.set_state(DictationState::Idle);
         assert!(matches!(
             app.fsm.on_press_tap(),
-            TapPressOutcome::ClaimedListening
+            crate::dictation_fsm::TapPressOutcome::ClaimedListening
         ));
         assert!(!app.fsm.claim_model_reload_or_defer());
         app.announce_state(DictationState::Listening);
@@ -1805,11 +1933,11 @@ mod tests {
         app.fsm.set_state(DictationState::Idle);
         assert!(matches!(
             app.fsm.on_press_tap(),
-            TapPressOutcome::ClaimedListening
+            crate::dictation_fsm::TapPressOutcome::ClaimedListening
         ));
         assert!(matches!(
             app.fsm.on_press_tap(),
-            TapPressOutcome::QueuedCancel
+            crate::dictation_fsm::TapPressOutcome::QueuedCancel
         ));
 
         app.spawn_supervised("encoder-buckets", WorkerPanicPolicy::BackgroundOnly, |_| {
@@ -1826,7 +1954,7 @@ mod tests {
         let (session, signals) = crate::streamer::Session::test_stub();
         assert_eq!(
             app.fsm.install_session(session),
-            InstallOutcome::Installed(Some(crate::dictation_fsm::TerminateKind::Cancel))
+            crate::dictation_fsm::InstallOutcome::Installed(Some(crate::dictation_fsm::TerminateKind::Cancel))
         );
         assert!(matches!(
             signals.recv_timeout(std::time::Duration::from_secs(1)),
@@ -1841,11 +1969,11 @@ mod tests {
         app.fsm.set_state(DictationState::Idle);
         assert!(matches!(
             app.fsm.on_press_tap(),
-            TapPressOutcome::ClaimedListening
+            crate::dictation_fsm::TapPressOutcome::ClaimedListening
         ));
         assert!(matches!(
             app.fsm.on_press_tap(),
-            TapPressOutcome::QueuedCancel
+            crate::dictation_fsm::TapPressOutcome::QueuedCancel
         ));
 
         app.spawn_supervised(
@@ -1874,12 +2002,12 @@ mod tests {
         app.fsm.set_state(DictationState::Idle);
         assert!(matches!(
             app.fsm.on_press_tap(),
-            TapPressOutcome::ClaimedListening
+            crate::dictation_fsm::TapPressOutcome::ClaimedListening
         ));
         let (session, signals) = crate::streamer::Session::test_stub();
         assert_eq!(
             app.fsm.install_session(session),
-            InstallOutcome::Installed(None)
+            crate::dictation_fsm::InstallOutcome::Installed(None)
         );
 
         app.on_menu_stop();
@@ -1903,16 +2031,19 @@ mod tests {
         app.on_hotkey_press();
         assert_eq!(app.fsm.state(), DictationState::Transcribing);
 
-        // While Listening, Caps Lock finalizes the live session directly.
+        // While Listening in CapsLock mode, Caps Lock finalizes the live session directly.
         app.fsm.set_state(DictationState::Idle);
         assert!(matches!(
-            app.fsm.on_press_hold(),
-            HoldPressOutcome::ClaimedListening
+            app.fsm.on_press_for_mode(ActiveSessionMode::CapsLock),
+            PressOutcome::ClaimedListening {
+                mode: ActiveSessionMode::CapsLock,
+                ..
+            }
         ));
         let (session, signals) = crate::streamer::Session::test_stub();
         assert_eq!(
             app.fsm.install_session(session),
-            InstallOutcome::Installed(None)
+            crate::dictation_fsm::InstallOutcome::Installed(None)
         );
         app.on_hotkey_press();
         assert!(matches!(
@@ -1934,12 +2065,158 @@ mod tests {
                 "low".to_string()
             )
         );
+        assert!(validate_rewrite_settings("", "low").is_err());
         assert!(validate_rewrite_settings("glm-5.3-flash", "").is_err());
         assert!(validate_rewrite_settings("/glm-5.3-flash", "").is_err());
         assert!(validate_rewrite_settings("provider/", "").is_err());
         assert!(validate_rewrite_settings("a/b\nc/d", "").is_err());
         assert!(validate_rewrite_settings("a/b", "low\nhigh").is_err());
         assert!(validate_rewrite_settings("a /b", "").is_err());
+    }
+
+    #[test]
+    fn old_retry_copy_completion_cannot_erase_newer_pending_transcript() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = Arc::new(App::new(SettingsStore::with_data_root(dir.path()).unwrap()));
+        let _id_a = app.set_pending_rescue("old".into());
+
+        // Simulate Retry Copy of "old" pausing mid-clipboard-write while a newer
+        // failure "new" supersedes the pending rescue slot.
+        let app_clone = Arc::clone(&app);
+        app.retry_copy_pending_transcript_with(move |copied| {
+            assert_eq!(copied, "old");
+            app_clone.set_pending_rescue("new".into());
+            Ok(())
+        });
+
+        assert_eq!(
+            app.rescue.lock().pending.as_ref().map(|p| p.text.as_str()),
+            Some("new")
+        );
+    }
+
+    #[test]
+    fn handle_delivery_error_never_auto_copies_on_unknown_or_protected_status() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = Arc::new(App::new(SettingsStore::with_data_root(dir.path()).unwrap()));
+        let mut copied = Vec::<String>::new();
+
+        app.handle_delivery_error_with(
+            DeliveryError::UnverifiedTarget {
+                unsent: "private".into(),
+            },
+            || ProtectionStatus::VerifiedOrdinary,
+            |s| {
+                copied.push(s.to_string());
+                Ok(())
+            },
+        );
+        assert!(copied.is_empty());
+        assert_eq!(
+            app.rescue.lock().pending.as_ref().map(|p| p.text.as_str()),
+            Some("private")
+        );
+
+        // Even FocusChanged refuses auto-copy if live recheck returns Unknown.
+        app.handle_delivery_error_with(
+            DeliveryError::FocusChanged {
+                unsent: "suffix".into(),
+            },
+            || ProtectionStatus::Unknown,
+            |s| {
+                copied.push(s.to_string());
+                Ok(())
+            },
+        );
+        assert!(copied.is_empty());
+        assert_eq!(
+            app.rescue.lock().pending.as_ref().map(|p| p.text.as_str()),
+            Some("suffix")
+        );
+
+        // SecureInput retains exact unposted suffix privately, never auto-copies.
+        app.handle_delivery_error_with(
+            DeliveryError::SecureInput {
+                unsent: "残りの文".into(),
+            },
+            || ProtectionStatus::Protected,
+            |s| {
+                copied.push(s.to_string());
+                Ok(())
+            },
+        );
+        assert!(copied.is_empty());
+        assert_eq!(
+            app.rescue.lock().pending.as_ref().map(|p| p.text.as_str()),
+            Some("残りの文")
+        );
+    }
+
+    #[test]
+    fn active_hold_ignores_rebound_tap_press_and_active_tap_cancels_after_switch_to_hold() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = Arc::new(App::new(SettingsStore::with_data_root(dir.path()).unwrap()));
+
+        // Start Hold -> rebind to Eject in Tap mode -> press Eject -> Hold MUST NOT cancel!
+        let mut s = app.settings.load();
+        s.trigger_mode = TriggerMode::Hold;
+        app.settings.save(&s).unwrap();
+        app.fsm.set_state(DictationState::Idle);
+        assert!(matches!(
+            app.fsm.on_press_for_mode(ActiveSessionMode::Hold),
+            PressOutcome::ClaimedListening {
+                mode: ActiveSessionMode::Hold,
+                ..
+            }
+        ));
+        s.hotkey = "Eject".into();
+        s.trigger_mode = TriggerMode::Tap;
+        app.settings.save(&s).unwrap();
+        app.on_hotkey_press();
+        assert_eq!(app.fsm.pending_terminate(), None);
+        assert_eq!(
+            app.fsm.listening_veto(),
+            crate::dictation_fsm::ListeningVeto::None
+        );
+
+        // Reset to Idle -> start Tap -> switch Settings to Hold -> 2nd press MUST cancel Tap!
+        app.fsm.recover(DictationState::Idle);
+        s.hotkey = "CmdOrCtrl+Shift+Space".into();
+        s.trigger_mode = TriggerMode::Tap;
+        app.settings.save(&s).unwrap();
+        assert!(matches!(
+            app.fsm.on_press_for_mode(ActiveSessionMode::Tap),
+            PressOutcome::ClaimedListening {
+                mode: ActiveSessionMode::Tap,
+                ..
+            }
+        ));
+        s.trigger_mode = TriggerMode::Hold;
+        app.settings.save(&s).unwrap();
+        app.on_hotkey_press();
+        assert_eq!(
+            app.fsm.pending_terminate(),
+            Some(crate::dictation_fsm::TerminateKind::Cancel)
+        );
+        assert_eq!(
+            app.fsm.listening_veto(),
+            crate::dictation_fsm::ListeningVeto::Cancelled
+        );
+    }
+
+    #[test]
+    fn build_inputs_detects_same_length_vocabulary_edit_with_preserved_mtime() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SettingsStore::with_data_root(dir.path()).unwrap();
+        let vocab_path = store.vocabulary_path();
+        std::fs::write(&vocab_path, "old\n").unwrap();
+        let before = BuildInputs::sample(&store, vec![]);
+        std::fs::write(&vocab_path, "new\n").unwrap();
+        let after = BuildInputs::sample(&store, vec![]);
+        assert_ne!(
+            before.vocab, after.vocab,
+            "content digest must detect same-length replacement even if mtime matches"
+        );
     }
 
     #[test]
@@ -1954,7 +2231,7 @@ mod tests {
         app.fsm.set_state(DictationState::Idle);
         assert!(matches!(
             app.fsm.on_press_hold(),
-            HoldPressOutcome::ClaimedListening
+            crate::dictation_fsm::HoldPressOutcome::ClaimedListening
         ));
         s.trigger_mode = TriggerMode::Tap;
         app.apply_settings(&s).unwrap();
@@ -1962,7 +2239,7 @@ mod tests {
         let (session, signals) = crate::streamer::Session::test_stub();
         assert_eq!(
             app.fsm.install_session(session),
-            InstallOutcome::Installed(Some(crate::dictation_fsm::TerminateKind::Finalize))
+            crate::dictation_fsm::InstallOutcome::Installed(Some(crate::dictation_fsm::TerminateKind::Finalize))
         );
         assert!(matches!(
             signals.recv_timeout(std::time::Duration::from_secs(1)),
@@ -1975,7 +2252,7 @@ mod tests {
         // Case 2: Tap started -> user saves Hold before release -> release is ignored.
         assert!(matches!(
             app.fsm.on_press_tap(),
-            TapPressOutcome::ClaimedListening
+            crate::dictation_fsm::TapPressOutcome::ClaimedListening
         ));
         s.trigger_mode = TriggerMode::Hold;
         app.apply_settings(&s).unwrap();
@@ -1983,7 +2260,7 @@ mod tests {
         let (session2, _signals2) = crate::streamer::Session::test_stub();
         assert_eq!(
             app.fsm.install_session(session2),
-            InstallOutcome::Installed(None),
+            crate::dictation_fsm::InstallOutcome::Installed(None),
             "Tap session must ignore key-up even after switching settings to Hold"
         );
     }
@@ -1995,17 +2272,17 @@ mod tests {
         app.fsm.set_state(DictationState::Idle);
         assert!(matches!(
             app.fsm.on_press_tap(),
-            TapPressOutcome::ClaimedListening
+            crate::dictation_fsm::TapPressOutcome::ClaimedListening
         ));
         let (session, _signals) = crate::streamer::Session::test_stub();
         assert_eq!(
             app.fsm.install_session(session),
-            InstallOutcome::Installed(None)
+            crate::dictation_fsm::InstallOutcome::Installed(None)
         );
         // Second tap cancels live, latching cancellation in the FSM.
         assert!(matches!(
             app.fsm.on_press_tap(),
-            TapPressOutcome::CancelledLive
+            crate::dictation_fsm::TapPressOutcome::CancelledLive
         ));
         // Even if the watcher already queued Outcome::Speech, finish_session_checked vetoes it.
         let verdict = app
@@ -2013,5 +2290,17 @@ mod tests {
             .finish_session_checked(DictationState::Transcribing, DictationState::Idle);
         assert_eq!(verdict, SessionFinishVerdict::Cancelled);
         assert_eq!(app.fsm.state(), DictationState::Idle);
+    }
+
+    #[test]
+    fn vocabulary_preflight_rejects_negative_or_non_finite_scores() {
+        let terms = vec!["Parakeet".to_string()];
+        assert!(crate::coreml_worker::validate_vocabulary_payload_size(&terms, 2.0).is_ok());
+        assert!(crate::coreml_worker::validate_vocabulary_payload_size(&terms, 0.0).is_ok());
+        assert!(crate::coreml_worker::validate_vocabulary_payload_size(&terms, -1.0).is_err());
+        assert!(crate::coreml_worker::validate_vocabulary_payload_size(&terms, f32::NAN).is_err());
+        assert!(
+            crate::coreml_worker::validate_vocabulary_payload_size(&terms, f32::INFINITY).is_err()
+        );
     }
 }

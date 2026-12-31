@@ -523,7 +523,7 @@ impl CoreMlWorkerBackend {
                             deadline,
                         )
                     })
-                    .context("sending the custom vocabulary to the Core ML worker")?,
+                    .map_err(|err| anyhow::Error::new(VocabularyLoadError(format!("{err:#}"))))?,
             )
         };
         if let Some(status) = &vocabulary {
@@ -717,11 +717,29 @@ pub(crate) struct WorkerProcess {
     state: WorkerState,
 }
 
-/// Preflight check matching the worker's `PRKV` frame limit so an oversized
-/// `vocabulary.txt` is rejected before spawning a worker process.
+/// Typed error returned when the Core ML worker rejects a `PRKV` vocabulary
+/// payload (allowing startup to distinguish vocabulary rejection from a model
+/// load failure and retry once unbiased).
+#[derive(Debug)]
+pub struct VocabularyLoadError(pub String);
+
+impl std::fmt::Display for VocabularyLoadError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "custom vocabulary rejected by worker: {}", self.0)
+    }
+}
+
+impl std::error::Error for VocabularyLoadError {}
+
+/// Preflight check matching the worker's `PRKV` frame limit and score
+/// validation so an oversized or negative-score `vocabulary.txt` is rejected
+/// before spawning a worker process.
 pub fn validate_vocabulary_payload_size(terms: &[String], score: f32) -> Result<()> {
     if terms.is_empty() {
         return Ok(());
+    }
+    if !score.is_finite() || score < 0.0 {
+        bail!("hotword_score must be finite and non-negative, got {score}");
     }
     let payload = serde_json::to_vec(&VocabularyRequest { terms, score })
         .context("encoding the vocabulary request")?;

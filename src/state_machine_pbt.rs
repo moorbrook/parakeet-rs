@@ -913,10 +913,10 @@ impl DictationModel {
                 self.expected_veto = ListeningVeto::None;
                 self.expected_pending_terminate = None;
             }
-            (DictationState::Listening, true) => {
+            (DictationState::Listening, true) if self.expected_mode == Some(ActiveSessionMode::Tap) => {
                 assert!(
                     matches!(outcome, TapPressOutcome::CancelledLive),
-                    "expected CancelledLive from Listening with live session, got {outcome:?}"
+                    "expected CancelledLive from Listening(Tap) with live session, got {outcome:?}"
                 );
                 if !outcome.primes_engine() {
                     self.primes_invariant_violated = true;
@@ -935,10 +935,10 @@ impl DictationModel {
                     Self::signal_name(sig)
                 );
             }
-            (DictationState::Listening, false) => {
+            (DictationState::Listening, false) if self.expected_mode == Some(ActiveSessionMode::Tap) => {
                 assert!(
                     matches!(outcome, TapPressOutcome::QueuedCancel),
-                    "expected QueuedCancel during cold-start gap, got {outcome:?}"
+                    "expected QueuedCancel during Tap cold-start gap, got {outcome:?}"
                 );
                 if !outcome.primes_engine() {
                     self.primes_invariant_violated = true;
@@ -947,6 +947,20 @@ impl DictationModel {
                     self.expected_veto = ListeningVeto::Cancelled;
                 }
                 self.expected_pending_terminate = Some(TerminateKind::Cancel);
+            }
+            (DictationState::Listening, _) => {
+                // Active Hold or CapsLock session ignores Tap presses.
+                assert!(
+                    matches!(outcome, TapPressOutcome::Ignored(DictationState::Listening)),
+                    "active {:?} session must ignore Tap press, got {outcome:?}",
+                    self.expected_mode
+                );
+                if outcome.primes_engine() {
+                    self.primes_invariant_violated = true;
+                }
+                if self.fsm.state() != before_state || self.fsm.has_live_session() != before_live {
+                    self.ignored_mutated_state = true;
+                }
             }
             (state, live) => {
                 let expected = if live {
@@ -1514,6 +1528,7 @@ fn dictation_randomized_traces_conform_to_tla_spec() {
         None => "none",
         Some(ActiveSessionMode::Tap) => "Tap",
         Some(ActiveSessionMode::Hold) => "Hold",
+        Some(ActiveSessionMode::CapsLock) => "CapsLock",
     };
     let term_str = |t: Option<TerminateKind>| match t {
         None => "none",
@@ -1571,7 +1586,9 @@ fn dictation_randomized_traces_conform_to_tla_spec() {
                     }
                 }
                 DictationState::Listening => {
-                    choices.push("PressTapCancel");
+                    if fsm.active_mode() == Some(ActiveSessionMode::Tap) {
+                        choices.push("PressTapCancel");
+                    }
                     if fsm.active_mode() == Some(ActiveSessionMode::Hold)
                         && fsm.listening_veto() == ListeningVeto::None
                     {
@@ -2424,8 +2441,8 @@ fn hotkey_settings_randomized_traces_conform_to_tla_spec() {
     };
     let held_str = |h: HeldTrigger| match h {
         HeldTrigger::Idle => "Idle",
-        HeldTrigger::Chord(_) => "Chord",
-        HeldTrigger::Eject => "Eject",
+        HeldTrigger::Chord { .. } => "Chord",
+        HeldTrigger::Eject { .. } => "Eject",
     };
     let health_str = |h: TapHealth| match h {
         TapHealth::Active => "Active",
@@ -2492,13 +2509,13 @@ fn hotkey_settings_randomized_traces_conform_to_tla_spec() {
             {
                 choices.push("HidKeyDown");
             }
-            if matches!(latch.held(), HeldTrigger::Chord(_)) {
+            if matches!(latch.held(), HeldTrigger::Chord { .. }) {
                 choices.push("HidKeyUp");
             }
             if matches!(latch.binding(), Binding::Eject) && latch.held() == HeldTrigger::Idle {
                 choices.push("EjectKeyDown");
             }
-            if latch.held() == HeldTrigger::Eject {
+            if matches!(latch.held(), HeldTrigger::Eject { .. }) {
                 choices.push("EjectKeyUp");
             }
             if latch.held() != HeldTrigger::Idle {
@@ -2550,11 +2567,14 @@ fn hotkey_settings_randomized_traces_conform_to_tla_spec() {
                     if suppressed {
                         assert_eq!(action, LatchAction::None);
                     } else {
-                        assert_eq!(action, LatchAction::FirePress);
+                        assert!(matches!(action, LatchAction::FirePress { latch_id: Some(_) }));
                     }
                 }
                 "HidKeyUp" => {
-                    assert_eq!(latch.on_hid_key_up(chord_key), LatchAction::FireRelease);
+                    assert!(matches!(
+                        latch.on_hid_key_up(chord_key),
+                        LatchAction::FireRelease { .. }
+                    ));
                 }
                 "EjectKeyDown" => {
                     let suppressed = recorder_phase != "Idle";
@@ -2562,30 +2582,35 @@ fn hotkey_settings_randomized_traces_conform_to_tla_spec() {
                     if suppressed {
                         assert_eq!(action, LatchAction::None);
                     } else {
-                        assert_eq!(action, LatchAction::FirePress);
+                        assert!(matches!(action, LatchAction::FirePress { latch_id: Some(_) }));
                     }
                 }
                 "EjectKeyUp" => {
-                    assert_eq!(latch.on_eject_up(), LatchAction::FireRelease);
+                    assert!(matches!(
+                        latch.on_eject_up(),
+                        LatchAction::FireRelease { .. }
+                    ));
                 }
                 "ClearHeld" => {
                     latch.clear_held();
                 }
                 "TapDisabledTimeout" => {
-                    let was_chord = matches!(latch.held(), HeldTrigger::Chord(_));
+                    let was_chord = matches!(latch.held(), HeldTrigger::Chord { .. });
                     assert_eq!(
                         latch.on_tap_disabled_timeout(),
                         LatchAction::ReenableTap {
-                            fire_release: was_chord
+                            fire_release: was_chord,
+                            release_gen: None,
                         }
                     );
                 }
                 "TapDisabledUserInput" => {
-                    let was_chord = matches!(latch.held(), HeldTrigger::Chord(_));
+                    let was_chord = matches!(latch.held(), HeldTrigger::Chord { .. });
                     assert_eq!(
                         latch.on_tap_disabled_user_input(),
                         LatchAction::NotifyTapDisabled {
-                            fire_release: was_chord
+                            fire_release: was_chord,
+                            release_gen: None,
                         }
                     );
                 }

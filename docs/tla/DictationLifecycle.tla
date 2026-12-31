@@ -82,6 +82,7 @@ PressHoldStart(k) ==
 
 PressTapCancel ==
   /\ fsmState = "Listening"
+  /\ activeMode = "Tap"
   /\ veto' = IF veto = "none" THEN "cancel" ELSE veto
   /\ pendingTerm' = IF sessionSlot = 0 THEN "cancel" ELSE pendingTerm
   /\ UNCHANGED <<

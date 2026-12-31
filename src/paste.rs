@@ -90,7 +90,9 @@ mod tests {
             pid: 42,
             bundle_id: Some("com.apple.Notes".into()),
             ax_element: None,
+            ax_owner_pid: Some(42),
             selection: None,
+            protection: crate::ax_paste::ProtectionStatus::VerifiedOrdinary,
         };
         deliver_via("hello world", Some(&target), &mut sink).unwrap();
         assert_eq!(sink.calls, vec![("hello world".to_string(), Some(target))]);
