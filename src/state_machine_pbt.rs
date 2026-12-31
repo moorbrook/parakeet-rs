@@ -2676,6 +2676,58 @@ fn hotkey_settings_randomized_traces_conform_to_tla_spec() {
 }
 
 #[test]
+fn all_tla_specs_pass_everystate_and_broken_mutation_fails() {
+    if !require_everystate_available() {
+        eprintln!("skipping everystate model check: `everystate` binary not on PATH");
+        return;
+    }
+
+    let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let out = Command::new("everystate")
+        .current_dir(manifest_dir)
+        .args(["test", "--format", "human", "docs/tla/"])
+        .output()
+        .expect("run everystate test docs/tla/");
+    assert!(
+        out.status.success(),
+        "everystate test docs/tla/ failed (code={:?}):\nstdout:\n{}\nstderr:\n{}",
+        out.status.code(),
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    // Negative check ("see it fail"): remove the Dekker parkedCount broadcast
+    // from RnntThreadPool and confirm everystate catches the lost-wakeup deadlock.
+    let spec_src = std::fs::read_to_string(manifest_dir.join("docs/tla/RnntThreadPool.tla"))
+        .expect("read RnntThreadPool.tla");
+    let cfg_src = std::fs::read_to_string(manifest_dir.join("docs/tla/RnntThreadPool.cfg"))
+        .expect("read RnntThreadPool.cfg");
+    let broken_spec = spec_src.replace(
+        "IF parkedCount > 0",
+        "IF FALSE",
+    );
+    assert_ne!(broken_spec, spec_src, "mutation must change spec");
+    let dir = tempfile::tempdir().expect("tempdir");
+    let broken_tla = dir.path().join("RnntThreadPool.tla");
+    let broken_cfg = dir.path().join("RnntThreadPool.cfg");
+    std::fs::write(&broken_tla, broken_spec).expect("write broken spec");
+    std::fs::write(&broken_cfg, cfg_src).expect("write broken cfg");
+    let broken_out = Command::new("everystate")
+        .args([
+            broken_tla.to_str().unwrap(),
+            "-config",
+            broken_cfg.to_str().unwrap(),
+        ])
+        .output()
+        .expect("run everystate on broken RnntThreadPool");
+    assert!(
+        !broken_out.status.success(),
+        "broken RnntThreadPool without wakeup broadcast MUST fail everystate; stdout={}",
+        String::from_utf8_lossy(&broken_out.stdout)
+    );
+}
+
+#[test]
 fn streamer_randomized_traces_conform_to_tla_spec() {
     if !require_everystate_available() {
         eprintln!("skipping everystate conform check: `everystate` binary not on PATH");
