@@ -55,6 +55,15 @@ pub const MAX_WINDOW_SECONDS: f32 = 15.0;
 /// occurrence.
 const MIN_AGREEMENT_WORDS: usize = 2;
 
+/// One encoder frame (80 ms) of boundary tolerance so a word emitted one frame
+/// apart across the seam is still considered overlapping rather than duplicated.
+const FRAME_TOLERANCE_S: f32 = 0.085;
+
+/// Maximum emission-time offset (seconds) allowed when pairing duplicate words
+/// in the `leading_repeat` fallback, preventing repeats outside the overlap from
+/// collapsing.
+const REPEAT_TIME_TOLERANCE_S: f32 = 0.5;
+
 /// One decoded word with its span on the recording's timeline, in seconds.
 ///
 /// Built from the worker's RNNT token timings, which are *emission* times: a
@@ -66,6 +75,10 @@ pub struct Word {
     pub text: String,
     pub start_s: f32,
     pub end_s: f32,
+    /// True when the first token of this word carried no leading word-start
+    /// marker (for instance, a window beginning with a bare `.` or `,`). Across
+    /// a seam, markerless closing punctuation attaches to the preceding word.
+    pub attached_to_previous: bool,
 }
 
 impl Word {
@@ -74,6 +87,7 @@ impl Word {
             text: text.into(),
             start_s,
             end_s,
+            attached_to_previous: false,
         }
     }
 }
@@ -115,17 +129,18 @@ pub struct TokenSpan {
 /// preceding word and "for 30" comes back as "for30".
 pub fn words_from_tokens(tokens: &[TokenSpan], offset_s: f32) -> Vec<Word> {
     let mut words: Vec<Word> = Vec::new();
-    let mut at_boundary = true;
+    let mut pending_boundary = false;
     for token in tokens {
-        let starts_word = at_boundary || token.text.starts_with(' ');
+        let has_marker = token.text.starts_with(' ');
         let piece = token.text.trim();
         if piece.is_empty() {
-            at_boundary |= token.text.starts_with(' ');
+            pending_boundary |= has_marker;
             continue;
         }
-        at_boundary = false;
+        let explicit_boundary = pending_boundary || has_marker;
+        pending_boundary = false;
         match words.last_mut() {
-            Some(last) if !starts_word => {
+            Some(last) if !explicit_boundary => {
                 last.text.push_str(piece);
                 last.end_s = token.end_s + offset_s;
             }
@@ -133,6 +148,7 @@ pub fn words_from_tokens(tokens: &[TokenSpan], offset_s: f32) -> Vec<Word> {
                 text: piece.to_string(),
                 start_s: token.start_s + offset_s,
                 end_s: token.end_s + offset_s,
+                attached_to_previous: words.is_empty() && !explicit_boundary,
             }),
         }
     }
@@ -340,12 +356,45 @@ impl WindowPlanner {
     }
 }
 
+fn is_sentence_edge_punct(c: char) -> bool {
+    matches!(
+        c,
+        '.' | ','
+            | '!'
+            | '?'
+            | ';'
+            | ':'
+            | '('
+            | ')'
+            | '['
+            | ']'
+            | '{'
+            | '}'
+            | '"'
+            | '\''
+            | '“'
+            | '”'
+            | '‘'
+            | '’'
+            | '«'
+            | '»'
+            | '…'
+            | '—'
+            | '–'
+    )
+}
+
 /// Normalized form used to decide whether two decoded words are the same word.
-/// Case and edge punctuation move around freely at a seam because each window
-/// sees different context; the letters do not.
+/// Folds case and strips ONLY outer sentence/quoting punctuation so numbers,
+/// decimals, units, currency, signs, apostrophes, and identifier separators
+/// stay distinct (`1.5 != 15`, `10% != 10`, `$5 != 5`, `don't != dont`).
+/// Pure-punctuation words normalize to empty so they never pad an anchor run.
 fn normalize(word: &str) -> String {
-    word.chars()
-        .filter(|c| c.is_alphanumeric())
+    if !word.chars().any(char::is_alphanumeric) {
+        return String::new();
+    }
+    word.trim_matches(is_sentence_edge_punct)
+        .chars()
         .flat_map(char::to_lowercase)
         .collect()
 }
@@ -404,27 +453,82 @@ pub enum SeamOutcome {
     /// concatenate with nothing to reconcile. This is the normal result of a
     /// pause cut.
     EmptyOverlap,
-    /// The windows agreed on a run of words; the splice is that run.
+    /// The windows agreed on a run of >=2 words with no unmatched whole words
+    /// discarded from either side.
     Agreed { words: usize },
-    /// The windows overlap in time but share no run long enough to splice on.
-    /// Both sides are kept whole and `next` is joined on after any leading
-    /// words that exactly repeat what `prev` ended with.
+    /// No >=2-word run, but the overlap resolved cleanly via an exact
+    /// suffix/prefix repeat with no competing words left behind.
+    Repeated { words: usize },
+    /// Competing or unmatched words remain across the overlap; callers with
+    /// access to the full recording should fall back to a single-pass decode.
     Disagreed,
+}
+
+impl SeamOutcome {
+    /// True when the seam could not be reconciled cleanly without risking
+    /// dropped or duplicated speech, so the caller should run a full-recording
+    /// decode instead of trusting the windowed merge.
+    pub fn needs_full_redecode(self) -> bool {
+        matches!(self, Self::Disagreed)
+    }
+}
+
+fn is_closing_punct_only(text: &str) -> bool {
+    !text.is_empty()
+        && text
+            .chars()
+            .all(|c| matches!(c, '.' | ',' | '!' | '?' | ';' | ':' | ')' | ']' | '}' | '”' | '’'))
+}
+
+/// Append `next` onto `merged`, attaching a markerless leading closing-punctuation
+/// word (e.g. a window that started with bare `"."`) directly onto the last
+/// kept word and coalescing identical punctuation.
+fn append_with_seam_attachment(merged: &mut Vec<Word>, next: &[Word]) {
+    let Some(first) = next.first() else {
+        return;
+    };
+    if first.attached_to_previous && is_closing_punct_only(&first.text) {
+        if let Some(last) = merged.last_mut() {
+            if !last.text.ends_with(&first.text) {
+                last.text.push_str(&first.text);
+            }
+            last.end_s = last.end_s.max(first.end_s);
+            merged.extend_from_slice(&next[1..]);
+            return;
+        }
+    }
+    merged.extend_from_slice(next);
+}
+
+/// When a matched word sat at the forced cut of `prev` and received a spurious
+/// terminal period that `next` does not have because the sentence continues,
+/// adopt `next`'s trailing punctuation while keeping `prev`'s spelling.
+fn adopt_continuation_punctuation(left_word: &mut Word, right_word: &Word, right_continues: bool) {
+    if !right_continues || !left_word.text.ends_with('.') || right_word.text.ends_with('.') {
+        return;
+    }
+    let stem = left_word.text.trim_end_matches('.');
+    if stem.is_empty() {
+        return;
+    }
+    let right_trailing: String = right_word
+        .text
+        .chars()
+        .rev()
+        .take_while(|c| is_sentence_edge_punct(*c))
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect();
+    left_word.text = format!("{stem}{right_trailing}");
+}
+
+fn has_lexical_word(words: &[Word]) -> bool {
+    words.iter().any(|w| !normalize(&w.text).is_empty())
 }
 
 /// Join `next` onto `prev`, where the two windows share the audio from
 /// `overlap_start_s` to the end of `prev`.
-///
-/// The rule is Voz's: find the longest run of words the two windows agree on
-/// inside the shared audio and splice there, so a word emitted by both appears
-/// once. When they agree on nothing, both sides are kept whole and `next` is
-/// joined on after any leading words that exactly repeat what `prev` ended
-/// with.
-///
-/// Neither path may drop a word that only one window heard. The agreement path
-/// splices at a matched run, and the fallback removes only exact text
-/// duplicates, so a word present in one window and absent from the other always
-/// survives.
 pub fn merge_words(prev: &[Word], next: &[Word], overlap_start_s: f32) -> (Vec<Word>, SeamOutcome) {
     if prev.is_empty() {
         return (next.to_vec(), SeamOutcome::EmptyOverlap);
@@ -438,20 +542,21 @@ pub fn merge_words(prev: &[Word], next: &[Word], overlap_start_s: f32) -> (Vec<W
         .map(|word| word.end_s)
         .fold(f32::NEG_INFINITY, f32::max);
 
-    // Words of `prev` that fall inside the shared audio, and words of `next`
-    // that fall before `prev` ran out. Only these can be duplicates.
+    // Words of `prev` that fall inside the shared audio (with 1-frame tolerance
+    // so a word stamped 1 frame across the boundary still reconciles), and
+    // words of `next` that fall before `prev` ran out.
     let tail_start = prev
         .iter()
-        .position(|word| word.end_s > overlap_start_s)
+        .position(|word| word.end_s > overlap_start_s - FRAME_TOLERANCE_S)
         .unwrap_or(prev.len());
     let head_len = next
         .iter()
-        .position(|word| word.start_s >= prev_end_s)
+        .position(|word| word.start_s >= prev_end_s + FRAME_TOLERANCE_S)
         .unwrap_or(next.len());
 
     if tail_start == prev.len() || head_len == 0 {
         let mut merged = prev.to_vec();
-        merged.extend_from_slice(next);
+        append_with_seam_attachment(&mut merged, next);
         return (merged, SeamOutcome::EmptyOverlap);
     }
 
@@ -465,49 +570,86 @@ pub fn merge_words(prev: &[Word], next: &[Word], overlap_start_s: f32) -> (Vec<W
         .collect();
     let (i, j, length) = longest_common_run(&tail, &head);
     if length >= MIN_AGREEMENT_WORDS {
-        let mut merged = prev[..tail_start + i + length].to_vec();
-        merged.extend_from_slice(&next[j + length..]);
-        return (merged, SeamOutcome::Agreed { words: length });
+        let left_match_end = tail_start + i + length;
+        let discarded_left = &prev[left_match_end..];
+        let discarded_right = &next[..j];
+        // Only splice directly if neither discarded side contains an unmatched
+        // whole word. Otherwise flag the seam as Disagreed so Hold falls back
+        // to decoding the full recording rather than erasing unique words.
+        if !has_lexical_word(discarded_left) && !has_lexical_word(discarded_right) {
+            let mut merged = prev[..left_match_end].to_vec();
+            let right_after_match = &next[j + length..];
+            if left_match_end == prev.len() {
+                if let Some(last_kept) = merged.last_mut() {
+                    adopt_continuation_punctuation(
+                        last_kept,
+                        &next[j + length - 1],
+                        !right_after_match.is_empty(),
+                    );
+                }
+            }
+            append_with_seam_attachment(&mut merged, right_after_match);
+            return (merged, SeamOutcome::Agreed { words: length });
+        }
     }
 
-    // No agreement, so nothing identifies the same speech in both windows and
-    // no word may be removed on suspicion. Keep all of `prev`, then all of
-    // `next` except any leading words that exactly repeat what `prev` ended
-    // with.
-    //
-    // Timestamps cannot close this seam. RNNT emission lags the acoustics by a
-    // variable amount, so a word only the later window heard can be stamped
-    // before the last word of the earlier one; any rule that cuts either side
-    // by time deletes real speech. That was the previous rule — it cut `prev`
-    // at the midpoint of the overlap on the assumption that `next` had
-    // re-decoded that audio, which is exactly the assumption a disagreement
-    // says is false.
-    //
-    // The cost is that a word `prev` truncated mid-utterance survives beside
-    // the later window's complete copy, since a fragment does not match its
-    // whole form. A visible stutter at a seam is the better failure: a reader
-    // can see it, where a deleted clause looks like something the speaker
-    // never said.
-    let repeated = leading_repeat(prev, next);
+    // Fallback: bound repeat search strictly to the overlapping suffix/prefix
+    // and require each paired word to occupy the same time interval (within
+    // modest RNNT emission jitter), so phrases outside the overlap can never
+    // be deleted.
+    let repeat_tail_start = prev
+        .iter()
+        .position(|word| word.end_s > overlap_start_s.min(next[0].start_s) - FRAME_TOLERANCE_S)
+        .unwrap_or(tail_start);
+    let repeated = leading_repeat(&prev[repeat_tail_start..], &next[..head_len]);
     let mut merged = prev.to_vec();
-    merged.extend_from_slice(&next[repeated..]);
+    if repeated > 0 {
+        let right_after_repeat = &next[repeated..];
+        if let Some(last_kept) = merged.last_mut() {
+            adopt_continuation_punctuation(
+                last_kept,
+                &next[repeated - 1],
+                !right_after_repeat.is_empty(),
+            );
+        }
+        append_with_seam_attachment(&mut merged, right_after_repeat);
+        // The fallback is resolved only when the exact repeat accounts for every
+        // word of `prev` that actually overlaps `next` AND every word of
+        // `next[..head_len]` (zero competing unmatched words remain).
+        let overlap_with_next_start = prev
+            .iter()
+            .position(|word| word.end_s > next[0].start_s - FRAME_TOLERANCE_S)
+            .unwrap_or(prev.len());
+        let overlap_tail_words = &prev[overlap_with_next_start..];
+        let unmatched_tail = if repeated < overlap_tail_words.len() {
+            &overlap_tail_words[..overlap_tail_words.len() - repeated]
+        } else {
+            &[]
+        };
+        let unmatched_head = &next[repeated..head_len];
+        if !has_lexical_word(unmatched_tail) && !has_lexical_word(unmatched_head) {
+            return (merged, SeamOutcome::Repeated { words: repeated });
+        }
+    } else {
+        append_with_seam_attachment(&mut merged, next);
+    }
     (merged, SeamOutcome::Disagreed)
 }
 
-/// How many leading words of `next` repeat the trailing words of `kept`.
-///
-/// The longest suffix/prefix match, so a duplicated phrase is dropped whole
-/// rather than one word at a time. Zero when nothing matches, which is the
-/// answer that keeps every word.
-fn leading_repeat(kept: &[Word], next: &[Word]) -> usize {
-    let limit = kept.len().min(next.len());
+/// How many leading words of `next_head` repeat the trailing words of `kept_tail`,
+/// bounded to the overlap region and requiring each paired word to describe the
+/// same audio interval within [`REPEAT_TIME_TOLERANCE_S`].
+fn leading_repeat(kept_tail: &[Word], next_head: &[Word]) -> usize {
+    let limit = kept_tail.len().min(next_head.len());
     for count in (1..=limit).rev() {
-        let matches = kept[kept.len() - count..]
+        let matches = kept_tail[kept_tail.len() - count..]
             .iter()
-            .zip(next[..count].iter())
+            .zip(next_head[..count].iter())
             .all(|(left, right)| {
-                let left = normalize(&left.text);
-                !left.is_empty() && left == normalize(&right.text)
+                let left_norm = normalize(&left.text);
+                let time_compatible = left.start_s <= right.end_s + REPEAT_TIME_TOLERANCE_S
+                    && right.start_s <= left.end_s + REPEAT_TIME_TOLERANCE_S;
+                !left_norm.is_empty() && left_norm == normalize(&right.text) && time_compatible
             });
         if matches {
             return count;
@@ -685,7 +827,8 @@ mod tests {
             ("send", 4.8, 5.1),
         ]);
         let (merged, outcome) = merge_words(&prev, &next, 3.5);
-        assert_eq!(outcome, SeamOutcome::Disagreed);
+        assert_eq!(outcome, SeamOutcome::Repeated { words: 1 });
+        assert!(!outcome.needs_full_redecode());
         // The earlier window's copy is kept and the later window's repeat of it
         // is skipped, so the word appears exactly once and the rest of `next`
         // follows untouched.
@@ -769,7 +912,8 @@ mod tests {
             ("quickly", 2.0, 2.5),
         ]);
         let (merged, outcome) = merge_words(&prev, &next, 1.6);
-        assert_eq!(outcome, SeamOutcome::Disagreed);
+        assert_eq!(outcome, SeamOutcome::Repeated { words: 2 });
+        assert!(!outcome.needs_full_redecode());
         assert_eq!(texts(&merged), ["open", "the", "door", "quickly"]);
     }
 
@@ -1012,5 +1156,158 @@ mod tests {
         }
         .validate()
         .is_ok());
+    }
+
+    #[test]
+    fn h1_shared_phrase_does_not_erase_unmatched_trailing_word() {
+        // "we can not" + "we can go" must NOT silently splice away "not" as Agreed.
+        let prev = words(&[("we", 4.5, 4.7), ("can", 4.8, 5.0), ("not", 5.1, 5.3)]);
+        let next = words(&[("we", 4.55, 4.75), ("can", 4.85, 5.05), ("go", 5.5, 5.8)]);
+        let (merged, outcome) = merge_words(&prev, &next, 4.5);
+        assert_eq!(outcome, SeamOutcome::Disagreed);
+        assert!(outcome.needs_full_redecode());
+        assert!(texts(&merged).contains(&"not"));
+    }
+
+    #[test]
+    fn h2_leading_repeat_never_deletes_phrase_outside_overlap() {
+        // "go now" at 3.68..4.0 s is outside the overlap with "go now" at 6.0..6.4 s.
+        let prev = words(&[("go", 3.68, 3.90), ("now", 3.95, 4.20)]);
+        let next = words(&[
+            ("go", 6.00, 6.20),
+            ("now", 6.25, 6.45),
+            ("please", 6.50, 6.80),
+        ]);
+        let (merged, outcome) = merge_words(&prev, &next, 4.5);
+        assert_eq!(outcome, SeamOutcome::EmptyOverlap);
+        assert_eq!(texts(&merged), ["go", "now", "go", "now", "please"]);
+
+        // Even when another word enters the overlap window, a distant earlier
+        // "go now" cannot match a much later "go now".
+        let prev2 = words(&[
+            ("alpha", 3.4, 3.6),
+            ("go", 3.68, 3.90),
+            ("now", 4.55, 4.75),
+        ]);
+        let next2 = words(&[
+            ("go", 4.70, 4.90),
+            ("now", 6.35, 6.55),
+            ("please", 6.60, 6.90),
+        ]);
+        let (merged2, _) = merge_words(&prev2, &next2, 4.5);
+        assert_eq!(texts(&merged2), ["alpha", "go", "now", "go", "now", "please"]);
+    }
+
+    #[test]
+    fn h3_distinct_numbers_and_units_do_not_compare_equal() {
+        assert_ne!(normalize("1.5"), normalize("15"));
+        assert_ne!(normalize("10%"), normalize("10"));
+        assert_ne!(normalize("$5"), normalize("5"));
+        assert_ne!(normalize("-5"), normalize("5"));
+        assert_ne!(normalize("1/5"), normalize("15"));
+        // Sentence-edge punctuation still strips cleanly.
+        assert_eq!(normalize("1.5."), normalize("1.5"));
+        assert_eq!(normalize("10%,"), normalize("10%"));
+
+        // "five 10" + "10% off" must not collapse "10%" into "10".
+        let prev = words(&[("five", 4.5, 4.7), ("10", 4.8, 5.0)]);
+        let next = words(&[("10%", 4.85, 5.05), ("off", 5.2, 5.5)]);
+        let (merged, outcome) = merge_words(&prev, &next, 4.5);
+        assert_eq!(outcome, SeamOutcome::Disagreed);
+        assert!(texts(&merged).contains(&"10%"));
+    }
+
+    #[test]
+    fn h4_forced_cut_adopts_continuation_punctuation_instead_of_mid_sentence_period() {
+        let prev = words(&[
+            ("they", 4.5, 4.7),
+            ("were", 4.8, 5.0),
+            ("invited.", 5.1, 5.5),
+        ]);
+        let next = words(&[
+            ("were", 4.82, 5.02),
+            ("invited", 5.12, 5.52),
+            ("the", 5.6, 5.8),
+            ("English", 5.9, 6.3),
+        ]);
+        let (merged, outcome) = merge_words(&prev, &next, 4.5);
+        assert_eq!(outcome, SeamOutcome::Agreed { words: 2 });
+        assert_eq!(words_to_text(&merged), "they were invited the English");
+    }
+
+    #[test]
+    fn h5_disputed_seam_flags_full_redecode() {
+        let prev = words(&[("Then", 4.5, 4.7), ("at", 4.8, 5.0), ("right", 5.1, 5.4)]);
+        let next = words(&[("Then", 4.52, 4.72), ("it", 4.82, 5.02), ("writes", 5.12, 5.42)]);
+        let (_, outcome) = merge_words(&prev, &next, 4.5);
+        assert_eq!(outcome, SeamOutcome::Disagreed);
+        assert!(outcome.needs_full_redecode());
+    }
+
+    #[test]
+    fn h6_markerless_leading_punctuation_attaches_to_previous_word() {
+        let prev = words_from_tokens(
+            &[TokenSpan {
+                text: " done".to_string(),
+                start_s: 0.5,
+                end_s: 0.9,
+            }],
+            0.0,
+        );
+        let next = words_from_tokens(
+            &[
+                TokenSpan {
+                    text: ".".to_string(),
+                    start_s: 0.1,
+                    end_s: 0.18,
+                },
+                TokenSpan {
+                    text: " Next".to_string(),
+                    start_s: 0.4,
+                    end_s: 0.8,
+                },
+            ],
+            1.5,
+        );
+        let (merged, outcome) = merge_words(&prev, &next, 1.5);
+        assert_eq!(outcome, SeamOutcome::EmptyOverlap);
+        assert_eq!(words_to_text(&merged), "done. Next");
+
+        // Identical punctuation at the seam coalesces instead of producing "done..".
+        let prev_punct = words(&[("done.", 0.5, 0.9)]);
+        let (merged2, _) = merge_words(&prev_punct, &next, 1.5);
+        assert_eq!(words_to_text(&merged2), "done. Next");
+
+        // A real standalone word-start marker before punctuation stays separate.
+        let marked_next = words_from_tokens(
+            &[
+                TokenSpan {
+                    text: " ".to_string(),
+                    start_s: 0.05,
+                    end_s: 0.1,
+                },
+                TokenSpan {
+                    text: ".".to_string(),
+                    start_s: 0.1,
+                    end_s: 0.18,
+                },
+                TokenSpan {
+                    text: " Next".to_string(),
+                    start_s: 0.4,
+                    end_s: 0.8,
+                },
+            ],
+            1.5,
+        );
+        assert!(!marked_next[0].attached_to_previous);
+    }
+
+    #[test]
+    fn j1_one_frame_boundary_offset_deduplicates_seam_word() {
+        let prev = words(&[("ready", 3.5, 3.8), ("go", 3.84, 4.00)]);
+        let next = words(&[("go", 4.00, 4.16), ("now", 4.24, 4.50)]);
+        let (merged, outcome) = merge_words(&prev, &next, 3.5);
+        assert_eq!(outcome, SeamOutcome::Repeated { words: 1 });
+        assert_eq!(words_to_text(&merged), "ready go now");
     }
 }

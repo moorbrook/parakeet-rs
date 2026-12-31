@@ -84,9 +84,10 @@ struct VadSet {
     /// The policy-configured detector is the only authority allowed to end a
     /// recording. Fast and Long-form modes share the same commit path.
     confirming: Vad,
-    /// A second low-latency detector may start provisional ASR, but can never
-    /// commit a recording by itself.
-    candidate: Vad,
+    /// Optional low-latency detector that starts provisional ASR, but can never
+    /// commit a recording by itself. Failure to load or infer degrades cleanly
+    /// to serial mode using `confirming` alone instead of aborting dictation.
+    candidate: Option<Vad>,
 }
 
 struct VadRun {
@@ -203,13 +204,20 @@ pub fn start_with_strategy_on_device(
     let vad = if matches!(mode, Mode::VadAutoStop) {
         // Silero is a small RNN; two single-threaded states cost far less than
         // the ASR pass they allow us to hide behind endpoint confirmation.
+        let confirming = Vad::load_confirming(vad_model, confirmation_ms)
+            .context("loading confirming Silero VAD")?;
+        let candidate = match Vad::load_candidate(vad_model) {
+            Ok(vad) => Some(vad),
+            Err(error) => {
+                log::warn!(
+                    "candidate Silero VAD failed to load; continuing in serial mode: {error:#}"
+                );
+                None
+            }
+        };
         Some(VadSet {
-            confirming: Vad::load_confirming(vad_model, confirmation_ms)
-                .context("loading confirming Silero VAD")?,
-            // Also run the early detector in serial benchmark mode so old and
-            // new measurements share the exact same acoustic-end anchor. Only
-            // the speculative production path acts on its candidate early.
-            candidate: Vad::load_candidate(vad_model).context("loading candidate Silero VAD")?,
+            confirming,
+            candidate,
         })
     } else {
         None
@@ -295,6 +303,7 @@ pub fn decode_hold_windowed(
     let mut merged: Vec<Word> = Vec::new();
 
     let frames = samples.len() / WINDOW_SAMPLES as usize;
+    let mut unresolved = false;
     for index in 0..frames {
         let frame =
             &samples[index * WINDOW_SAMPLES as usize..(index + 1) * WINDOW_SAMPLES as usize];
@@ -308,13 +317,25 @@ pub fn decode_hold_windowed(
             continue;
         }
         let words = asr.recognize_window(&samples[from..to], SAMPLE_RATE, cut.start_seconds())?;
-        merged = merge_words(&merged, &words, cut.start_seconds()).0;
+        let (next_merged, seam) = merge_words(&merged, &words, cut.start_seconds());
+        merged = next_merged;
+        if seam.needs_full_redecode() {
+            unresolved = true;
+        }
     }
 
     let tail_start = (planner.open_window_start() as usize).min(samples.len());
     let tail_start_s = tail_start as f32 / SAMPLE_RATE as f32;
     let tail = asr.recognize_window(&samples[tail_start..], SAMPLE_RATE, tail_start_s)?;
-    merged = merge_words(&merged, &tail, tail_start_s).0;
+    let (next_merged, seam) = merge_words(&merged, &tail, tail_start_s);
+    merged = next_merged;
+    if seam.needs_full_redecode() {
+        unresolved = true;
+    }
+    if unresolved {
+        log::info!("hold windowed decode hit an unresolved seam; falling back to single-pass ASR");
+        return asr.recognize(samples, SAMPLE_RATE);
+    }
     Ok(words_to_text(&merged))
 }
 
@@ -425,21 +446,54 @@ fn run_vad(run: VadRun) -> Outcome {
             window.clear();
             window.extend(window_buf.drain(..WINDOW_SAMPLES as usize));
             if let Err(error) = vad.confirming.accept_waveform(&window) {
-                return Outcome::Error(error.context("Core ML VAD inference failed"));
+                return Outcome::Error(error.context("confirming Core ML VAD inference failed"));
             }
             processed_vad_samples = processed_vad_samples.saturating_add(u64::from(WINDOW_SAMPLES));
 
             let detected_now = vad.confirming.detected();
-            if let Err(error) = vad.candidate.accept_waveform(&window) {
-                return Outcome::Error(error.context("Core ML VAD inference failed"));
+            let confirming_positive = vad.confirming.last_frame_positive();
+            let mut candidate_detected = None;
+            let mut candidate_positive = false;
+            if let Some(candidate) = vad.candidate.as_mut() {
+                match candidate.accept_waveform(&window) {
+                    Ok(()) => {
+                        candidate_detected = Some(candidate.detected());
+                        candidate_positive = candidate.last_frame_positive();
+                    }
+                    Err(error) => {
+                        log::warn!(
+                            "candidate Core ML VAD inference failed; degrading to serial mode: {error:#}"
+                        );
+                        vad.candidate = None;
+                        early_transcript = None;
+                        candidate_speech_end = None;
+                    }
+                }
             }
-            let candidate_detected = vad.candidate.detected();
             if detected_now && !saw_speech {
                 saw_speech = true;
                 speech_started_at = Some(Instant::now());
             }
 
-            if endpoint_strategy == EndpointStrategy::Serial && !detected_now && saw_speech {
+            // Invalidate any provisional speculative transcript immediately on
+            // the first positive speech frame after the snapshot, even if a
+            // single frame isn't enough to re-arm the candidate detector.
+            if early_transcript.is_some() && (confirming_positive || candidate_positive) {
+                early_transcript = None;
+                candidate_speech_end = None;
+                log::debug!(
+                    "positive VAD frame at {:.3}s; invalidated speculative transcript",
+                    processed_vad_samples as f32 / SAMPLE_RATE as f32
+                );
+            }
+
+            let effective_strategy = if vad.candidate.is_some() {
+                endpoint_strategy
+            } else {
+                EndpointStrategy::Serial
+            };
+
+            if effective_strategy == EndpointStrategy::Serial && !detected_now && saw_speech {
                 let speech_end_sample = candidate_speech_end.unwrap_or_else(|| {
                     let confirmed_silence_samples =
                         u64::from(confirmation_windows(confirmation_ms))
@@ -451,47 +505,56 @@ fn run_vad(run: VadRun) -> Outcome {
                 return finish_at_vad_endpoint(capture, timer, None);
             }
 
-            let endpoint_event = endpoint.observe(candidate_detected);
-            match endpoint_event {
-                EndpointEvent::Candidate { speech_end_sample } => {
-                    candidate_speech_end = Some(speech_end_sample);
-                    log::debug!(
-                        "endpoint candidate at {:.3}s",
-                        speech_end_sample as f32 / SAMPLE_RATE as f32
-                    );
-                    if endpoint_strategy == EndpointStrategy::Speculative {
-                        timer.mark_asr_start();
-                        early_transcript = match asr.recognize(&mono_audio, SAMPLE_RATE) {
-                            Ok(text) if !text.trim().is_empty() => Some(text),
-                            Ok(_) => None,
-                            Err(error) => {
-                                log::warn!(
-                                    "speculative ASR failed; final decode will retry: {error:#}"
-                                );
-                                None
-                            }
-                        };
-                        timer.mark_asr_done();
+            if let Some(cand_det) = candidate_detected {
+                let endpoint_event = endpoint.observe(cand_det);
+                match endpoint_event {
+                    EndpointEvent::Candidate { speech_end_sample } => {
+                        candidate_speech_end = Some(speech_end_sample);
+                        log::debug!(
+                            "endpoint candidate at {:.3}s",
+                            speech_end_sample as f32 / SAMPLE_RATE as f32
+                        );
+                        if effective_strategy == EndpointStrategy::Speculative {
+                            timer.mark_asr_start();
+                            early_transcript = match asr.recognize(&mono_audio, SAMPLE_RATE) {
+                                Ok(text) if !text.trim().is_empty() => Some(text),
+                                Ok(_) => None,
+                                Err(error) => {
+                                    log::warn!(
+                                        "speculative ASR failed; final decode will retry: {error:#}"
+                                    );
+                                    None
+                                }
+                            };
+                            timer.mark_asr_done();
+                        }
                     }
-                }
-                EndpointEvent::SpeechResumed => {
-                    log::debug!(
-                        "speech resumed at {:.3}s; invalidating endpoint candidate",
-                        processed_vad_samples as f32 / SAMPLE_RATE as f32
-                    );
-                    candidate_speech_end = None;
-                    if early_transcript.take().is_some() {
-                        log::debug!("speech resumed; discarded speculative transcript");
+                    EndpointEvent::SpeechResumed => {
+                        log::debug!(
+                            "speech resumed at {:.3}s; invalidating endpoint candidate",
+                            processed_vad_samples as f32 / SAMPLE_RATE as f32
+                        );
+                        candidate_speech_end = None;
+                        if early_transcript.take().is_some() {
+                            log::debug!("speech resumed; discarded speculative transcript");
+                        }
                     }
+                    // Local confirmation prevents repeated candidates while the
+                    // early detector remains silent. The policy-configured
+                    // confirming detector below still owns the actual stop.
+                    EndpointEvent::Confirmed { .. } => {}
+                    EndpointEvent::None => {}
                 }
-                // Local confirmation prevents repeated candidates while the
-                // early detector remains silent. The policy-configured
-                // confirming detector below still owns the actual stop.
-                EndpointEvent::Confirmed { .. } => {}
-                EndpointEvent::None => {}
             }
 
-            if endpoint_strategy == EndpointStrategy::Speculative && !detected_now && saw_speech {
+            if effective_strategy == EndpointStrategy::Speculative && !detected_now && saw_speech {
+                // If the candidate detector still believes speech is active,
+                // discard the speculative snapshot and run full post-capture ASR.
+                let committed_early = if candidate_detected == Some(true) {
+                    None
+                } else {
+                    early_transcript
+                };
                 let speech_end_sample = candidate_speech_end.unwrap_or_else(|| {
                     let confirmed_silence_samples =
                         u64::from(confirmation_windows(confirmation_ms))
@@ -500,7 +563,7 @@ fn run_vad(run: VadRun) -> Outcome {
                 });
                 timer
                     .mark_speech_end_at_audio_offset(speech_end_sample as f32 / SAMPLE_RATE as f32);
-                return finish_at_vad_endpoint(capture, timer, early_transcript);
+                return finish_at_vad_endpoint(capture, timer, committed_early);
             }
 
             if let Some(t) = speech_started_at {
@@ -693,6 +756,21 @@ fn run_manual(
             }
         };
         while let Some(samples) = chunk {
+            // Check termination signals between drained chunks so Hold release
+            // stops capture promptly without ingesting extra post-release audio.
+            match signal_rx.try_recv() {
+                Ok(Signal::Cancel) => {
+                    if let Some(windowing) = windowing {
+                        let _ = windowing.decoder.finish();
+                    }
+                    return finish(capture, Outcome::Cancelled);
+                }
+                Ok(Signal::Finalize) => {
+                    timer.mark_vad_endpoint();
+                    return finish_manual(capture, timer, windowing);
+                }
+                Err(_) => {}
+            }
             let mut vad_failure = None;
             if let Some(state) = &mut windowing {
                 window_buf.extend_from_slice(&samples);
@@ -829,9 +907,21 @@ fn finish_manual(
     let summary = decoder.finish();
     timer.mark_asr_done();
 
+    let unresolved = summary
+        .seams
+        .iter()
+        .any(|seam| seam.needs_full_redecode());
     let early_transcript = match summary.error {
         Some(error) => {
             log::warn!("hold window decode failed ({error}); decoding the recording in one pass");
+            None
+        }
+        None if unresolved => {
+            log::info!(
+                "hold windows={} seams={:?} had unresolved seam; decoding the recording in one pass",
+                summary.windows,
+                summary.seams
+            );
             None
         }
         None => {
