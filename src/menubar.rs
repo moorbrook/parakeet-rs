@@ -46,14 +46,6 @@ define_class!(
             crate::objc_util::selector_guard("toggleDictation:", || {
                 if let Some(app) = AppHandle::get() {
                     let state = app.fsm.state();
-                    // `effective_trigger_mode` applies the Caps Lock
-                    // override — stored Tap becomes runtime Hold for
-                    // a Caps Lock binding. Using raw `trigger_mode`
-                    // here would make the menu Stop a no-op for that
-                    // combination (press routes through Hold semantics
-                    // but Stop tried Tap-cancel).
-                    let mode =
-                        crate::app::effective_trigger_mode(&app.settings.load());
                     match state {
                         // Click while idle: start a session. Press
                         // handler decides Tap vs Hold internally.
@@ -62,13 +54,10 @@ define_class!(
                                 app.on_hotkey_press();
                             }
                         }
-                        // Click while listening: stop. In Tap mode a
-                        // second press cancels; in Hold mode the
-                        // release edge finalizes.
-                        DictationState::Listening => match mode {
-                            TriggerMode::Tap | TriggerMode::TapFast => app.on_hotkey_press(),
-                            TriggerMode::Hold => app.on_hotkey_release(),
-                        },
+                        // Click while listening: finalize and transcribe
+                        // any captured speech in every mode (Tap, Tap Fast,
+                        // Hold, Caps Lock) instead of discarding Tap speech.
+                        DictationState::Listening => app.on_menu_stop(),
                         // Click while post-processing: ignore. A new
                         // session has to wait for the in-flight one
                         // to finish (matches the hotkey gate in
@@ -81,6 +70,15 @@ define_class!(
                             );
                         }
                     }
+                }
+            });
+        }
+
+        #[unsafe(method(retryCopy:))]
+        fn retry_copy(&self, _sender: *mut NSObject) {
+            crate::objc_util::selector_guard("retryCopy:", || {
+                if let Some(app) = AppHandle::get() {
+                    app.retry_copy_pending_transcript();
                 }
             });
         }
@@ -126,6 +124,13 @@ impl MenuController {
 struct MenuBar {
     status_item: Retained<NSStatusItem>,
     status_header: Retained<NSMenuItem>,
+    /// Persistent outcome/warning line (clipboard rescue, secure input,
+    /// empty transcript, rewrite fallback) that survives `Idle` refreshes
+    /// until the next dictation starts or it is explicitly cleared.
+    notice_item: Retained<NSMenuItem>,
+    /// Shown only when a clipboard rescue write also failed so the user can
+    /// retry copying the unsent transcript kept in memory.
+    retry_copy_item: Retained<NSMenuItem>,
     toggle_item: Retained<NSMenuItem>,
     mode_item: Retained<NSMenuItem>,
     _controller: Retained<MenuController>,
@@ -173,6 +178,16 @@ pub fn install(mtm: MainThreadMarker) -> Result<(), anyhow::Error> {
     let menu = NSMenu::new(mtm);
 
     let status_header = make_menu_item(mtm, "Model: loading…", None, None, false);
+    let notice_item = make_menu_item(mtm, "", None, None, false);
+    notice_item.setHidden(true);
+    let retry_copy_item = make_menu_item(
+        mtm,
+        "Retry Copy Last Transcript",
+        Some(&controller),
+        Some(sel!(retryCopy:)),
+        true,
+    );
+    retry_copy_item.setHidden(true);
     let mode_item = make_menu_item(mtm, "Mode: Tap (VAD)", None, None, false);
     let separator_1 = NSMenuItem::separatorItem(mtm);
     let toggle_item = make_menu_item(
@@ -207,6 +222,8 @@ pub fn install(mtm: MainThreadMarker) -> Result<(), anyhow::Error> {
     );
 
     menu.addItem(&status_header);
+    menu.addItem(&notice_item);
+    menu.addItem(&retry_copy_item);
     menu.addItem(&mode_item);
     menu.addItem(&separator_1);
     menu.addItem(&toggle_item);
@@ -225,6 +242,8 @@ pub fn install(mtm: MainThreadMarker) -> Result<(), anyhow::Error> {
         *slot.borrow_mut() = Some(MenuBar {
             status_item,
             status_header,
+            notice_item,
+            retry_copy_item,
             toggle_item,
             mode_item,
             _controller: controller,
@@ -265,9 +284,27 @@ fn make_menu_item(
 
 /// Refresh icon + labels for the given app state. Safe to call from any
 /// thread; the actual AppKit work happens on the main queue.
-pub fn refresh(state: DictationState, asr_ready: bool, shortcut: &str, trigger_mode: TriggerMode) {
+pub fn refresh(
+    state: DictationState,
+    asr_ready: bool,
+    shortcut: &str,
+    trigger_mode: TriggerMode,
+    is_capslock: bool,
+) {
     let shortcut = shortcut.to_string();
-    on_main(move |mtm| refresh_on_main(mtm, state, asr_ready, &shortcut, trigger_mode));
+    on_main(move |mtm| refresh_on_main(mtm, state, asr_ready, &shortcut, trigger_mode, is_capslock));
+}
+
+fn mode_labels(trigger_mode: TriggerMode, is_capslock: bool) -> (&'static str, &'static str) {
+    if is_capslock {
+        ("Start", "Mode: Caps Lock (tap to start, tap to finish)")
+    } else {
+        match trigger_mode {
+            TriggerMode::Tap => ("Start", "Mode: Tap (pause-friendly auto-stop)"),
+            TriggerMode::TapFast => ("Start", "Mode: Tap Fast (90 ms auto-stop)"),
+            TriggerMode::Hold => ("Hold", "Mode: Hold (release to paste)"),
+        }
+    }
 }
 
 fn refresh_on_main(
@@ -276,6 +313,7 @@ fn refresh_on_main(
     asr_ready: bool,
     shortcut: &str,
     trigger_mode: TriggerMode,
+    is_capslock: bool,
 ) {
     MENU_BAR.with(|slot| {
         let mut slot = slot.borrow_mut();
@@ -283,15 +321,7 @@ fn refresh_on_main(
             return;
         };
 
-        let mode_verb = match trigger_mode {
-            TriggerMode::Tap | TriggerMode::TapFast => "Start",
-            TriggerMode::Hold => "Hold",
-        };
-        let mode_label = match trigger_mode {
-            TriggerMode::Tap => "Mode: Tap (pause-friendly auto-stop)".to_string(),
-            TriggerMode::TapFast => "Mode: Tap Fast (90 ms auto-stop)".to_string(),
-            TriggerMode::Hold => "Mode: Hold (release to paste)".to_string(),
-        };
+        let (mode_verb, mode_label) = mode_labels(trigger_mode, is_capslock);
         let (symbol, header_label, toggle_label, toggle_enabled) = match state {
             DictationState::ModelLoading => (
                 "arrow.down.circle",
@@ -336,12 +366,13 @@ fn refresh_on_main(
         }
         bar.status_header
             .setTitle(&NSString::from_str(&header_label));
-        bar.mode_item.setTitle(&NSString::from_str(&mode_label));
+        bar.mode_item.setTitle(&NSString::from_str(mode_label));
         bar.toggle_item.setTitle(&NSString::from_str(&toggle_label));
         bar.toggle_item.setEnabled(toggle_enabled);
     });
 }
 
+/// Update the transient status header (e.g. model download/warm-up progress).
 pub fn set_status_text(text: &str) {
     let text = text.to_string();
     on_main(move |_mtm| {
@@ -351,4 +382,66 @@ pub fn set_status_text(text: &str) {
             }
         });
     });
+}
+
+/// Show a persistent notice line below the status header that survives
+/// returning to `Idle` (delivery failure, clipboard rescue, secure input,
+/// empty recognition, rewrite fallback, or reload warning). Pass an empty
+/// string (or call [`clear_notice`]) to hide it.
+pub fn set_notice(text: &str) {
+    let text = text.to_string();
+    on_main(move |_mtm| {
+        MENU_BAR.with(|slot| {
+            if let Some(bar) = slot.borrow_mut().as_mut() {
+                bar.notice_item.setTitle(&NSString::from_str(&text));
+                bar.notice_item.setHidden(text.is_empty());
+            }
+        });
+    });
+}
+
+/// Hide the persistent notice and any retry-copy action.
+pub fn clear_notice() {
+    on_main(move |_mtm| {
+        MENU_BAR.with(|slot| {
+            if let Some(bar) = slot.borrow_mut().as_mut() {
+                bar.notice_item.setTitle(&NSString::from_str(""));
+                bar.notice_item.setHidden(true);
+                bar.retry_copy_item.setHidden(true);
+            }
+        });
+    });
+}
+
+/// Show or hide the "Retry Copy Last Transcript" item after a clipboard
+/// rescue failure.
+pub fn set_retry_copy_available(available: bool) {
+    on_main(move |_mtm| {
+        MENU_BAR.with(|slot| {
+            if let Some(bar) = slot.borrow_mut().as_mut() {
+                bar.retry_copy_item.setHidden(!available);
+            }
+        });
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn capslock_mode_label_reflects_tap_to_start_and_finish() {
+        let (verb, label) = mode_labels(TriggerMode::Hold, true);
+        assert_eq!(verb, "Start");
+        assert!(label.contains("Caps Lock"));
+        assert!(label.contains("tap to start"));
+        assert!(label.contains("tap to finish"));
+    }
+
+    #[test]
+    fn non_capslock_mode_labels_match_trigger_mode() {
+        assert_eq!(mode_labels(TriggerMode::Hold, false).0, "Hold");
+        assert_eq!(mode_labels(TriggerMode::Tap, false).0, "Start");
+        assert_eq!(mode_labels(TriggerMode::TapFast, false).0, "Start");
+    }
 }

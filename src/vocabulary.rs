@@ -11,11 +11,11 @@ use anyhow::{Context, Result};
 /// trimming). A `#` mid-line is a literal character — some real terms
 /// contain one, and there is no escaping syntax worth inventing here.
 pub fn parse_terms(raw: &str) -> Vec<&str> {
-    // Strip a UTF-8 BOM. Several editors write one, and it would
-    // otherwise glue itself to the first line — turning the template's
-    // opening `#` comment into an active term the user never wrote.
+    // Strip a UTF-8 BOM and split on LF, CR, CRLF, and Unicode line/paragraph
+    // separators (U+2028 / U+2029) so pasted entries from any macOS editor
+    // never glue together on a bare CR or Unicode line break.
     raw.trim_start_matches('\u{feff}')
-        .lines()
+        .split(['\r', '\n', '\u{2028}', '\u{2029}'])
         .map(|l| l.trim().trim_start_matches('\u{feff}'))
         .filter(|l| !l.is_empty() && !l.starts_with('#'))
         .collect()
@@ -137,6 +137,12 @@ mod tests {
         std::fs::write(&vocab, "Kubernetes\n").unwrap();
         ensure_template(&vocab).unwrap();
         assert_eq!(std::fs::read_to_string(&vocab).unwrap(), "Kubernetes\n");
+    }
+
+    #[test]
+    fn bare_cr_and_unicode_line_separators_split_terms() {
+        let raw = "# comment\rAlpha\r\nBeta\u{2028}Gamma\u{2029}Delta";
+        assert_eq!(parse_terms(raw), vec!["Alpha", "Beta", "Gamma", "Delta"]);
     }
 
     #[test]

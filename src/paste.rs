@@ -1,43 +1,58 @@
 //! Deliver a transcript to the focused window. Production hands the
-//! text to [`crate::ax_paste::insert_text`], which posts a synthetic
-//! Unicode keystroke via `CGEventKeyboardSetUnicodeString` at the
-//! `AnnotatedSession` event-tap layer. See `ax_paste.rs` for the why,
-//! and [ADR-0019](../docs/ADR.md#0019--paste-delivery-synthetic-unicode-keystroke)
-//! for the path-not-taken history (clipboard+⌘V → races, AX-first →
-//! Ghostty silently swallowed the write).
+//! text to [`crate::ax_paste::insert_text_with_target`], which posts synthetic
+//! Unicode keystrokes via `CGEventKeyboardSetUnicodeString` at the
+//! `AnnotatedSession` event-tap layer.
 //!
 //! `deliver` routes through the [`TextSink`] seam. Production wires
 //! [`AxKeystrokeSink`] in; tests wire in a recording sink that captures
 //! the exact insert calls without needing Accessibility entitlements or
 //! a focused window.
 
-use anyhow::Result;
+use crate::ax_paste::{DeliveryError, FocusTarget};
 
 /// Seam between the paste path and the OS-level text injection.
 /// Production wires [`AxKeystrokeSink`]; tests wire a recording sink.
 pub trait TextSink: Send {
-    fn insert(&mut self, text: &str) -> Result<()>;
+    fn insert(
+        &mut self,
+        text: &str,
+        expected_target: Option<&FocusTarget>,
+    ) -> std::result::Result<(), DeliveryError>;
 }
 
-/// Production sink: posts a synthetic Unicode keystroke through
-/// `CGEventPost` at the `AnnotatedSession` layer. See `ax_paste.rs`.
+/// Production sink: posts synthetic Unicode keystrokes through `CGEventPost`
+/// at the `AnnotatedSession` layer. See `ax_paste.rs`.
 pub struct AxKeystrokeSink;
 
 impl TextSink for AxKeystrokeSink {
-    fn insert(&mut self, text: &str) -> Result<()> {
-        crate::ax_paste::insert_text(text)
+    fn insert(
+        &mut self,
+        text: &str,
+        expected_target: Option<&FocusTarget>,
+    ) -> std::result::Result<(), DeliveryError> {
+        crate::ax_paste::insert_text_with_target(text, expected_target)
     }
 }
 
-pub fn deliver(text: &str) -> Result<()> {
-    deliver_via(text, &mut AxKeystrokeSink)
+/// Production delivery with focus/secure-input/terminal guards, returning a
+/// typed [`DeliveryError`] so the app decides between clipboard rescue and
+/// withholding.
+pub fn deliver_to_target(
+    text: &str,
+    expected_target: Option<&FocusTarget>,
+) -> std::result::Result<(), DeliveryError> {
+    deliver_via(text, expected_target, &mut AxKeystrokeSink)
 }
 
-fn deliver_via<S: TextSink + ?Sized>(text: &str, sink: &mut S) -> Result<()> {
+fn deliver_via<S: TextSink + ?Sized>(
+    text: &str,
+    expected_target: Option<&FocusTarget>,
+    sink: &mut S,
+) -> std::result::Result<(), DeliveryError> {
     if text.is_empty() {
         return Ok(());
     }
-    sink.insert(text)
+    sink.insert(text, expected_target)
 }
 
 #[cfg(test)]
@@ -47,29 +62,35 @@ mod tests {
     /// Test sink that records every `insert` call.
     #[derive(Default)]
     struct RecordingSink {
-        calls: Vec<String>,
+        calls: Vec<(String, Option<FocusTarget>)>,
     }
 
     impl TextSink for RecordingSink {
-        fn insert(&mut self, text: &str) -> Result<()> {
-            self.calls.push(text.to_string());
+        fn insert(
+            &mut self,
+            text: &str,
+            expected_target: Option<&FocusTarget>,
+        ) -> std::result::Result<(), DeliveryError> {
+            self.calls.push((text.to_string(), expected_target.cloned()));
             Ok(())
         }
     }
 
     #[test]
     fn deliver_routes_empty_text_through_without_calling_sink() {
-        // Empty input is a documented no-op success: an empty transcript
-        // pastes nothing.
         let mut sink = RecordingSink::default();
-        deliver_via("", &mut sink).unwrap();
+        deliver_via("", None, &mut sink).unwrap();
         assert!(sink.calls.is_empty());
     }
 
     #[test]
-    fn deliver_routes_text_through_the_sink_once() {
+    fn deliver_routes_text_and_target_through_the_sink_once() {
         let mut sink = RecordingSink::default();
-        deliver_via("hello world", &mut sink).unwrap();
-        assert_eq!(sink.calls, vec!["hello world"]);
+        let target = FocusTarget {
+            pid: 42,
+            bundle_id: Some("com.apple.Notes".into()),
+        };
+        deliver_via("hello world", Some(&target), &mut sink).unwrap();
+        assert_eq!(sink.calls, vec![("hello world".to_string(), Some(target))]);
     }
 }

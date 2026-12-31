@@ -19,9 +19,11 @@ use std::sync::Arc;
 use anyhow::Context;
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
-use objc2::{define_class, msg_send, MainThreadOnly};
-use objc2_app_kit::{NSApplication, NSApplicationDelegate};
-use objc2_foundation::{MainThreadMarker, NSNotification, NSObject, NSObjectProtocol};
+use objc2::{define_class, msg_send, sel, MainThreadOnly};
+use objc2_app_kit::{
+    NSApplication, NSApplicationDelegate, NSEventModifierFlags, NSMenu, NSMenuItem,
+};
+use objc2_foundation::{MainThreadMarker, NSNotification, NSObject, NSObjectProtocol, NSString};
 
 use crate::app::AppHandle;
 use crate::{hotkey, hud, menubar, permissions};
@@ -149,12 +151,111 @@ impl AppDelegate {
     }
 }
 
+/// Install a standard `NSApplication` main menu (App + Edit) so standard
+/// macOS text-editing shortcuts (`⌘Z`, `⇧⌘Z`, `⌘X`, `⌘C`, `⌘V`, `⌘A`) work
+/// inside `NSTextField`s in Settings.
+fn install_main_menu(mtm: MainThreadMarker) {
+    let main_menu = NSMenu::new(mtm);
+
+    // Application menu (required as item 0 on macOS).
+    let app_item = NSMenuItem::new(mtm);
+    let app_submenu = NSMenu::new(mtm);
+    let quit_item = make_standard_menu_item(
+        mtm,
+        "Quit Parakeet",
+        sel!(terminate:),
+        "q",
+        NSEventModifierFlags::Command,
+    );
+    app_submenu.addItem(&quit_item);
+    app_item.setSubmenu(Some(&app_submenu));
+    main_menu.addItem(&app_item);
+
+    // Edit menu: nil target sends actions through AppKit's responder chain to
+    // the active field editor in Settings.
+    let edit_item = NSMenuItem::new(mtm);
+    let edit_title = NSString::from_str("Edit");
+    // SAFETY: `NSMenu::initWithTitle:` is a designated initializer on the main thread.
+    let edit_submenu: Retained<NSMenu> =
+        unsafe { msg_send![NSMenu::alloc(mtm), initWithTitle: &*edit_title] };
+    edit_submenu.addItem(&make_standard_menu_item(
+        mtm,
+        "Undo",
+        sel!(undo:),
+        "z",
+        NSEventModifierFlags::Command,
+    ));
+    edit_submenu.addItem(&make_standard_menu_item(
+        mtm,
+        "Redo",
+        sel!(redo:),
+        "z",
+        NSEventModifierFlags::Command | NSEventModifierFlags::Shift,
+    ));
+    edit_submenu.addItem(&NSMenuItem::separatorItem(mtm));
+    edit_submenu.addItem(&make_standard_menu_item(
+        mtm,
+        "Cut",
+        sel!(cut:),
+        "x",
+        NSEventModifierFlags::Command,
+    ));
+    edit_submenu.addItem(&make_standard_menu_item(
+        mtm,
+        "Copy",
+        sel!(copy:),
+        "c",
+        NSEventModifierFlags::Command,
+    ));
+    edit_submenu.addItem(&make_standard_menu_item(
+        mtm,
+        "Paste",
+        sel!(paste:),
+        "v",
+        NSEventModifierFlags::Command,
+    ));
+    edit_submenu.addItem(&make_standard_menu_item(
+        mtm,
+        "Select All",
+        sel!(selectAll:),
+        "a",
+        NSEventModifierFlags::Command,
+    ));
+    edit_item.setSubmenu(Some(&edit_submenu));
+    main_menu.addItem(&edit_item);
+
+    NSApplication::sharedApplication(mtm).setMainMenu(Some(&main_menu));
+}
+
+fn make_standard_menu_item(
+    mtm: MainThreadMarker,
+    title: &str,
+    action: objc2::runtime::Sel,
+    key_equivalent: &str,
+    modifiers: NSEventModifierFlags,
+) -> Retained<NSMenuItem> {
+    let title_ns = NSString::from_str(title);
+    let key_ns = NSString::from_str(key_equivalent);
+    // SAFETY: designated initializer with valid NSStrings and standard AppKit responder selector.
+    let item = unsafe {
+        NSMenuItem::initWithTitle_action_keyEquivalent(
+            NSMenuItem::alloc(mtm),
+            &title_ns,
+            Some(action),
+            &key_ns,
+        )
+    };
+    item.setKeyEquivalentModifierMask(modifiers);
+    item
+}
+
 /// Body of `applicationDidFinishLaunching:` — pulled out so the
 /// selector body stays small and the error-handling path is testable.
 /// Order matches the previous inline-in-main.rs setup.
 fn install_runtime_state(mtm: MainThreadMarker) -> anyhow::Result<()> {
     let app = AppHandle::get().context("AppHandle not initialised before delegate fired")?;
 
+    install_main_menu(mtm);
     menubar::install(mtm).context("install menu bar")?;
     hud::install(mtm);
     // Debug hook: `PARAKEET_HUD_PREVIEW=1` shows the Listening HUD at
@@ -166,22 +267,37 @@ fn install_runtime_state(mtm: MainThreadMarker) -> anyhow::Result<()> {
     }
 
     // Hotkey: press/release edges call App::on_hotkey_press / on_hotkey_release.
-    // In Tap mode only press matters; in Hold mode release is the commit edge.
+    // If a corrupted or invalid hotkey was saved on disk, fall back to the
+    // default shortcut with a visible notice rather than aborting before model
+    // loading starts.
     let app_for_press = Arc::clone(&app);
     let app_for_release = Arc::clone(&app);
-    let hotkey_handle = hotkey::register(
-        &app.settings.load().hotkey,
-        Arc::new(move || {
-            if app_for_press.fsm.state() != crate::app::DictationState::Idle
-                || permissions::ensure_dictation_ready()
-            {
-                app_for_press.on_hotkey_press();
-            }
-        }),
-        Arc::new(move || app_for_release.on_hotkey_release()),
+    let on_press: hotkey::EventFn = Arc::new(move || {
+        if app_for_press.fsm.state() != crate::app::DictationState::Idle
+            || permissions::ensure_dictation_ready()
+        {
+            app_for_press.on_hotkey_press();
+        }
+    });
+    let on_release: hotkey::EventFn = Arc::new(move || app_for_release.on_hotkey_release());
+    let configured_hotkey = app.settings.load().hotkey;
+    let hotkey_handle = match hotkey::register(
+        &configured_hotkey,
+        Arc::clone(&on_press),
+        Arc::clone(&on_release),
         mtm,
-    )
-    .context("register global hotkey")?;
+    ) {
+        Ok(handle) => handle,
+        Err(err) => {
+            let fallback = crate::settings::Settings::default().hotkey;
+            log::warn!(
+                "saved hotkey {configured_hotkey:?} is invalid ({err:#}); falling back to {fallback:?}"
+            );
+            menubar::set_notice("Saved hotkey invalid — using default shortcut");
+            hotkey::register(&fallback, on_press, on_release, mtm)
+                .context("register fallback global hotkey")?
+        }
+    };
     let input_monitoring_granted = hotkey_handle.input_monitoring_granted_at_registration();
     *app.hotkey.lock() = Some(hotkey_handle);
 
