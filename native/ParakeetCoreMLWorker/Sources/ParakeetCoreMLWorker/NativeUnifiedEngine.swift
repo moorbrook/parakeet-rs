@@ -706,10 +706,16 @@ final class NativeUnifiedEngine {
             return merged.flatMap { $0.word.tokens }
         }
 
-        // Bound both anchor search and cleanup strictly to the shared audio
-        // interval `[effOverlapStart, effOverlapEnd)` (+1 frame boundary slack).
+        // Bound left overlap to `[effOverlapStart - 1, effOverlapEnd)`, and
+        // allow right overlap up to `effOverlapEnd + maxMatchFrameDelta` so
+        // real-audio cut-crossing phrases whose RNNT emissions land 1–5 frames
+        // past the audio cut (e.g. `n1 +20` `for@186 the@186` vs `for@188 the@189`,
+        // `20s +39` `for@186` vs `for@189`) are reconciled as contiguous anchors
+        // while `filterUnsupportedShiftedMatches` still blocks isolated shifted
+        // repeats like `No,@185` vs `no@189`.
         let minLeftFrame = effOverlapStart - 1
-        let maxRightFrame = effOverlapEnd
+        let maxMatchFrameDelta = 5
+        let maxRightFrame = effOverlapEnd + maxMatchFrameDelta
 
         let overlapLeft: [IndexedWord] = leftWords.enumerated().compactMap { idx, word in
             guard word.lexicalEndFrame > minLeftFrame else { return nil }
@@ -723,11 +729,21 @@ final class NativeUnifiedEngine {
         // Base candidate match tolerance: <= 5 frames covers real-audio cold-start
         // RNNT emission lag (+3..+5 frames at window start) while rejecting
         // distant repeats (9+ frames apart) and backward re-orderings.
-        let maxMatchFrameDelta = 5
+        // Never anchor a punctuated left word onto a bare shifted right repeat
+        // (`No,@185` vs `no@189`) across a >= 2-frame gap.
         func wordsMatch(_ l: IndexedWord, _ r: IndexedWord) -> Bool {
             guard !l.word.isPunctOnly, !r.word.isPunctOnly else { return false }
             guard l.word.core == r.word.core else { return false }
-            return abs(l.word.lexicalStartFrame - r.word.lexicalStartFrame) <= maxMatchFrameDelta
+            let delta = abs(l.word.lexicalStartFrame - r.word.lexicalStartFrame)
+            guard delta <= maxMatchFrameDelta else { return false }
+            if delta >= 2
+                && hasTrailingSentencePunct(l.word.text)
+                && !hasTrailingSentencePunct(r.word.text)
+                && !l.word.text.hasSuffix(".")
+            {
+                return false
+            }
+            return true
         }
 
         let contiguous = findContiguousWordMatches(
@@ -851,13 +867,15 @@ final class NativeUnifiedEngine {
     }
 
     /// Drop at most ONE clipped or cut-crossing trailing word on `leftSpan`
-    /// right at `left`'s truncation cut (`lexicalEndFrame >= overlapEndFrame - 2`)
-    /// ONLY when `rightSpan.first` supplies explicit lexical evidence for the
-    /// same spoken word right across the cut (`<= 3` frames later):
+    /// right at `left`'s truncation cut (`lexicalEndFrame >= overlapEndFrame - 2`):
     /// - strict prefix containment (`dec` < `decision`, `1` < `10%`, `3` < `3.5`,
-    ///   `2/` < `2/6`, `supp` < `supper`, `Ple` < `Please`), OR
-    /// - exact same lexical core crossing `overlapEndFrame` (`for@186` == `for@189`).
-    /// Never removes an unrelated word based on cut proximity alone.
+    ///   `2/` < `2/6`, `supp` < `supper`, `Ple` < `Please`) ONLY when `rw` starts
+    ///   right at the cut (`rw.lexicalStartFrame <= overlapEndFrame` and
+    ///   `rw.lexicalStartFrame <= lw.lexicalEndFrame + 1`), so a distinct word
+    ///   like `do not@186` followed by `notice@190` is NEVER deleted; OR
+    /// - exact same bare lexical word crossing `overlapEndFrame` (`for@186` ==
+    ///   `for@189`), requiring neither side to carry trailing sentence
+    ///   punctuation so intentional repeats like `No,@185` + `no@189` survive.
     private static func trimClippedEdgeFragment(
         leftSpan: inout [StreamWord],
         rightSpan: inout [StreamWord],
@@ -865,15 +883,21 @@ final class NativeUnifiedEngine {
     ) {
         guard let lw = leftSpan.last, let rw = rightSpan.first else { return }
         let nearLeftCut = lw.lexicalEndFrame >= overlapEndFrame - 2
-        let adjacentAcrossCut = rw.lexicalStartFrame >= lw.lexicalStartFrame
-            && rw.lexicalStartFrame <= lw.lexicalEndFrame + 3
-        guard nearLeftCut && adjacentAcrossCut else { return }
+        guard nearLeftCut && rw.lexicalStartFrame >= lw.lexicalStartFrame else { return }
 
-        let sameWordAcrossCut = !lw.isPunctOnly
+        let clippedPrefixAtCut = rw.startFrame <= overlapEndFrame
+            && rw.lexicalStartFrame <= lw.lexicalEndFrame + 1
+            && isClippedPrefixFragment(lw, of: rw)
+
+        let sameBareWordAcrossCut = !lw.isPunctOnly
             && !rw.isPunctOnly
+            && !hasTrailingSentencePunct(lw.text)
+            && !hasTrailingSentencePunct(rw.text)
             && lw.core == rw.core
             && rw.lexicalStartFrame >= overlapEndFrame
-        if isClippedPrefixFragment(lw, of: rw) || sameWordAcrossCut {
+            && rw.lexicalStartFrame <= lw.lexicalEndFrame + 3
+
+        if clippedPrefixAtCut || sameBareWordAcrossCut {
             leftSpan.removeLast()
         }
     }
@@ -903,9 +927,10 @@ final class NativeUnifiedEngine {
     /// Drop cold-start cut-in hallucinations at the start of `rightPrefix`
     /// (`lexicalStartFrame <= overlapStartFrame + 8`) ONLY when `leftPrefix`
     /// actually decoded speech inside the overlap right ahead of it AND `rw`
-    /// either is lexically related to that left overlap word or directly
-    /// collides with `left`'s first anchored word (never deleting a disjoint
-    /// spoken word like `not@169` in an empty gap after `we@158`).
+    /// either is lexically related to that left overlap word (`CSV`->`V`,
+    /// `return`->`turn`, `repeat,`->`Pete,`) OR directly overlaps the exact
+    /// frame span of `firstLeftAnchor` (`So@169` on `do@169`), never deleting
+    /// an unrelated spoken word like `not@169` in an open gap before `go@177`.
     private static func trimRightCutInArtifacts(
         leftPrefix: [StreamWord],
         firstLeftAnchor: StreamWord,
@@ -915,11 +940,13 @@ final class NativeUnifiedEngine {
         guard !leftPrefix.isEmpty, !rightPrefix.isEmpty else { return }
         let cutInHorizon = overlapStartFrame + 8
         while let rw = rightPrefix.first, rw.lexicalStartFrame <= cutInHorizon {
+            let collidesWithAnchor =
+                rw.lexicalStartFrame >= firstLeftAnchor.lexicalStartFrame
+                && rw.lexicalStartFrame < firstLeftAnchor.lexicalEndFrame
             let backedByLeftOverlap = leftPrefix.contains { lw in
                 lw.lexicalEndFrame > overlapStartFrame
                     && rw.lexicalStartFrame <= lw.lexicalEndFrame + 5
-                    && (isLexicalCutInArtifact(left: lw, right: rw)
-                        || rw.lexicalStartFrame <= firstLeftAnchor.lexicalStartFrame)
+                    && (isLexicalCutInArtifact(left: lw, right: rw) || collidesWithAnchor)
             }
             if backedByLeftOverlap {
                 rightPrefix.removeFirst()
@@ -1070,20 +1097,32 @@ final class NativeUnifiedEngine {
         overlapStartFrame: Int,
         overlapEndFrame: Int
     ) -> [MergedWord] {
-        if leftSpan.isEmpty {
-            return rightSpan.map { MergedWord(word: $0, fromLeft: false, fromRight: true) }
+        // Exclude standalone punctuation-only groups (`isPunctOnly`) from
+        // lexical collision clustering so a spanning `▁@181 .@182` group can
+        // never bridge across into a neighboring spoken word (`go@182`) and
+        // defeat a spoken negation (`not@181`).
+        let leftLex = leftSpan.filter { !$0.isPunctOnly }
+        let rightLex = rightSpan.filter { !$0.isPunctOnly }
+
+        if leftLex.isEmpty && rightLex.isEmpty {
+            return leftSpan.isEmpty
+                ? rightSpan.map { MergedWord(word: $0, fromLeft: false, fromRight: true) }
+                : leftSpan.map { MergedWord(word: $0, fromLeft: true, fromRight: false) }
         }
-        if rightSpan.isEmpty {
-            return leftSpan.map { MergedWord(word: $0, fromLeft: true, fromRight: false) }
+        if leftLex.isEmpty {
+            return rightLex.map { MergedWord(word: $0, fromLeft: false, fromRight: true) }
+        }
+        if rightLex.isEmpty {
+            return leftLex.map { MergedWord(word: $0, fromLeft: true, fromRight: false) }
         }
 
         var result: [MergedWord] = []
         var li = 0
         var ri = 0
 
-        while li < leftSpan.count && ri < rightSpan.count {
-            let lw = leftSpan[li]
-            let rw = rightSpan[ri]
+        while li < leftLex.count && ri < rightLex.count {
+            let lw = leftLex[li]
+            let rw = rightLex[ri]
             if lw.lexicalEndFrame <= rw.lexicalStartFrame {
                 result.append(MergedWord(word: lw, fromLeft: true, fromRight: false))
                 li += 1
@@ -1098,39 +1137,30 @@ final class NativeUnifiedEngine {
                 ri += 1
                 while true {
                     var grew = false
-                    while li < leftSpan.count && leftSpan[li].lexicalStartFrame < clusterEnd {
-                        clusterEnd = max(clusterEnd, leftSpan[li].lexicalEndFrame)
-                        clusterL.append(leftSpan[li])
+                    while li < leftLex.count && leftLex[li].lexicalStartFrame < clusterEnd {
+                        clusterEnd = max(clusterEnd, leftLex[li].lexicalEndFrame)
+                        clusterL.append(leftLex[li])
                         li += 1
                         grew = true
                     }
-                    while ri < rightSpan.count && rightSpan[ri].lexicalStartFrame < clusterEnd {
-                        clusterEnd = max(clusterEnd, rightSpan[ri].lexicalEndFrame)
-                        clusterR.append(rightSpan[ri])
+                    while ri < rightLex.count && rightLex[ri].lexicalStartFrame < clusterEnd {
+                        clusterEnd = max(clusterEnd, rightLex[ri].lexicalEndFrame)
+                        clusterR.append(rightLex[ri])
                         ri += 1
                         grew = true
                     }
                     if !grew { break }
                 }
 
-                // Spoken words ALWAYS beat standalone punctuation-only groups
-                // so orphaned `.` / `,` can never erase a spoken negation.
-                let leftHasLexical = clusterL.contains { !$0.isPunctOnly }
-                let rightHasLexical = clusterR.contains { !$0.isPunctOnly }
-                let chooseRight: Bool
-                if leftHasLexical != rightHasLexical {
-                    chooseRight = rightHasLexical
-                } else {
-                    // Compare margins against the TRUE shared audio cut edges
-                    // `[overlapStartFrame, overlapEndFrame)` using lexical bounds.
-                    let leftMargin2 =
-                        2 * overlapEndFrame
-                        - (clusterL.first!.lexicalStartFrame + clusterL.last!.lexicalEndFrame)
-                    let rightMargin2 =
-                        (clusterR.first!.lexicalStartFrame + clusterR.last!.lexicalEndFrame)
-                        - 2 * overlapStartFrame
-                    chooseRight = rightMargin2 > leftMargin2
-                }
+                // Compare margins against the TRUE shared audio cut edges
+                // `[overlapStartFrame, overlapEndFrame)` using lexical bounds.
+                let leftMargin2 =
+                    2 * overlapEndFrame
+                    - (clusterL.first!.lexicalStartFrame + clusterL.last!.lexicalEndFrame)
+                let rightMargin2 =
+                    (clusterR.first!.lexicalStartFrame + clusterR.last!.lexicalEndFrame)
+                    - 2 * overlapStartFrame
+                let chooseRight = rightMargin2 > leftMargin2
                 if chooseRight {
                     for w in clusterR {
                         result.append(MergedWord(word: w, fromLeft: false, fromRight: true))
@@ -1142,12 +1172,12 @@ final class NativeUnifiedEngine {
                 }
             }
         }
-        while li < leftSpan.count {
-            result.append(MergedWord(word: leftSpan[li], fromLeft: true, fromRight: false))
+        while li < leftLex.count {
+            result.append(MergedWord(word: leftLex[li], fromLeft: true, fromRight: false))
             li += 1
         }
-        while ri < rightSpan.count {
-            result.append(MergedWord(word: rightSpan[ri], fromLeft: false, fromRight: true))
+        while ri < rightLex.count {
+            result.append(MergedWord(word: rightLex[ri], fromLeft: false, fromRight: true))
             ri += 1
         }
         return result

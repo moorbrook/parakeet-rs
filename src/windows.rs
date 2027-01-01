@@ -564,14 +564,48 @@ fn append_with_seam_attachment(merged: &mut Vec<Word>, next: &[Word]) {
     merged.extend_from_slice(next);
 }
 
+/// Trailing sentence punctuation only, stopping BEFORE any digit-attached
+/// unit mark (`10"`, `6'`) so `10".` reports `"."` and `10"` reports `""`
+/// (preventing `set 10".` + `set 10" off` -> `set 10"" off`).
 fn trailing_sentence_punct(text: &str) -> String {
-    text.chars()
-        .rev()
-        .take_while(|c| is_sentence_edge_punct(*c))
-        .collect::<Vec<_>>()
-        .into_iter()
-        .rev()
-        .collect()
+    let chars: Vec<char> = text.chars().collect();
+    let mut start = chars.len();
+    while start > 0 {
+        let ch = chars[start - 1];
+        if matches!(ch, '"' | '\'') && start >= 2 && chars[start - 2].is_ascii_digit() {
+            break;
+        }
+        if is_sentence_edge_punct(ch) {
+            start -= 1;
+        } else {
+            break;
+        }
+    }
+    chars[start..].iter().collect()
+}
+
+/// True when the leading token of `next` cannot splice cleanly onto `merged`
+/// (explicitly marked standalone closing punctuation like `we can. , Next`,
+/// conflicting markerless closing punctuation like `done., Next`, or a
+/// markerless lexical/numeric continuation fragment like `walking ed`).
+fn has_invalid_seam_continuation(merged: &[Word], next: &[Word]) -> bool {
+    let Some(first) = next.first() else {
+        return false;
+    };
+    if is_closing_punct_only(&first.text) {
+        if !first.attached_to_previous {
+            return true;
+        }
+        if let Some(last) = merged.last() {
+            let last_punct = trailing_sentence_punct(&last.text);
+            if !last_punct.is_empty() && last_punct != first.text {
+                return true;
+            }
+        }
+    } else if first.attached_to_previous {
+        return true;
+    }
+    false
 }
 
 /// Result of attempting to reconcile trailing punctuation at a matched seam.
@@ -777,29 +811,12 @@ pub fn merge_words_at_cut(
         // 4+ word repeats) and request full decoding instead of committing an
         // unverified splice.
         let mut merged = prev.to_vec();
-        if let Some(first) = next.first() {
-            if is_closing_punct_only(&first.text) {
-                if !first.attached_to_previous {
-                    append_with_seam_attachment(&mut merged, next);
-                    return (merged, SeamOutcome::Disagreed);
-                }
-                if let Some(last) = merged.last() {
-                    let last_punct = trailing_sentence_punct(&last.text);
-                    if !last_punct.is_empty() && last_punct != first.text {
-                        append_with_seam_attachment(&mut merged, next);
-                        return (merged, SeamOutcome::Disagreed);
-                    }
-                }
-            } else if first.attached_to_previous {
-                append_with_seam_attachment(&mut merged, next);
-                return (merged, SeamOutcome::Disagreed);
-            }
-        }
-        if has_near_seam_echo(prev, next, prev_end_s) {
-            append_with_seam_attachment(&mut merged, next);
+        let bad_continuation = has_invalid_seam_continuation(&merged, next);
+        let near_echo = has_near_seam_echo(prev, next, prev_end_s);
+        append_with_seam_attachment(&mut merged, next);
+        if bad_continuation || near_echo {
             return (merged, SeamOutcome::Disagreed);
         }
-        append_with_seam_attachment(&mut merged, next);
         return (merged, SeamOutcome::EmptyOverlap);
     }
 
@@ -839,8 +856,9 @@ pub fn merge_words_at_cut(
                     );
                 }
             }
+            let bad_continuation = has_invalid_seam_continuation(&merged, right_after_match);
             append_with_seam_attachment(&mut merged, right_after_match);
-            if punct_decision == PunctDecision::BorderlineDispute {
+            if punct_decision == PunctDecision::BorderlineDispute || bad_continuation {
                 return (merged, SeamOutcome::Disagreed);
             }
             return (merged, SeamOutcome::Agreed { words: length });
@@ -864,6 +882,7 @@ pub fn merge_words_at_cut(
                 cut_info,
             );
         }
+        let bad_continuation = has_invalid_seam_continuation(&merged, right_after_repeat);
         append_with_seam_attachment(&mut merged, right_after_repeat);
         let overlap_with_next_start = prev
             .iter()
@@ -883,6 +902,7 @@ pub fn merge_words_at_cut(
         if !has_non_discardable_word(unmatched_tail)
             && !has_extra_overlap_head
             && punct_decision == PunctDecision::Resolved
+            && !bad_continuation
         {
             return (merged, SeamOutcome::Repeated { words: repeated });
         }
@@ -912,7 +932,10 @@ fn leading_repeat(kept_tail: &[Word], next_head: &[Word]) -> usize {
                     return false;
                 }
                 if count == 1 {
-                    left.start_s <= right.end_s + 0.04 && right.start_s <= left.end_s + 0.04
+                    // Require touching or overlapping spans (zero slack) for an
+                    // isolated 1-word repeat so disjoint 80 ms occurrences
+                    // (e.g. 116 ms apart) never collapse.
+                    left.start_s <= right.end_s && right.start_s <= left.end_s
                 } else {
                     true
                 }
@@ -1863,5 +1886,43 @@ mod tests {
         );
         assert_eq!(o_far_dot, SeamOutcome::Agreed { words: 2 });
         assert_eq!(words_to_text(&m_far_dot), "we can.");
+
+        // Astra reverify J & M:
+        // 1. `set 10".` + `set 10" off` must strip `.` without doubling `"` -> `set 10" off`.
+        let (m_unit_punct, o_unit_punct) = merge_words_at_cut(
+            &[Word::new("set", 5.60, 5.76), Word::new("10\".", 5.84, 6.00)],
+            &[
+                Word::new("set", 5.636, 5.796),
+                Word::new("10\"", 5.876, 6.036),
+                Word::new("off", 6.20, 6.32),
+            ],
+            4.516,
+            cut,
+        );
+        assert_eq!(o_unit_punct, SeamOutcome::Agreed { words: 2 });
+        assert_eq!(words_to_text(&m_unit_punct), "set 10\" off");
+
+        // 2. Disjoint 80ms `go` occurrences separated by 116ms must NOT collapse as Repeated.
+        let (_, o_116ms_repeat) = merge_words_at_cut(
+            &w80(&[("go", 5.600)]),
+            &w80(&[("go", 5.484), ("please", 6.356)]),
+            4.516,
+            cut,
+        );
+        assert_eq!(o_116ms_repeat, SeamOutcome::Disagreed);
+
+        // 3. Explicitly marked comma right after Agreed splice (`we can. , Next`) -> Disagreed.
+        let (_, o_agreed_marked_comma) = merge_words_at_cut(
+            &w80(&[("we", 4.80), ("can.", 5.20)]),
+            &[
+                Word::new("we", 4.836, 4.916),
+                Word::new("can.", 5.236, 5.316),
+                Word::new(",", 6.15, 6.23),
+                Word::new("Next", 6.50, 6.60),
+            ],
+            4.516,
+            cut,
+        );
+        assert_eq!(o_agreed_marked_comma, SeamOutcome::Disagreed);
     }
 }

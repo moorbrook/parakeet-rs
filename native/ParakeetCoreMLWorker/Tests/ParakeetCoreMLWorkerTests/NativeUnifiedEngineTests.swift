@@ -217,7 +217,7 @@ struct NativeUnifiedEngineTests {
             "\u{2581}inv", "ited", "\u{2581}Eng", "lish", "\u{2581}su", "pp",
             "\u{2581}dis", "ount", "pe", "at", "\u{2581}P", "le", "ase", "\u{2581}So",
             "\u{2581}do", "\u{2581}per", "ent", "il", "es", "m", "\u{2581}m", "im", "et", "ers",
-            "\u{2581}and", "e", "a",
+            "\u{2581}and", "e", "a", "ice", "\u{2581}lea", "ve", "\u{2581}go",
         ]
         var vocab: [Int: String] = [:]
         var idOf: [String: Int] = [:]
@@ -453,6 +453,50 @@ struct NativeUnifiedEngineTests {
                 [("\u{2581}we", 164), ("\u{2581}not", 181), ("\u{2581}go", 184)],
                 [("\u{2581}we", 164), ("\u{2581}", 181), (".", 181), ("\u{2581}go", 184)]
             ) == "we not go"
+        )
+
+        // Astra reverify A/B/C: ALL FIVE reproduced counterexamples!
+        // 1. `do@164 not@186` vs `do@164 notice@190..191` -> `do not notice` (prefix well past cut)
+        #expect(
+            mergeAndRender(
+                [("\u{2581}do", 164), ("\u{2581}not", 186)],
+                [("\u{2581}do", 164), ("\u{2581}not", 190), ("ice", 191)]
+            ) == "do not notice"
+        )
+        // 2. `we@164 go@177 now@182` vs `not@169 go@177 now@182` -> `we not go now` (not@169 in open gap)
+        #expect(
+            mergeAndRender(
+                [("\u{2581}we", 164), ("\u{2581}go", 177), ("\u{2581}now", 182)],
+                [("\u{2581}not", 169), ("\u{2581}go", 177), ("\u{2581}now", 182)]
+            ) == "we not go now"
+        )
+        // 3. `we@164 No@185 ,@186` vs `we@164 no@189 go@193` -> `we No, no go`
+        #expect(
+            mergeAndRender(
+                [("\u{2581}we", 164), ("\u{2581}No", 185), (",", 186)],
+                [("\u{2581}we", 164), ("\u{2581}no", 189), ("\u{2581}go", 193)]
+            ) == "we No, no go"
+        )
+        // 4. `we@164 not@181` vs `we@164 ▁@181 .@182 go@182` -> `we not go` (spanning punct cannot bridge into `go`)
+        #expect(
+            mergeAndRender(
+                [("\u{2581}we", 164), ("\u{2581}not", 181)],
+                [("\u{2581}we", 164), ("\u{2581}", 181), (".", 182), ("\u{2581}go", 182)]
+            ) == "we not go"
+        )
+        // 5. Saved `n1 +20`: `leave@183 for@186 the@186` vs `leave@184 for@188 the@189 weekend@190` -> `leave for the weekend`
+        #expect(
+            mergeAndRender(
+                [
+                    ("\u{2581}lea", 183), ("ve", 183),
+                    ("\u{2581}for", 186), ("\u{2581}the", 186),
+                ],
+                [
+                    ("\u{2581}lea", 184), ("ve", 184),
+                    ("\u{2581}for", 188), ("\u{2581}the", 189),
+                    ("\u{2581}wee", 190), ("ke", 190), ("nd", 191),
+                ]
+            ) == "leave for the weekend"
         )
 
         // Astra final L (M9 regression): adopted punct updates word metadata so leading `.` does not double
