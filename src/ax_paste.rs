@@ -458,20 +458,47 @@ pub(crate) fn probe_protection_and_element(
 }
 
 /// Classify the currently focused destination as `Protected`,
-/// `VerifiedOrdinary`, or `Unknown`. Automatic clipboard rescue is allowed
-/// ONLY when this returns `ProtectionStatus::VerifiedOrdinary`.
+/// `VerifiedOrdinary`, or `Unknown`. Automatic clipboard rescue and external
+/// rewrite are allowed ONLY when this returns `ProtectionStatus::VerifiedOrdinary`.
+/// Confirms focus element stability across the multi-IPC AX metadata query so
+/// a focus switch while AX metadata is in flight cannot authorize a stale field.
 pub fn current_protection_status() -> ProtectionStatus {
-    if is_secure_event_input_enabled() {
+    current_protection_status_with(
+        is_secure_event_input_enabled,
+        || frontmost_app().map(|(pid, _)| pid),
+        || {
+            let ax = ax_focused_context(false);
+            (ax.is_secure_field, ax.subrole_verified, ax.owner_pid, ax.element)
+        },
+    )
+}
+
+fn current_protection_status_with<E: PartialEq>(
+    mut is_secure: impl FnMut() -> bool,
+    mut frontmost_pid: impl FnMut() -> Option<i32>,
+    mut sample_ax: impl FnMut() -> (bool, bool, Option<i32>, Option<E>),
+) -> ProtectionStatus {
+    if is_secure() {
         return ProtectionStatus::Protected;
     }
-    let Some((pid, _)) = frontmost_app() else {
+    let Some(pid1) = frontmost_pid() else {
         return ProtectionStatus::Unknown;
     };
-    let ax = ax_focused_context(false);
-    if is_secure_event_input_enabled() || ax.is_secure_field {
+    let (secure1, verified1, owner1, elem1) = sample_ax();
+    if is_secure() || secure1 {
         return ProtectionStatus::Protected;
     }
-    if ax.subrole_verified && ax.element.is_some() && ax.owner_pid == Some(pid) {
+    if !(verified1 && elem1.is_some() && owner1 == Some(pid1)) {
+        return ProtectionStatus::Unknown;
+    }
+    let Some(pid2) = frontmost_pid() else {
+        return ProtectionStatus::Unknown;
+    };
+    let (secure2, verified2, owner2, elem2) = sample_ax();
+    if is_secure() || secure2 {
+        return ProtectionStatus::Protected;
+    }
+    if pid2 == pid1 && verified2 && owner2 == Some(pid2) && elem2 == elem1 {
         ProtectionStatus::VerifiedOrdinary
     } else {
         ProtectionStatus::Unknown
@@ -2212,6 +2239,78 @@ mod tests {
         assert!(
             elapsed < Duration::from_secs(1),
             "bounded secure query took too long: {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn current_protection_status_requires_focus_stability_across_ax_query() {
+        // Stable ordinary element across both samples -> VerifiedOrdinary.
+        let mut calls = 0usize;
+        assert_eq!(
+            current_protection_status_with(
+                || false,
+                || Some(100),
+                || {
+                    calls += 1;
+                    (false, true, Some(100), Some("field-A"))
+                },
+            ),
+            ProtectionStatus::VerifiedOrdinary
+        );
+        assert_eq!(calls, 2);
+
+        // Focus moves to a protected field while first AX read is in flight -> Protected.
+        let mut calls2 = 0usize;
+        assert_eq!(
+            current_protection_status_with(
+                || false,
+                || Some(100),
+                || {
+                    calls2 += 1;
+                    if calls2 == 1 {
+                        (false, true, Some(100), Some("field-A"))
+                    } else {
+                        (true, true, Some(100), Some("password-B"))
+                    }
+                },
+            ),
+            ProtectionStatus::Protected
+        );
+
+        // Focus moves to an unverified field while first AX read is in flight -> Unknown.
+        let mut calls3 = 0usize;
+        assert_eq!(
+            current_protection_status_with(
+                || false,
+                || Some(100),
+                || {
+                    calls3 += 1;
+                    if calls3 == 1 {
+                        (false, true, Some(100), Some("field-A"))
+                    } else {
+                        (false, false, Some(100), None)
+                    }
+                },
+            ),
+            ProtectionStatus::Unknown
+        );
+
+        // Focus moves to a different ordinary field inside the same app -> Unknown.
+        let mut calls4 = 0usize;
+        assert_eq!(
+            current_protection_status_with(
+                || false,
+                || Some(100),
+                || {
+                    calls4 += 1;
+                    if calls4 == 1 {
+                        (false, true, Some(100), Some("field-A"))
+                    } else {
+                        (false, true, Some(100), Some("field-B"))
+                    }
+                },
+            ),
+            ProtectionStatus::Unknown
         );
     }
 }

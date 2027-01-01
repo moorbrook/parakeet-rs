@@ -223,6 +223,8 @@ struct NativeUnifiedEngineTests {
             "wn", "\u{2581}con", "tin", "ue", "\u{2581}app", "ro", "v", "al",
             "\u{2581}be", "fore", "\u{2581}he", "ight", "*", "=", "_",
             "\u{2581}you", "\u{2581}say", "8", "ach", "ine", "\u{2581}by",
+            "\u{2581}any", "one", "\u{2581}yet", "\u{2581}C", "al", "c", "ul",
+            "ate", "\u{2581}min", "us", "\u{2581}ent",
         ]
         var vocab: [Int: String] = [:]
         var idOf: [String: Int] = [:]
@@ -281,22 +283,16 @@ struct NativeUnifiedEngineTests {
             overlapStartFrame: Int = 162,
             overlapEndFrame: Int = 187
         ) -> String {
-            let trimmedLeft = NativeUnifiedEngine.trimChunkRightCliff(
-                seq(left),
-                cliffFrame: overlapEndFrame - 3,
-                wordStartTokenIds: starts,
-                vocabulary: vocab,
-                caseVariantIds: caseMap
-            )
             var merged = NativeUnifiedEngine.mergeChunks(
-                trimmedLeft, seq(right),
+                seq(left), seq(right),
                 frameDuration: 0.08,
                 overlapSeconds: 2.0,
                 wordStartTokenIds: starts,
                 caseVariantIds: caseMap,
                 vocabulary: vocab,
                 overlapStartFrame: overlapStartFrame,
-                overlapEndFrame: overlapEndFrame
+                overlapEndFrame: overlapEndFrame,
+                isTruncatedLeftChunk: true
             )
             NativeUnifiedEngine.enforceMonotonicFrames(&merged)
             return merged.map { vocab[$0.token]! }.joined()
@@ -806,6 +802,96 @@ struct NativeUnifiedEngineTests {
                 [("\u{2581}", 170), ("8", 170), ("\u{2581}", 171), ("-", 171), ("\u{2581}", 172), ("2", 172)],
                 [("\u{2581}set", 164), ("\u{2581}", 170), ("8", 170), ("-", 171), ("2", 172)]
             ) == "set 8 - 2"
+        )
+        // Astra reverify5 P1 regressions:
+        // A: direct +34.375 (`not@186` before `notify@188`) and test/A1 (`not@186` before `go@187`)
+        // MUST keep `not` even on truncated non-final chunks (`isTruncatedLeftChunk: true`).
+        #expect(
+            mergeChunkPair(
+                [
+                    ("\u{2581}con", 172), ("tin", 172), ("ue", 172), (".", 181),
+                    ("\u{2581}P", 183), ("le", 183), ("ase", 183), ("\u{2581}do", 185), ("\u{2581}not", 186),
+                ],
+                [
+                    ("\u{2581}con", 173), ("tin", 174), ("ue", 174), (".", 182),
+                    ("\u{2581}P", 184), ("le", 184), ("ase", 184), ("\u{2581}do", 186),
+                    ("\u{2581}not", 188), ("if", 190), ("y", 191), ("\u{2581}any", 195), ("one", 196), ("\u{2581}yet", 199),
+                ]
+            ) == "continue. Please do not notify anyone yet"
+        )
+        #expect(
+            mergeChunkPair(
+                [("\u{2581}we", 170), ("\u{2581}can", 180), ("\u{2581}not", 186)],
+                [("\u{2581}we", 170), ("\u{2581}can", 180), ("\u{2581}go", 187)]
+            ) == "we can not go"
+        )
+        // B: twono +34.25 and repeat +32 MUST keep exact two `no`s on truncated non-final chunks.
+        #expect(
+            mergeChunkPair(
+                [
+                    ("\u{2581}con", 172), ("tin", 172), ("ue", 172), (".", 181),
+                    ("\u{2581}No", 183), (",", 185), ("\u{2581}no", 186),
+                ],
+                [
+                    ("\u{2581}con", 173), ("tin", 173), ("ue", 174), (".", 181),
+                    ("\u{2581}No", 185), (",", 186), ("\u{2581}no", 187), (",", 189),
+                    ("\u{2581}lea", 191), ("ve", 191), ("\u{2581}it", 193),
+                ]
+            ) == "continue. No, no, leave it"
+        )
+        #expect(
+            mergeChunkPair(
+                [
+                    ("\u{2581}con", 170), ("tin", 170), ("ue", 170), (".", 179),
+                    ("\u{2581}No", 181), (",", 183), ("\u{2581}no", 184), (",", 185), ("\u{2581}do", 186),
+                ],
+                [
+                    ("\u{2581}con", 171), ("tin", 172), ("ue", 172), (",", 180),
+                    ("\u{2581}no", 183), (",", 184), ("\u{2581}no", 186), (",", 188),
+                    ("\u{2581}do", 189), ("\u{2581}not", 190), ("\u{2581}se", 192), ("nd", 192),
+                ]
+            ) == "continue. No, no, do not send"
+        )
+        // C: shifted split vs grouped numeric/operator expressions (`8 -2` vs `8- 2`,
+        // `5 %` vs `5%`, `-5` vs `- 5`, `8 minus 2` vs `8-2`) reconcile atomically.
+        let expr82 = mergeAndRender(
+            [("\u{2581}set", 163), ("\u{2581}", 174), ("8", 174), ("\u{2581}", 175), ("-", 175), ("2", 176), ("\u{2581}now", 183)],
+            [("\u{2581}set", 163), ("\u{2581}", 174), ("8", 174), ("-", 174), ("\u{2581}", 176), ("2", 176), ("\u{2581}now", 183)]
+        )
+        #expect(expr82 == "set 8 -2 now" || expr82 == "set 8- 2 now")
+        let pctShift = mergeAndRender(
+            [("\u{2581}set", 163), ("\u{2581}", 170), ("5", 170), ("\u{2581}", 171), ("%", 171), ("\u{2581}now", 186)],
+            [("\u{2581}set", 163), ("\u{2581}", 171), ("5", 171), ("%", 172), ("\u{2581}now", 186)]
+        )
+        #expect(pctShift == "set 5 % now" || pctShift == "set 5% now")
+        let minusShift = mergeAndRender(
+            [("\u{2581}set", 163), ("\u{2581}", 171), ("-", 171), ("5", 172), ("\u{2581}now", 186)],
+            [("\u{2581}set", 163), ("\u{2581}", 170), ("-", 170), ("\u{2581}", 171), ("5", 171), ("\u{2581}now", 186)]
+        )
+        #expect(minusShift == "set -5 now" || minusShift == "set - 5 now")
+        let calcSub = mergeChunkPair(
+            [
+                ("\u{2581}C", 167), ("al", 167), ("c", 168), ("ul", 168), ("ate", 168),
+                ("\u{2581}", 174), ("8", 174), ("\u{2581}min", 176), ("us", 177),
+                ("\u{2581}", 181), ("2", 181), ("\u{2581}and", 183), ("\u{2581}ent", 185), ("er", 185),
+            ],
+            [
+                ("\u{2581}C", 170), ("al", 170), ("c", 171), ("ul", 171), ("ate", 171),
+                ("\u{2581}", 175), ("8", 175), ("-", 177), ("2", 181),
+                ("\u{2581}and", 184), ("\u{2581}ent", 186), ("er", 186),
+            ]
+        )
+        #expect(calcSub == "Calculate 8 minus 2 and enter" || calcSub == "Calculate 8-2 and enter")
+        let underscoreShift = mergeAndRender(
+            [("\u{2581}set", 163), ("\u{2581}", 170), ("_", 170), ("\u{2581}", 171), ("2", 171), ("\u{2581}now", 186)],
+            [("\u{2581}set", 163), ("\u{2581}", 171), ("_", 171), ("2", 172), ("\u{2581}now", 186)]
+        )
+        #expect(underscoreShift == "set _ 2 now" || underscoreShift == "set _2 now")
+        #expect(
+            mergeChunkPair(
+                [("\u{2581}the", 184), ("\u{2581}m", 185), ("ach", 185)],
+                [("\u{2581}the", 185), ("\u{2581}m", 187), ("ach", 187), ("ine", 187)]
+            ) == "the machine"
         )
 
         // Astra final L (M9 regression): adopted punct updates word metadata so leading `.` does not double
