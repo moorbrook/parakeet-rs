@@ -900,10 +900,12 @@ impl App {
                     return;
                 };
                 self.announce_state_seq(DictationState::Rewriting, seq, None);
+                let vocab = self.recognizer.loaded_terms();
                 before_rewrite_dispatch();
-                // Re-verify ownership and shutdown immediately before external
-                // rewrite dispatch so termination between `enter_rewriting_for`
-                // and `rewrite_transcript` never fires a rewrite request (Finding R).
+                // Re-verify ownership, shutdown, and live 3-state protection
+                // AFTER `announce_state_seq` and `loaded_terms` immediately
+                // before external rewrite dispatch so a shutdown or focus move
+                // to Protected/Unknown never sends text out (Findings G & R).
                 if self.fsm.current_pipeline_gen() != Some(session_gen)
                     || crate::ax_paste::is_app_terminating()
                 {
@@ -912,8 +914,38 @@ impl App {
                     );
                     return;
                 }
-                let vocab = self.recognizer.loaded_terms();
-                run_rewrite(&raw, &settings, &vocab)
+                let live_rewrite_status = query_protection();
+                if self.fsm.current_pipeline_gen() != Some(session_gen)
+                    || crate::ax_paste::is_app_terminating()
+                {
+                    log::warn!(
+                        "transcribe: session {session_gen} lost ownership or app terminating during live protection check; aborting"
+                    );
+                    return;
+                }
+                if live_rewrite_status == ProtectionStatus::Protected {
+                    log::warn!(
+                        "transcribe: protected input became active before rewrite dispatch; retaining privately"
+                    );
+                    self.handle_delivery_error_for_capture(
+                        capture_protection,
+                        DeliveryError::SecureInput { unsent: raw },
+                    );
+                    self.on_session_finished(session_gen);
+                    return;
+                }
+                if !should_run_external_rewrite(
+                    capture_protection,
+                    live_rewrite_status,
+                    settings.rewrite_enabled,
+                ) {
+                    log::warn!(
+                        "transcribe: live={live_rewrite_status:?} before rewrite dispatch; skipping external rewrite"
+                    );
+                    (raw, false)
+                } else {
+                    run_rewrite(&raw, &settings, &vocab)
+                }
             }
         } else {
             (raw, false)
@@ -3180,6 +3212,108 @@ mod tests {
             "shutdown between enter_rewriting_for and dispatch must block rewrite_transcript"
         );
         assert_eq!(deliveries3, 0);
+
+        // 4. Finding G: switching focus to Protected AFTER the precheck (e.g.
+        //    during announce_state_seq or loaded_terms) MUST block rewrite
+        //    dispatch, retain privately in RAM without clipboard copy, and return Idle.
+        let gen4 = start_transcribing(&app);
+        let protection_phase4 = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let protection_phase4_q = Arc::clone(&protection_phase4);
+        let protection_phase4_h = Arc::clone(&protection_phase4);
+        let mut rewrites4 = 0usize;
+        let mut deliveries4 = 0usize;
+        app.run_post_capture_pipeline(
+            gen4,
+            &[],
+            16_000,
+            Some("ordinary text before password switch".into()),
+            Some(FocusTarget {
+                pid: 100,
+                bundle_id: Some("com.apple.Notes".into()),
+                ax_element: None,
+                ax_owner_pid: Some(100),
+                selection: None,
+                protection: ProtectionStatus::VerifiedOrdinary,
+            }),
+            PhaseTimer::start(PhaseTimerMode::Bench, "t-secure-before-rewrite".into()),
+            move || {
+                if protection_phase4_q.load(Ordering::Acquire) == 0 {
+                    ProtectionStatus::VerifiedOrdinary
+                } else {
+                    ProtectionStatus::Protected
+                }
+            },
+            move || {
+                protection_phase4_h.store(1, Ordering::Release);
+            },
+            |raw, _, _| {
+                rewrites4 += 1;
+                (raw.to_string(), false)
+            },
+            |_, _| {
+                deliveries4 += 1;
+                Ok(())
+            },
+        );
+        assert_eq!(
+            rewrites4, 0,
+            "Protected focus before rewrite dispatch must block external rewrite"
+        );
+        assert_eq!(deliveries4, 0);
+        assert_eq!(
+            app.rescue.lock().pending.as_ref().map(|p| p.text.as_str()),
+            Some("ordinary text before password switch")
+        );
+        assert_eq!(app.fsm.state(), DictationState::Idle);
+        app.rescue.lock().pending = None;
+
+        // 5. Finding G: switching focus to Unknown AFTER the precheck MUST skip
+        //    external rewrite and deliver local transcript directly.
+        let gen5 = start_transcribing(&app);
+        let protection_phase5 = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let protection_phase5_q = Arc::clone(&protection_phase5);
+        let protection_phase5_h = Arc::clone(&protection_phase5);
+        let mut rewrites5 = 0usize;
+        let mut delivered5 = Vec::new();
+        app.run_post_capture_pipeline(
+            gen5,
+            &[],
+            16_000,
+            Some("local text after unknown switch".into()),
+            Some(FocusTarget {
+                pid: 100,
+                bundle_id: Some("com.apple.Notes".into()),
+                ax_element: None,
+                ax_owner_pid: Some(100),
+                selection: None,
+                protection: ProtectionStatus::VerifiedOrdinary,
+            }),
+            PhaseTimer::start(PhaseTimerMode::Bench, "t-unknown-before-rewrite".into()),
+            move || {
+                if protection_phase5_q.load(Ordering::Acquire) == 0 {
+                    ProtectionStatus::VerifiedOrdinary
+                } else {
+                    ProtectionStatus::Unknown
+                }
+            },
+            move || {
+                protection_phase5_h.store(1, Ordering::Release);
+            },
+            |raw, _, _| {
+                rewrites5 += 1;
+                (raw.to_string(), false)
+            },
+            |text, _| {
+                delivered5.push(text.to_string());
+                Ok(())
+            },
+        );
+        assert_eq!(
+            rewrites5, 0,
+            "Unknown focus before rewrite dispatch must skip external rewrite"
+        );
+        assert_eq!(delivered5, vec!["local text after unknown switch"]);
+        assert_eq!(app.fsm.state(), DictationState::Idle);
     }
 
     #[test]

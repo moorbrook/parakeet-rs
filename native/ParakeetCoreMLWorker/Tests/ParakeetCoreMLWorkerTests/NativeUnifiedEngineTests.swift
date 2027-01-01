@@ -220,6 +220,8 @@ struct NativeUnifiedEngineTests {
             "\u{2581}and", "e", "a", "ice", "\u{2581}lea", "ve", "\u{2581}go",
             "-", "+", "\u{2581}set", "day", "not", "ce", "l", "\u{2581}se", "nd",
             "\u{2581}it", "\u{2581}ord", "er",
+            "wn", "\u{2581}con", "tin", "ue", "\u{2581}app", "ro", "v", "al",
+            "\u{2581}be", "fore", "\u{2581}he", "ight", "*", "=", "_",
         ]
         var vocab: [Int: String] = [:]
         var idOf: [String: Int] = [:]
@@ -617,6 +619,93 @@ struct NativeUnifiedEngineTests {
                 [("\u{2581}we", 162), ("\u{2581}", 181), ("-", 182), ("\u{2581}go", 182)]
             ) == "we not - go"
         )
+
+        // Astra reverify3 High A/B/C regressions:
+        // High A: unshifted complete `can@186` + `cancel@188..189` and `to@186` + `town@188..189` survive intact
+        for rightStart in [188, 189, 190] {
+            #expect(
+                mergeAndRender(
+                    [("\u{2581}we", 182), ("\u{2581}can", 186)],
+                    [
+                        ("\u{2581}we", 182), ("\u{2581}can", rightStart),
+                        ("ce", rightStart + 1), ("l", rightStart + 1),
+                        ("\u{2581}the", 193), ("\u{2581}ord", 194), ("er", 195),
+                    ]
+                ) == "we can cancel the order"
+            )
+            #expect(
+                mergeAndRender(
+                    [("\u{2581}we", 174), ("\u{2581}go", 182), ("\u{2581}to", 186)],
+                    [
+                        ("\u{2581}we", 174), ("\u{2581}go", 182),
+                        ("\u{2581}to", rightStart), ("wn", rightStart + 1),
+                    ]
+                ) == "we go to town"
+            )
+        }
+        // High B1: real 1-frame shift on `turn +39` (`continue.@177->178`, `Please.@185..186->Please@188`)
+        // and 0-frame shift on `form +27` (`formal@183->183`, `approval.@185..186->approval@187`)
+        #expect(
+            mergeAndRender(
+                [
+                    ("\u{2581}con", 177), ("tin", 177), ("ue", 177), (".", 184),
+                    ("\u{2581}P", 185), ("le", 185), ("ase", 186), (".", 186),
+                ],
+                [
+                    ("\u{2581}con", 178), ("tin", 178), ("ue", 178), (".", 186),
+                    ("\u{2581}P", 188), ("le", 188), ("ase", 189),
+                    ("\u{2581}do", 191), ("\u{2581}not", 193),
+                ]
+            ) == "continue. Please do not"
+        )
+        #expect(
+            mergeAndRender(
+                [
+                    ("\u{2581}for", 183), ("m", 183), ("al", 183),
+                    ("\u{2581}app", 185), ("ro", 186), ("v", 186), ("al", 186), (".", 186),
+                ],
+                [
+                    ("\u{2581}for", 183), ("m", 183), ("al", 183),
+                    ("\u{2581}app", 187), ("ro", 188), ("v", 188), ("al", 188),
+                    ("\u{2581}be", 194), ("fore", 194),
+                ]
+            ) == "formal approval before"
+        )
+        // High B1 control: `we@181 No.@185..186` vs `we@181 no@189 go@193` still preserves both `No.` and `no`
+        #expect(
+            mergeAndRender(
+                [("\u{2581}we", 181), ("\u{2581}No", 185), (".", 186)],
+                [("\u{2581}we", 181), ("\u{2581}no", 189), ("\u{2581}go", 193)]
+            ) == "we No. no go"
+        )
+        // High B2: `unit +10/+11` and `decimal/184/185` (`3.` / `3` before `3.5`) NEVER duplicate `3.`
+        #expect(
+            mergeAndRender(
+                [("\u{2581}set", 174), ("\u{2581}to", 180), ("\u{2581}", 184), ("3", 184), (".", 186)],
+                [("\u{2581}set", 175), ("\u{2581}to", 181), ("\u{2581}", 185), ("3", 185), (".", 186), ("5", 187)]
+            ) == "set to 3.5"
+        )
+        #expect(
+            mergeAndRender(
+                [("\u{2581}he", 179), ("ight", 179), ("\u{2581}to", 182), ("\u{2581}", 184), ("3", 184)],
+                [("\u{2581}he", 179), ("ight", 179), ("\u{2581}to", 183), ("\u{2581}", 185), ("3", 185), (".", 187), ("5", 190)]
+            ) == "height to 3.5"
+        )
+        #expect(
+            mergeAndRender(
+                [("\u{2581}he", 180), ("ight", 180), ("\u{2581}to", 183), ("\u{2581}", 185), ("3", 185), (".", 186)],
+                [("\u{2581}he", 180), ("ight", 180), ("\u{2581}to", 184), ("\u{2581}", 186), ("3", 186), (".", 188), ("5", 191)]
+            ) == "height to 3.5"
+        )
+        // High C: same-frame non-sentence symbol (`-`, `+`, `*`, `/`, `%`, `=`, `$`, `_`) NEVER overwrites `not`
+        for sym in ["-", "+", "*", "/", "%", "=", "$", "_"] {
+            #expect(
+                mergeAndRender(
+                    [("\u{2581}do", 169), ("\u{2581}not", 181), ("\u{2581}can", 184), ("ce", 185), ("l", 185)],
+                    [("\u{2581}do", 169), ("\u{2581}", 181), (sym, 181), ("\u{2581}can", 184), ("ce", 185), ("l", 185)]
+                ) == "do not cancel"
+            )
+        }
 
         // Astra final L (M9 regression): adopted punct updates word metadata so leading `.` does not double
         let doublePunctRes = mergeAndInspect(

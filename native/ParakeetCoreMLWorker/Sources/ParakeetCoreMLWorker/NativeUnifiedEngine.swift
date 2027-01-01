@@ -753,7 +753,10 @@ final class NativeUnifiedEngine {
         let chosenMatches = filterUnsupportedShiftedMatches(
             rawMatches,
             overlapLeft: overlapLeft,
-            overlapRight: overlapRight
+            overlapRight: overlapRight,
+            leftWordCount: leftWords.count,
+            rightWords: rightWords,
+            overlapEndFrame: effOverlapEnd
         )
 
         var mergedWords: [MergedWord]
@@ -813,7 +816,10 @@ final class NativeUnifiedEngine {
     private static func filterUnsupportedShiftedMatches(
         _ matches: [(Int, Int)],
         overlapLeft: [IndexedWord],
-        overlapRight: [IndexedWord]
+        overlapRight: [IndexedWord],
+        leftWordCount: Int,
+        rightWords: [StreamWord],
+        overlapEndFrame: Int
     ) -> [(Int, Int)] {
         guard !matches.isEmpty else { return [] }
         let localGapLimit = 8
@@ -861,12 +867,36 @@ final class NativeUnifiedEngine {
                         // A trailing punctuated word whose punctuation vanished
                         // on `right` (e.g. `we@181 No,@185` vs `we@181 no@189`)
                         // is only supported by a preceding neighbor when it
-                        // shares the same lag (|shift - prevShift| <= 1, e.g.
-                        // `for@182->186, the,@182->187`), never when the shift
-                        // jumps suddenly from 0 to +4 at the end of `left`.
+                        // shares the same lag (`|shift - prevShift| <= 1`) OR
+                        // when it is a same-case non-negation final word of
+                        // `left` carrying a cut-edge spurious period (`.`)
+                        // immediately continued by a lowercase word on `right`
+                        // (`turn +39` `Please.@186 -> Please@188 do`, `form +27`
+                        // `approval.@186 -> approval@187 before`).
                         let prevShift =
                             prevR.word.lexicalStartFrame - prevL.word.lexicalStartFrame
-                        if !lostTrailingPunct || abs(shift - prevShift) <= 1 {
+                        let isCutEdgeSpuriousPeriod: Bool = {
+                            guard lostTrailingPunct,
+                                overlapLeft[li].wordIndex == leftWordCount - 1,
+                                lw.text.hasSuffix("."),
+                                lw.endFrame >= overlapEndFrame,
+                                !standaloneNegationWords.contains(lw.core),
+                                trimOuterSentencePunct(lw.text) == rw.text,
+                                shift >= prevShift,
+                                shift - prevShift <= 3
+                            else {
+                                return false
+                            }
+                            let nextRightIdx = overlapRight[ri].wordIndex + 1
+                            guard nextRightIdx < rightWords.count else { return false }
+                            let nextRight = rightWords[nextRightIdx]
+                            return nextRight.text.first?.isLowercase == true
+                                && nextRight.lexicalStartFrame <= rw.lexicalEndFrame + 5
+                        }()
+                        if !lostTrailingPunct
+                            || abs(shift - prevShift) <= 1
+                            || isCutEdgeSpuriousPeriod
+                        {
                             hasPrecedingNeighbor = true
                         }
                     }
@@ -881,40 +911,61 @@ final class NativeUnifiedEngine {
 
     /// Drop at most ONE clipped or cut-crossing trailing word on `leftSpan`
     /// right at `left`'s truncation cut:
-    /// - strict prefix containment (`dec` < `decision`, `1` < `10%`, `3` < `3.5`,
-    ///   `2/` < `2/6`, `supp` < `supper`, `Ple` < `Please`, `to@186` < `today@188`,
-    ///   `can@186` < `cannot@188`) ONLY when:
-    ///   1. `lw` carries no trailing sentence punctuation (a mid-word clipped
-    ///      fragment does not end in `,` or `.`),
+    /// - strict prefix containment (`dec` < `decision`, `1` < `10%`, `3` / `3.`
+    ///   < `3.5`, `2/` < `2/6`, `supp` < `supper`, `Ple` < `Please`,
+    ///   `to@186` < `today@188`, `can@186` < `cannot@188`) ONLY when:
+    ///   1. `lw` carries no trailing sentence punctuation, OR `lw` ends in an
+    ///      internal dotted literal prefix (`3.` < `3.5`, `v1.` < `v1.2`),
     ///   2. `lw` is not a standalone negation word (`not`, `no`, `never`,
-    ///      `none`, `nor`) unless `rw` directly overlaps `lw`'s lexical span
-    ///      (so `do not@185/186` + `notice@187` NEVER loses `not`), AND
-    ///   3. either `lw` touches the exact truncation frame (`lw.lexicalEndFrame
-    ///      >= overlapEndFrame`) with `rw` emitting immediately across the cut
-    ///      (`rw.lexicalStartFrame <= lw.lexicalEndFrame + 2`), OR `lw` ends
-    ///      within 1 frame of the cut and `rw` starts touching/overlapping `lw`
-    ///      (`rw.lexicalStartFrame <= lw.lexicalEndFrame`); OR
+    ///      `none`, `nor`) unless `rw` directly overlaps `lw`'s lexical span, AND
+    ///   3. in `right`'s anchor-aligned clock (`shiftedEnd = lw.lexicalEndFrame
+    ///      + max(0, anchorShift)`), either `lw` touches the truncation cut
+    ///      (`lw.endFrame >= overlapEndFrame`) with `rw.lexicalStartFrame <=
+    ///      shiftedEnd` (`notify +22`, `twice +15/+16`, `unit +10/+11`), OR
+    ///      `lw` ends near the cut and directly overlaps `rw` in the aligned
+    ///      clock (`rw.lexicalStartFrame < shiftedEnd`). Unshifted two-word
+    ///      phrases (`we@182 can@186` + `we@182 cancel@188`, `go@182 to@186` +
+    ///      `go@182 town@188`) have `anchorShift == 0` and `rw.start > shiftedEnd`,
+    ///      so both words survive intact.
     /// - exact same bare lexical word crossing `overlapEndFrame` (`for@186` ==
     ///   `for@189`), requiring neither side to carry trailing sentence
     ///   punctuation so intentional repeats like `No,@185` + `no@189` survive.
     private static func trimClippedEdgeFragment(
         leftSpan: inout [StreamWord],
         rightSpan: inout [StreamWord],
-        overlapEndFrame: Int
+        overlapEndFrame: Int,
+        anchorShift: Int = 0
     ) {
         guard let lw = leftSpan.last, let rw = rightSpan.first else { return }
-        let nearLeftCut = lw.lexicalEndFrame >= overlapEndFrame - 2
+        let nearLeftCut = lw.endFrame >= overlapEndFrame - 2
         guard nearLeftCut && rw.lexicalStartFrame >= lw.lexicalStartFrame else { return }
 
-        let canTrimAsClippedPrefix = !hasTrailingSentencePunct(lw.text)
-            && (!standaloneNegationWords.contains(lw.core)
-                || rw.lexicalStartFrame < lw.lexicalEndFrame)
-            && ((lw.lexicalEndFrame >= overlapEndFrame
-                    && rw.lexicalStartFrame <= lw.lexicalEndFrame + 2)
-                || (lw.lexicalEndFrame >= overlapEndFrame - 1
-                    && rw.lexicalStartFrame <= lw.lexicalEndFrame))
+        let isDottedLiteralPrefix: Bool = {
+            guard lw.text.hasSuffix(".") else { return false }
+            let lLower = lw.text.lowercased()
+            let rLower = rw.text.lowercased()
+            guard rLower.hasPrefix(lLower), rLower.count > lLower.count else { return false }
+            let nextIdx = rLower.index(rLower.startIndex, offsetBy: lLower.count)
+            return rLower[nextIdx].unicodeScalars.allSatisfy {
+                CharacterSet.alphanumerics.contains($0)
+            }
+        }()
 
-        let clippedPrefixAtCut = canTrimAsClippedPrefix && isClippedPrefixFragment(lw, of: rw)
+        let shiftedEnd = lw.lexicalEndFrame + max(0, anchorShift)
+        let lwAtCut = lw.endFrame >= overlapEndFrame
+
+        let validPrefixPunct = !hasTrailingSentencePunct(lw.text) || isDottedLiteralPrefix
+        let safeForNegation =
+            !standaloneNegationWords.contains(lw.core)
+            || rw.lexicalStartFrame < lw.lexicalEndFrame
+        let alignedToCutOrOverlap =
+            (lwAtCut && rw.lexicalStartFrame <= shiftedEnd)
+            || (lw.endFrame >= overlapEndFrame - 2 && rw.lexicalStartFrame < shiftedEnd)
+
+        let canTrimAsClippedPrefix = validPrefixPunct && safeForNegation && alignedToCutOrOverlap
+        let clippedPrefixAtCut =
+            canTrimAsClippedPrefix
+            && (isDottedLiteralPrefix || isClippedPrefixFragment(lw, of: rw))
 
         let sameBareWordAcrossCut = !lw.isPunctOnly
             && !rw.isPunctOnly
@@ -1118,6 +1169,14 @@ final class NativeUnifiedEngine {
     ///   cannot cause a false collision).
     /// - Contested overlapping lexical intervals are resolved as whole
     ///   alternatives, picking the side farther from its true audio cut edge.
+    private static func hasAlphanumericChar(_ word: StreamWord) -> Bool {
+        word.core.unicodeScalars.contains { CharacterSet.alphanumerics.contains($0) }
+    }
+
+    private static func lexicalIntervalsOverlap(_ a: StreamWord, _ b: StreamWord) -> Bool {
+        a.lexicalStartFrame < b.lexicalEndFrame && b.lexicalStartFrame < a.lexicalEndFrame
+    }
+
     private static func reconcileWordSpans(
         leftSpan: [StreamWord],
         rightSpan: [StreamWord],
@@ -1127,9 +1186,25 @@ final class NativeUnifiedEngine {
         // Exclude standalone punctuation-only groups (`isPunctOnly`) from
         // lexical collision clustering so a spanning `▁@181 .@182` group can
         // never bridge across into a neighboring spoken word (`go@182`) and
-        // defeat a spoken negation (`not@181`).
-        let leftLex = leftSpan.filter { !$0.isPunctOnly }
-        let rightLex = rightSpan.filter { !$0.isPunctOnly }
+        // defeat a spoken negation (`not@181`). Also drop standalone
+        // non-alphanumeric symbols (`-`, `+`, `*`, `/`, `%`, `=`, `$`, `_`)
+        // that overlap an opposite-side alphanumeric word so a bare symbol can
+        // never overwrite a spoken word (`do not cancel` vs `do - cancel`),
+        // while keeping disjoint symbols (`we set - 5`, `we not - go`).
+        let rawLeftLex = leftSpan.filter { !$0.isPunctOnly }
+        let rawRightLex = rightSpan.filter { !$0.isPunctOnly }
+        let leftLex = rawLeftLex.filter { lw in
+            hasAlphanumericChar(lw)
+                || !rawRightLex.contains { rw in
+                    hasAlphanumericChar(rw) && lexicalIntervalsOverlap(lw, rw)
+                }
+        }
+        let rightLex = rawRightLex.filter { rw in
+            hasAlphanumericChar(rw)
+                || !rawLeftLex.contains { lw in
+                    hasAlphanumericChar(lw) && lexicalIntervalsOverlap(lw, rw)
+                }
+        }
 
         if leftLex.isEmpty && rightLex.isEmpty {
             return leftSpan.isEmpty
@@ -1321,10 +1396,13 @@ final class NativeUnifiedEngine {
             var leftSuffix = lastLeft + 1 < leftWords.count ? Array(leftWords[(lastLeft + 1)...]) : []
             var rightSuffix =
                 lastRight + 1 < rightWords.count ? Array(rightWords[(lastRight + 1)...]) : []
+            let anchorShift =
+                rightWords[lastRight].lexicalStartFrame - leftWords[lastLeft].lexicalStartFrame
             trimClippedEdgeFragment(
                 leftSpan: &leftSuffix,
                 rightSpan: &rightSuffix,
-                overlapEndFrame: overlapEndFrame
+                overlapEndFrame: overlapEndFrame,
+                anchorShift: anchorShift
             )
             result.append(
                 contentsOf: reconcileWordSpans(
