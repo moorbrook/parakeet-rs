@@ -89,6 +89,15 @@ category = "Productivity"
 short_description = "Voice-to-text dictation, fully local, Apple Silicon."
 osx_minimum_system_version = "14.0"
 
+# Dev/test profile tuned for fast local builds and low disk/RAM use:
+# keep line tables for our own crate's backtraces while omitting DWARF from
+# third-party dependencies (saves gigabytes in target/debug and cuts linker RSS).
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = 0
+
 # Release profile tuned for shipping:
 # - fat LTO + single codegen unit gives the compiler full cross-crate
 #   inlining and dead-code elimination, important since the audio path
