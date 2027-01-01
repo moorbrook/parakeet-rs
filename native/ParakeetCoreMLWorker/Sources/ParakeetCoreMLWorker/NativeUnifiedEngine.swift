@@ -881,7 +881,7 @@ final class NativeUnifiedEngine {
                     let nextShift =
                         nextR.word.lexicalStartFrame - nextL.word.lexicalStartFrame
                     if min(gapL, gapR) <= localGapLimit
-                        && (!requiresShiftAgreement || abs(shift - nextShift) <= 2)
+                        && (!requiresShiftAgreement || abs(shift - nextShift) <= 3)
                     {
                         hasFollowingNeighbor = true
                     }
@@ -929,10 +929,13 @@ final class NativeUnifiedEngine {
                             return nextRight.text.first?.isLowercase == true
                                 && nextRight.lexicalStartFrame <= rw.lexicalEndFrame + 5
                         }()
-                        if (!requiresShiftAgreement || abs(shift - prevShift) <= 2)
+                        if (!requiresShiftAgreement
                             && (!lostTrailingPunct
                                 || abs(shift - prevShift) <= 1
-                                || isCutEdgeSpuriousPeriod)
+                                || isCutEdgeSpuriousPeriod))
+                            || (requiresShiftAgreement
+                                && ((!lostTrailingPunct && abs(shift - prevShift) <= 3)
+                                    || abs(shift - prevShift) <= 1))
                         {
                             hasPrecedingNeighbor = true
                         }
@@ -966,7 +969,9 @@ final class NativeUnifiedEngine {
         overlapEndFrame: Int,
         isTruncatedLeftChunk: Bool = false,
         lastLeftAnchorCore: String? = nil,
+        prevLeftAnchorCore: String? = nil,
         lastLeftAnchorStartFrame: Int? = nil,
+        lastLeftAnchorEndFrame: Int? = nil,
         lastRightAnchorEndFrame: Int? = nil,
         lastAnchorShift: Int = 0
     ) {
@@ -979,17 +984,28 @@ final class NativeUnifiedEngine {
         }
 
         // On a truncated non-final 15 s chunk, drop an RNNT final-frame stall
-        // loop repeating the immediately preceding anchored word (`no, no, no, no,`
-        // all on frame 186 in `repeat/2327` and `twono/2336`).
+        // loop repeating the immediately preceding anchored word on frame
+        // `overlapEndFrame - 1` (`no, no, no, no,` in `repeat/2327` and
+        // `twono/2336`, or a single extra `no.@186` when the anchor itself is
+        // on frame 186 or already followed an identical anchored copy in
+        // `repeat/2051,2319,2376,2380` and `twono/2095,2108,2347,2379..2395`).
         if isTruncatedLeftChunk,
             let anchorCore = lastLeftAnchorCore,
-            leftSpan.count >= 2,
+            !leftSpan.isEmpty,
             leftSpan.allSatisfy({
                 $0.lexicalStartFrame >= overlapEndFrame - 1 && $0.core == anchorCore
             })
         {
-            leftSpan.removeAll()
-            return
+            let anchorOnFinalFrame = lastLeftAnchorStartFrame.map({ $0 >= overlapEndFrame - 1 }) == true
+            let repeatedAnchorAtCut =
+                prevLeftAnchorCore == anchorCore
+                && lastLeftAnchorEndFrame.map({ $0 >= overlapEndFrame - 1 }) == true
+            if leftSpan.count >= 2
+                || (rightSpan.first?.core != anchorCore && (anchorOnFinalFrame || repeatedAnchorAtCut))
+            {
+                leftSpan.removeAll()
+                return
+            }
         }
 
         // On a truncated non-final 15 s chunk, drop a final-frame two-word
@@ -1058,14 +1074,17 @@ final class NativeUnifiedEngine {
                 && rw.lexicalStartFrame <= lw.lexicalEndFrame + truncatedAlphaGapAllowance)
 
         // Standalone negations (`not`, `no`, ...) are never dropped as prefixes
-        // UNLESS, on a truncated chunk, the immediately preceding anchor
-        // already matched that exact negation (`do not@184->185` + cut-edge
-        // clipped `not@186` of `notify@187`). Never drop the sole `not` in
-        // `do not@185` vs `do notify@185..189` (`notify/2060`).
+        // UNLESS, on a truncated chunk, the immediately preceding word (anchor
+        // or already-emitted prior word in `leftSpan`) is that exact negation
+        // (`do not@184->185` + cut-edge clipped `not@186` of `notify@187`, or
+        // `do not@184 not@186` vs `do notify@187`). Never drop the sole `not`
+        // in `do not@185` vs `do notify@185..189` (`notify/2060`).
+        let prevLeftCore =
+            leftSpan.count >= 2 ? leftSpan[leftSpan.count - 2].core : lastLeftAnchorCore
         let safeForNegation =
             !standaloneNegationWords.contains(lw.core)
             || (isTruncatedLeftChunk
-                && lastLeftAnchorCore == lw.core
+                && prevLeftCore == lw.core
                 && lw.lexicalEndFrame >= overlapEndFrame
                 && rw.lexicalStartFrame <= lw.lexicalEndFrame)
 
@@ -1292,8 +1311,10 @@ final class NativeUnifiedEngine {
     private static func isExpressionSpanWord(_ word: StreamWord) -> Bool {
         guard !word.core.isEmpty else { return false }
         if spokenExpressionOperators.contains(word.core) { return true }
+        // `word.core` has already stripped outer sentence-edge punctuation, so
+        // any `,` remaining here is an internal thousands separator (`1,000`).
         return word.core.allSatisfy {
-            $0.isNumber || $0 == "." || expressionOperatorChars.contains($0)
+            $0.isNumber || $0 == "." || $0 == "," || expressionOperatorChars.contains($0)
         }
     }
 
@@ -1427,13 +1448,18 @@ final class NativeUnifiedEngine {
                 guard let keyR = canonicalExpressionKey(rightRun) else { continue }
                 let startDiff = abs(
                     leftRun.first!.lexicalStartFrame - rightRun.first!.lexicalStartFrame)
-                if let keyL = exactKeyL,
-                    keyL == keyR,
-                    a + b > 2 || (a == 1 && b == 1 && isPureExpressionOperator(leftRun.first!))
-                {
+                if let keyL = exactKeyL, keyL == keyR {
                     let endDiff = abs(
                         leftRun.last!.lexicalEndFrame - rightRun.last!.lexicalEndFrame)
-                    if startDiff <= 5 && endDiff <= 5 {
+                    if a + b > 2 || isPureExpressionOperator(leftRun.first!) {
+                        if startDiff <= 5 && endDiff <= 5 {
+                            return (a, b, false)
+                        }
+                    } else if startDiff <= 2 && endDiff <= 2 {
+                        // Single-token operator-bearing expressions (`$5`, `-5`,
+                        // `5%`) dropped by `filterUnsupportedShiftedMatches`
+                        // when isolated >8 frames from neighbors must still
+                        // reconcile rather than double (`set $5 $5 now`).
                         return (a, b, false)
                     }
                 }
@@ -1540,13 +1566,14 @@ final class NativeUnifiedEngine {
                         !clusterR.contains(where: { standaloneNegationWords.contains($0.core) }),
                         let rw0 = clusterR.first
                     {
+                        let prevEmittedCore = result.last?.word.core ?? precedingAnchorCore
                         let swallowedMultiWord =
                             clusterL.count >= 2
                             && (clusterL[1].core == rw0.core
                                 || isClippedPrefixFragment(clusterL[1], of: rw0))
                         let swallowedSoleNegation =
                             clusterL.count == 1
-                            && precedingAnchorCore != lw0.core
+                            && prevEmittedCore != lw0.core
                             && isClippedPrefixFragment(lw0, of: rw0)
                         if swallowedMultiWord || swallowedSoleNegation {
                             result.append(MergedWord(word: lw0, fromLeft: true, fromRight: false))
@@ -1621,13 +1648,14 @@ final class NativeUnifiedEngine {
                         !clusterR.contains(where: { standaloneNegationWords.contains($0.core) }),
                         let rw0 = clusterR.first
                     {
+                        let prevEmittedCore = result.last?.word.core ?? precedingAnchorCore
                         let swallowedMultiWord =
                             clusterL.count >= 2
                             && (clusterL[1].core == rw0.core
                                 || isClippedPrefixFragment(clusterL[1], of: rw0))
                         let swallowedSoleNegation =
                             clusterL.count == 1
-                            && precedingAnchorCore != lw0.core
+                            && prevEmittedCore != lw0.core
                             && isClippedPrefixFragment(lw0, of: rw0)
                         if swallowedMultiWord || swallowedSoleNegation {
                             result.append(MergedWord(word: lw0, fromLeft: true, fromRight: false))
@@ -1766,13 +1794,17 @@ final class NativeUnifiedEngine {
             var leftSuffix = lastLeft + 1 < leftWords.count ? Array(leftWords[(lastLeft + 1)...]) : []
             var rightSuffix =
                 lastRight + 1 < rightWords.count ? Array(rightWords[(lastRight + 1)...]) : []
+            let prevLeftAnchorCore =
+                leftIndices.count >= 2 ? leftWords[leftIndices[leftIndices.count - 2]].core : nil
             trimClippedEdgeFragment(
                 leftSpan: &leftSuffix,
                 rightSpan: &rightSuffix,
                 overlapEndFrame: overlapEndFrame,
                 isTruncatedLeftChunk: isTruncatedLeftChunk,
                 lastLeftAnchorCore: leftWords[lastLeft].core,
+                prevLeftAnchorCore: prevLeftAnchorCore,
                 lastLeftAnchorStartFrame: leftWords[lastLeft].lexicalStartFrame,
+                lastLeftAnchorEndFrame: leftWords[lastLeft].endFrame,
                 lastRightAnchorEndFrame: rightWords[lastRight].lexicalEndFrame,
                 lastAnchorShift: rightWords[lastRight].lexicalStartFrame
                     - leftWords[lastLeft].lexicalStartFrame

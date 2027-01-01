@@ -224,7 +224,7 @@ struct NativeUnifiedEngineTests {
             "\u{2581}be", "fore", "\u{2581}he", "ight", "*", "=", "_",
             "\u{2581}you", "\u{2581}say", "8", "ach", "ine", "\u{2581}by",
             "\u{2581}any", "one", "\u{2581}yet", "\u{2581}C", "al", "c", "ul",
-            "ate", "\u{2581}min", "us", "\u{2581}ent", "\u{2581}at",
+            "ate", "\u{2581}min", "us", "\u{2581}ent", "\u{2581}at", "\u{2581}ple",
         ]
         var vocab: [Int: String] = [:]
         var idOf: [String: Int] = [:]
@@ -1073,6 +1073,83 @@ struct NativeUnifiedEngineTests {
             [("\u{2581}set", 163), ("\u{2581}", 170), ("-", 170), ("\u{2581}", 171), ("$", 171), ("\u{2581}", 172), ("5", 172), ("\u{2581}", 173), ("-", 173), ("\u{2581}", 174), ("$", 174), ("2", 175), ("\u{2581}now", 185)]
         )
         #expect(signedLossExpr.replacingOccurrences(of: " ", with: "") == "set-$5-$2now")
+        // Astra reverify8 P1 blockers:
+        // A: direct +31.328125/+31.34375 (`not@184` emitted disjointly before `not@186` collides with `notify@185..188`)
+        #expect(
+            mergeChunkPair(
+                [
+                    ("\u{2581}P", 180), ("le", 180), ("ase", 180),
+                    ("\u{2581}do", 183), ("\u{2581}not", 184), ("\u{2581}not", 186),
+                ],
+                [
+                    ("\u{2581}ple", 181), ("ase", 181),
+                    ("\u{2581}do", 183), ("\u{2581}not", 185), ("if", 187), ("y", 188), ("\u{2581}any", 192), ("one", 193),
+                ]
+            ) == "Please do not notify anyone"
+        )
+        #expect(
+            mergeChunkPair(
+                [
+                    ("\u{2581}P", 180), ("le", 180), ("ase", 180),
+                    ("\u{2581}do", 183), ("\u{2581}not", 184), ("\u{2581}not", 186),
+                ],
+                [
+                    ("\u{2581}ple", 181), ("ase", 181),
+                    ("\u{2581}do", 183), ("\u{2581}not", 187), ("if", 187), ("y", 188), ("\u{2581}any", 192), ("one", 193),
+                ]
+            ) == "Please do not notify anyone"
+        )
+        // B1: repeat/2376 & repeat/2051 single-copy final-frame RNNT stall echo (`no.@186` after two anchored `no`s)
+        #expect(
+            mergeChunkPair(
+                [
+                    ("\u{2581}con", 175), ("tin", 175), ("ue", 175), (".", 182),
+                    ("\u{2581}No", 184), (",", 186), ("\u{2581}no", 186), (",", 186), ("\u{2581}no", 186), (".", 186),
+                ],
+                [
+                    ("\u{2581}con", 176), ("tin", 176), ("ue", 176), (".", 185),
+                    ("\u{2581}No", 188), (",", 189), ("\u{2581}no", 191), (",", 192), ("\u{2581}do", 194),
+                ]
+            ) == "continue. No, no, do"
+        )
+        #expect(
+            mergeChunkPair(
+                [
+                    ("\u{2581}con", 170), ("tin", 170), ("ue", 170), (".", 179),
+                    ("\u{2581}No", 181), (",", 183), ("\u{2581}no", 184), (",", 185), ("\u{2581}no", 186), (".", 186),
+                ],
+                [
+                    ("\u{2581}con", 172), ("tin", 172), ("ue", 172), (",", 180),
+                    ("\u{2581}no", 183), (",", 184), ("\u{2581}no", 186), (",", 188), ("\u{2581}do", 189),
+                ]
+            ) == "continue. No, no, do"
+        )
+        // B2: repeat/2374/192 (`No,@184->188` shift +4 + `no.@185->192` shift +7)
+        #expect(
+            mergeChunkPair(
+                [
+                    ("\u{2581}con", 175), ("tin", 175), ("ue", 175), (".", 182),
+                    ("\u{2581}No", 184), (",", 185), ("\u{2581}no", 185), (".", 186),
+                ],
+                [
+                    ("\u{2581}con", 176), ("tin", 176), ("ue", 176), (".", 184),
+                    ("\u{2581}No", 188), (",", 189), ("\u{2581}no", 192), (",", 193), ("\u{2581}do", 194),
+                ]
+            ) == "continue. No, no, do"
+        )
+        // C1: comma-grouped numeric expressions (`$1,000 - $1,000`) never cross-anchor
+        let commaAmountExpr = mergeAndRender(
+            [("\u{2581}set", 163), ("\u{2581}", 171), ("$", 171), ("\u{2581}", 172), ("1", 172), (",", 172), ("0", 172), ("0", 172), ("0", 172), ("\u{2581}", 173), ("-", 173), ("\u{2581}", 174), ("$", 174), ("1", 175), (",", 175), ("0", 175), ("0", 175), ("0", 175), ("\u{2581}now", 186)],
+            [("\u{2581}set", 163), ("\u{2581}", 171), ("$", 171), ("1", 172), (",", 172), ("0", 172), ("0", 172), ("0", 172), ("\u{2581}", 173), ("-", 173), ("\u{2581}", 174), ("$", 174), ("\u{2581}", 175), ("1", 175), (",", 175), ("0", 175), ("0", 175), ("0", 175), ("\u{2581}now", 186)]
+        )
+        #expect(commaAmountExpr.replacingOccurrences(of: " ", with: "") == "set$1,000-$1,000now")
+        // C2: isolated shifted single-token operator expression (`$5`, `-5`, `5%` at delta 2)
+        #expect(
+            mergeAndRender(
+                [("\u{2581}set", 163), ("\u{2581}", 175), ("$", 175), ("5", 175), ("\u{2581}now", 186)],
+                [("\u{2581}set", 163), ("\u{2581}", 173), ("$", 173), ("5", 174), ("\u{2581}now", 186)]
+            ) == "set $5 now"
+        )
 
         // Astra final L (M9 regression): adopted punct updates word metadata so leading `.` does not double
         let doublePunctRes = mergeAndInspect(
