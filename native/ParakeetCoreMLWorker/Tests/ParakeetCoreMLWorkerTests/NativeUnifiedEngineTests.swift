@@ -218,6 +218,8 @@ struct NativeUnifiedEngineTests {
             "\u{2581}dis", "ount", "pe", "at", "\u{2581}P", "le", "ase", "\u{2581}So",
             "\u{2581}do", "\u{2581}per", "ent", "il", "es", "m", "\u{2581}m", "im", "et", "ers",
             "\u{2581}and", "e", "a", "ice", "\u{2581}lea", "ve", "\u{2581}go",
+            "-", "+", "\u{2581}set", "day", "not", "ce", "l", "\u{2581}se", "nd",
+            "\u{2581}it", "\u{2581}ord", "er",
         ]
         var vocab: [Int: String] = [:]
         var idOf: [String: Int] = [:]
@@ -497,6 +499,123 @@ struct NativeUnifiedEngineTests {
                     ("\u{2581}wee", 190), ("ke", 190), ("nd", 191),
                 ]
             ) == "leave for the weekend"
+        )
+
+        // Astra reverify2 A/B/C:
+        // A1. neg/185/187/{0,1,2} & neg/186/187/{0,1,2}: standalone negation `not` before `notice` NEVER disappears
+        #expect(
+            mergeAndRender(
+                [("\u{2581}do", 164), ("\u{2581}not", 185)],
+                [("\u{2581}do", 164), ("\u{2581}not", 187), ("ice", 188)]
+            ) == "do not notice"
+        )
+        #expect(
+            mergeAndRender(
+                [("\u{2581}do", 164), ("\u{2581}not", 185), (",", 185)],
+                [("\u{2581}do", 164), ("\u{2581}not", 187), ("ice", 188)]
+            ) == "do not, notice"
+        )
+        #expect(
+            mergeAndRender(
+                [("\u{2581}do", 164), ("\u{2581}not", 186)],
+                [("\u{2581}do", 164), ("\u{2581}not", 187), ("ice", 188)]
+            ) == "do not notice"
+        )
+        #expect(
+            mergeAndRender(
+                [("\u{2581}do", 164), ("\u{2581}not", 186), (",", 186)],
+                [("\u{2581}do", 164), ("\u{2581}not", 187), ("ice", 188)]
+            ) == "do not, notice"
+        )
+        // A2. Fresh notify +22 & twice +15/+16: cut-touching clipped prefix (`to@186`+`today@188`, `can@186`+`cannot@188`) trims cleanly
+        #expect(
+            mergeAndRender(
+                [("\u{2581}the", 182), ("\u{2581}off", 183), ("ice", 183), ("\u{2581}to", 186)],
+                [("\u{2581}the", 183), ("\u{2581}off", 184), ("ice", 184), ("\u{2581}to", 188), ("day", 189), (".", 194)]
+            ) == "the office today."
+        )
+        #expect(
+            mergeAndRender(
+                [("\u{2581}No", 177), (",", 179), ("\u{2581}no", 180), (",", 183), ("\u{2581}we", 185), ("\u{2581}can", 186)],
+                [("\u{2581}No", 178), (",", 180), ("\u{2581}no", 181), (",", 184), ("\u{2581}we", 187), ("\u{2581}can", 188), ("not", 189), ("\u{2581}go", 192), ("\u{2581}now", 194)]
+            ) == "No, no, we cannot go now"
+        )
+        // A3. Fresh turn +39: spurious cut-edge period on `Please.@186` dropped before lowercase `do@191`
+        #expect(
+            mergeAndRender(
+                [("\u{2581}the", 176), (".", 184), ("\u{2581}P", 185), ("le", 185), ("ase", 186), (".", 186)],
+                [("\u{2581}the", 178), (".", 186), ("\u{2581}P", 188), ("le", 188), ("ase", 189), ("\u{2581}do", 191), ("\u{2581}not", 193)]
+            ) == "the. Please do not"
+        )
+        // B1. Saved n1-long +141 & repeat-order +126: cold-start lag on `No, no, do not` keeps exact two `no`s
+        #expect(
+            mergeAndRender(
+                [
+                    ("\u{2581}go", 159), ("od", 159), (".", 161), ("\u{2581}No", 165), (",", 167),
+                    ("\u{2581}no", 169), (",", 171),
+                    ("\u{2581}do", 173), ("\u{2581}not", 175), ("\u{2581}can", 177), ("ce", 178), ("l", 178),
+                    ("\u{2581}the", 182), ("\u{2581}ord", 183), ("er", 183),
+                ],
+                [
+                    ("\u{2581}No", 169), ("\u{2581}no", 171),
+                    ("\u{2581}do", 174), ("\u{2581}not", 175), ("\u{2581}can", 177), ("ce", 178), ("l", 178),
+                    ("\u{2581}the", 182), ("\u{2581}ord", 183), ("er", 183), (".", 190),
+                ]
+            ) == "good. No, no, do not cancel the order."
+        )
+        #expect(
+            mergeAndRender(
+                [
+                    ("\u{2581}go", 160), ("od", 160), (".", 162), ("\u{2581}No", 165), (",", 167),
+                    ("\u{2581}no", 168), (",", 171),
+                    ("\u{2581}do", 172), ("\u{2581}not", 174), ("\u{2581}se", 176), ("nd", 176),
+                    ("\u{2581}it", 178), ("\u{2581}to", 180), ("day", 181),
+                ],
+                [
+                    ("\u{2581}No", 169), ("\u{2581}no", 171),
+                    ("\u{2581}do", 174), ("\u{2581}not", 175), ("\u{2581}se", 177), ("nd", 177),
+                    ("\u{2581}it", 179), ("\u{2581}to", 180), ("day", 181), (".", 187),
+                ]
+            ) == "good. No, no, do not send it today."
+        )
+        // B2. Contiguous trailing jump `we@181 No,@185` vs `we@181 no@189 go@193` still preserves both `No,` and `no`
+        #expect(
+            mergeAndRender(
+                [("\u{2581}we", 181), ("\u{2581}No", 185), (",", 186)],
+                [("\u{2581}we", 181), ("\u{2581}no", 189), ("\u{2581}go", 193)]
+            ) == "we No, no go"
+        )
+        // C. Standalone operators & currency symbols survive lexical reconciliation (`-`, `%`, `+`, `$`)
+        #expect(
+            mergeAndRender(
+                [("\u{2581}we", 164), ("\u{2581}set", 171)],
+                [("\u{2581}we", 164), ("\u{2581}set", 171), ("\u{2581}", 180), ("-", 180), ("\u{2581}", 182), ("5", 182)]
+            ) == "we set - 5"
+        )
+        #expect(
+            mergeAndRender(
+                [("\u{2581}we", 164), ("\u{2581}can", 171)],
+                [("\u{2581}we", 164), ("\u{2581}can", 171), ("\u{2581}", 180), ("5", 180), ("\u{2581}", 182), ("%", 182), ("\u{2581}off", 190)]
+            ) == "we can 5 % off"
+        )
+        #expect(
+            mergeAndRender(
+                [("\u{2581}we", 164), ("\u{2581}can", 171)],
+                [("\u{2581}we", 164), ("\u{2581}can", 171), ("\u{2581}", 175), ("1", 175), ("\u{2581}", 180), ("+", 180), ("\u{2581}", 186), ("2", 186)]
+            ) == "we can 1 + 2"
+        )
+        #expect(
+            mergeAndRender(
+                [("\u{2581}we", 164), ("\u{2581}", 165), ("$", 165), ("\u{2581}", 166), ("5", 166), ("\u{2581}off", 180)],
+                [("\u{2581}off", 180), ("\u{2581}now", 192)]
+            ) == "we $ 5 off now"
+        )
+        // Spanning symbol at b > a still never deletes `not` at a
+        #expect(
+            mergeAndRender(
+                [("\u{2581}we", 162), ("\u{2581}not", 181)],
+                [("\u{2581}we", 162), ("\u{2581}", 181), ("-", 182), ("\u{2581}go", 182)]
+            ) == "we not - go"
         )
 
         // Astra final L (M9 regression): adopted punct updates word metadata so leading `.` does not double

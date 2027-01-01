@@ -378,7 +378,7 @@ final class NativeUnifiedEngine {
             with extra: [TokenEmission],
             vocabulary: [Int: String]
         ) {
-            guard dropCount > 0, dropCount < tokens.count, !extra.isEmpty else { return }
+            guard dropCount > 0, dropCount < tokens.count else { return }
             tokens.removeLast(dropCount)
             tokens.append(contentsOf: extra)
             refreshMetadata(vocabulary: vocabulary)
@@ -487,13 +487,18 @@ final class NativeUnifiedEngine {
     /// Normalize a word for cross-window equality: fold case and trim only
     /// outer sentence-edge punctuation while keeping leading decimals/identifiers
     /// (`.5`, `.a`), internal separators (`3.5`, `1/5`, `don't`), currency/units
-    /// (`10%`, `$5`).
+    /// (`10%`, `$5`), and standalone non-sentence operators/symbols (`-`, `+`,
+    /// `%`, `$`, `/`). Pure sentence punctuation (`.`, `,`, `!`, `?`, `;`, `:`,
+    /// quotes, brackets) trims to `""` (`isPunctOnly = true`).
     private static func normalizeWordCore(_ text: String) -> String {
-        guard text.unicodeScalars.contains(where: { CharacterSet.alphanumerics.contains($0) }) else {
-            return ""
-        }
         return trimOuterSentencePunct(text).lowercased()
     }
+
+    /// Standalone high-value negation words that must never be dropped as a
+    /// presumed cut-clipped prefix of a following word (`do not` + `notice`).
+    private static let standaloneNegationWords: Set<String> = [
+        "not", "no", "never", "none", "nor",
+    ]
 
     private static func hasTrailingSentencePunct(_ text: String) -> Bool {
         guard let last = text.last else { return false }
@@ -728,22 +733,16 @@ final class NativeUnifiedEngine {
 
         // Base candidate match tolerance: <= 5 frames covers real-audio cold-start
         // RNNT emission lag (+3..+5 frames at window start) while rejecting
-        // distant repeats (9+ frames apart) and backward re-orderings.
-        // Never anchor a punctuated left word onto a bare shifted right repeat
-        // (`No,@185` vs `no@189`) across a >= 2-frame gap.
+        // distant repeats (9+ frames apart) and backward re-orderings. Shift
+        // consistency and trailing-punctuation repeat guards are enforced in
+        // `filterUnsupportedShiftedMatches` so contiguous cold-start phrases
+        // like `No, no, do not` still anchor while isolated shifted trailing
+        // repeats like `we No,` + `we no go` stay distinct.
         func wordsMatch(_ l: IndexedWord, _ r: IndexedWord) -> Bool {
             guard !l.word.isPunctOnly, !r.word.isPunctOnly else { return false }
             guard l.word.core == r.word.core else { return false }
             let delta = abs(l.word.lexicalStartFrame - r.word.lexicalStartFrame)
-            guard delta <= maxMatchFrameDelta else { return false }
-            if delta >= 2
-                && hasTrailingSentencePunct(l.word.text)
-                && !hasTrailingSentencePunct(r.word.text)
-                && !l.word.text.hasSuffix(".")
-            {
-                return false
-            }
-            return true
+            return delta <= maxMatchFrameDelta
         }
 
         let contiguous = findContiguousWordMatches(
@@ -825,27 +824,16 @@ final class NativeUnifiedEngine {
             let (li, ri) = matches[idx]
             let lw = overlapLeft[li].word
             let rw = overlapRight[ri].word
-            let delta = abs(lw.lexicalStartFrame - rw.lexicalStartFrame)
+            let shift = rw.lexicalStartFrame - lw.lexicalStartFrame
+            let delta = abs(shift)
             if delta <= 1 {
                 kept.append((li, ri))
                 continue
             }
-            var hasLocalNeighbor = false
-            if idx > 0 {
-                let (pli, pri) = matches[idx - 1]
-                let prevL = overlapLeft[pli]
-                let prevR = overlapRight[pri]
-                if prevL.wordIndex + 1 == overlapLeft[li].wordIndex
-                    && prevR.wordIndex + 1 == overlapRight[ri].wordIndex
-                {
-                    let gapL = lw.lexicalStartFrame - prevL.word.lexicalEndFrame
-                    let gapR = rw.lexicalStartFrame - prevR.word.lexicalEndFrame
-                    if min(gapL, gapR) <= localGapLimit {
-                        hasLocalNeighbor = true
-                    }
-                }
-            }
-            if !hasLocalNeighbor && idx + 1 < matches.count {
+            let lostTrailingPunct =
+                hasTrailingSentencePunct(lw.text) && !hasTrailingSentencePunct(rw.text)
+            var hasFollowingNeighbor = false
+            if idx + 1 < matches.count {
                 let (nli, nri) = matches[idx + 1]
                 let nextL = overlapLeft[nli]
                 let nextR = overlapRight[nri]
@@ -855,11 +843,36 @@ final class NativeUnifiedEngine {
                     let gapL = nextL.word.lexicalStartFrame - lw.lexicalEndFrame
                     let gapR = nextR.word.lexicalStartFrame - rw.lexicalEndFrame
                     if min(gapL, gapR) <= localGapLimit {
-                        hasLocalNeighbor = true
+                        hasFollowingNeighbor = true
                     }
                 }
             }
-            if hasLocalNeighbor {
+            var hasPrecedingNeighbor = false
+            if !hasFollowingNeighbor && idx > 0 {
+                let (pli, pri) = matches[idx - 1]
+                let prevL = overlapLeft[pli]
+                let prevR = overlapRight[pri]
+                if prevL.wordIndex + 1 == overlapLeft[li].wordIndex
+                    && prevR.wordIndex + 1 == overlapRight[ri].wordIndex
+                {
+                    let gapL = lw.lexicalStartFrame - prevL.word.lexicalEndFrame
+                    let gapR = rw.lexicalStartFrame - prevR.word.lexicalEndFrame
+                    if min(gapL, gapR) <= localGapLimit {
+                        // A trailing punctuated word whose punctuation vanished
+                        // on `right` (e.g. `we@181 No,@185` vs `we@181 no@189`)
+                        // is only supported by a preceding neighbor when it
+                        // shares the same lag (|shift - prevShift| <= 1, e.g.
+                        // `for@182->186, the,@182->187`), never when the shift
+                        // jumps suddenly from 0 to +4 at the end of `left`.
+                        let prevShift =
+                            prevR.word.lexicalStartFrame - prevL.word.lexicalStartFrame
+                        if !lostTrailingPunct || abs(shift - prevShift) <= 1 {
+                            hasPrecedingNeighbor = true
+                        }
+                    }
+                }
+            }
+            if hasFollowingNeighbor || hasPrecedingNeighbor {
                 kept.append((li, ri))
             }
         }
@@ -867,12 +880,20 @@ final class NativeUnifiedEngine {
     }
 
     /// Drop at most ONE clipped or cut-crossing trailing word on `leftSpan`
-    /// right at `left`'s truncation cut (`lexicalEndFrame >= overlapEndFrame - 2`):
+    /// right at `left`'s truncation cut:
     /// - strict prefix containment (`dec` < `decision`, `1` < `10%`, `3` < `3.5`,
-    ///   `2/` < `2/6`, `supp` < `supper`, `Ple` < `Please`) ONLY when `rw` starts
-    ///   right at the cut (`rw.lexicalStartFrame <= overlapEndFrame` and
-    ///   `rw.lexicalStartFrame <= lw.lexicalEndFrame + 1`), so a distinct word
-    ///   like `do not@186` followed by `notice@190` is NEVER deleted; OR
+    ///   `2/` < `2/6`, `supp` < `supper`, `Ple` < `Please`, `to@186` < `today@188`,
+    ///   `can@186` < `cannot@188`) ONLY when:
+    ///   1. `lw` carries no trailing sentence punctuation (a mid-word clipped
+    ///      fragment does not end in `,` or `.`),
+    ///   2. `lw` is not a standalone negation word (`not`, `no`, `never`,
+    ///      `none`, `nor`) unless `rw` directly overlaps `lw`'s lexical span
+    ///      (so `do not@185/186` + `notice@187` NEVER loses `not`), AND
+    ///   3. either `lw` touches the exact truncation frame (`lw.lexicalEndFrame
+    ///      >= overlapEndFrame`) with `rw` emitting immediately across the cut
+    ///      (`rw.lexicalStartFrame <= lw.lexicalEndFrame + 2`), OR `lw` ends
+    ///      within 1 frame of the cut and `rw` starts touching/overlapping `lw`
+    ///      (`rw.lexicalStartFrame <= lw.lexicalEndFrame`); OR
     /// - exact same bare lexical word crossing `overlapEndFrame` (`for@186` ==
     ///   `for@189`), requiring neither side to carry trailing sentence
     ///   punctuation so intentional repeats like `No,@185` + `no@189` survive.
@@ -885,9 +906,15 @@ final class NativeUnifiedEngine {
         let nearLeftCut = lw.lexicalEndFrame >= overlapEndFrame - 2
         guard nearLeftCut && rw.lexicalStartFrame >= lw.lexicalStartFrame else { return }
 
-        let clippedPrefixAtCut = rw.startFrame <= overlapEndFrame
-            && rw.lexicalStartFrame <= lw.lexicalEndFrame + 1
-            && isClippedPrefixFragment(lw, of: rw)
+        let canTrimAsClippedPrefix = !hasTrailingSentencePunct(lw.text)
+            && (!standaloneNegationWords.contains(lw.core)
+                || rw.lexicalStartFrame < lw.lexicalEndFrame)
+            && ((lw.lexicalEndFrame >= overlapEndFrame
+                    && rw.lexicalStartFrame <= lw.lexicalEndFrame + 2)
+                || (lw.lexicalEndFrame >= overlapEndFrame - 1
+                    && rw.lexicalStartFrame <= lw.lexicalEndFrame))
+
+        let clippedPrefixAtCut = canTrimAsClippedPrefix && isClippedPrefixFragment(lw, of: rw)
 
         let sameBareWordAcrossCut = !lw.isPunctOnly
             && !rw.isPunctOnly
@@ -1246,17 +1273,33 @@ final class NativeUnifiedEngine {
                 && anchorWord.text.hasSuffix(".")
                 && !rightWord.text.hasSuffix(".")
                 && anchorWord.endFrame >= overlapEndFrame - 2
-                && hasTrailingSentencePunct(rightWord.text)
             {
-                // Left emitted a spurious period right at the cut edge (`>= overlapEnd - 2`)
-                // while right replaced it with non-terminal punctuation (e.g. `,`).
-                let leftPunctCount = trailingPunctTokens(of: anchorWord, vocabulary: vocabulary).count
-                let rightPunctToks = trailingPunctTokens(of: rightWord, vocabulary: vocabulary)
-                anchorWord.replaceTrailingPunctTokens(
-                    dropCount: leftPunctCount,
-                    with: rightPunctToks,
-                    vocabulary: vocabulary
-                )
+                if hasTrailingSentencePunct(rightWord.text) {
+                    // Left emitted a spurious period right at the cut edge (`>= overlapEnd - 2`)
+                    // while right replaced it with non-terminal punctuation (e.g. `,`).
+                    let leftPunctCount = trailingPunctTokens(of: anchorWord, vocabulary: vocabulary).count
+                    let rightPunctToks = trailingPunctTokens(of: rightWord, vocabulary: vocabulary)
+                    anchorWord.replaceTrailingPunctTokens(
+                        dropCount: leftPunctCount,
+                        with: rightPunctToks,
+                        vocabulary: vocabulary
+                    )
+                } else if ri + 1 < rightWords.count {
+                    // Left emitted a spurious sentence-ending period right at
+                    // the truncation cut (`Please.@186`) while right continues
+                    // immediately with a bare lowercase word (`Please@188 do@191`).
+                    let nextRight = rightWords[ri + 1]
+                    if nextRight.text.first?.isLowercase == true
+                        && nextRight.lexicalStartFrame <= rightWord.lexicalEndFrame + 5
+                    {
+                        let leftPunctCount = trailingPunctTokens(of: anchorWord, vocabulary: vocabulary).count
+                        anchorWord.replaceTrailingPunctTokens(
+                            dropCount: leftPunctCount,
+                            with: [],
+                            vocabulary: vocabulary
+                        )
+                    }
+                }
             }
             result.append(MergedWord(word: anchorWord, fromLeft: true, fromRight: true))
 

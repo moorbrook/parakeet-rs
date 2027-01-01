@@ -435,11 +435,9 @@ fn normalize(word: &str) -> String {
     }
     while end > start {
         let ch = chars[end - 1];
-        // Preserve attached unit marks (`10"`, `6'`) immediately following a digit.
-        if matches!(ch, '"' | '\'')
-            && end >= start + 2
-            && chars[end - 2].is_ascii_digit()
-        {
+        // Preserve attached unit marks (`10"`, `6'`, `10''`, `10”`, `6’`)
+        // immediately following a digit.
+        if ends_with_digit_attached_unit(&chars, start, end) {
             break;
         }
         if is_sentence_edge_punct(ch) {
@@ -457,6 +455,27 @@ fn normalize(word: &str) -> String {
 
 fn words_temporally_compatible(left: &Word, right: &Word) -> bool {
     (left.start_s - right.start_s).abs() <= PAIR_TIME_TOLERANCE_S
+}
+
+/// True when `chars[start..end]` ends with a digit-attached unit mark
+/// (`10"`, `6'`, `10''`, `10”`, `6’`, `10’’`, `10″`, `6′`).
+fn ends_with_digit_attached_unit(chars: &[char], start: usize, end: usize) -> bool {
+    if end < start + 2 {
+        return false;
+    }
+    let last = chars[end - 1];
+    if matches!(last, '"' | '\'' | '”' | '’' | '″' | '′') && chars[end - 2].is_ascii_digit() {
+        return true;
+    }
+    // Double ASCII/curly prime (`10''`, `10’’`) immediately after a digit.
+    matches!(last, '\'' | '’')
+        && end >= start + 3
+        && chars[end - 2] == last
+        && chars[end - 3].is_ascii_digit()
+}
+
+fn words_spans_overlap(left: &Word, right: &Word) -> bool {
+    left.start_s <= right.end_s && right.start_s <= left.end_s
 }
 
 /// Longest contiguous run of equal, temporally compatible normalized words
@@ -482,14 +501,21 @@ fn longest_common_run(
             }
             let mut length = 0;
             let mut dist = 0.0_f32;
+            let mut overlap_pairs = 0_usize;
             while i + length < tail.len()
                 && j + length < head.len()
                 && tail[i + length] == head[j + length]
                 && !tail[i + length].is_empty()
                 && words_temporally_compatible(&tail_words[i + length], &head_words[j + length])
             {
+                if words_spans_overlap(&tail_words[i + length], &head_words[j + length]) {
+                    overlap_pairs += 1;
+                }
                 dist += (tail_words[i + length].start_s - head_words[j + length].start_s).abs();
                 length += 1;
+            }
+            if length >= MIN_AGREEMENT_WORDS && overlap_pairs < MIN_AGREEMENT_WORDS {
+                continue;
             }
             let better = match length.cmp(&best.2) {
                 std::cmp::Ordering::Greater => true,
@@ -565,14 +591,14 @@ fn append_with_seam_attachment(merged: &mut Vec<Word>, next: &[Word]) {
 }
 
 /// Trailing sentence punctuation only, stopping BEFORE any digit-attached
-/// unit mark (`10"`, `6'`) so `10".` reports `"."` and `10"` reports `""`
-/// (preventing `set 10".` + `set 10" off` -> `set 10"" off`).
+/// unit mark (`10"`, `6'`, `10''`, `10”`, `6’`) so `10".` reports `"."` and
+/// `10"` reports `""` (preventing `set 10".` + `set 10" off` -> `set 10"" off`).
 fn trailing_sentence_punct(text: &str) -> String {
     let chars: Vec<char> = text.chars().collect();
     let mut start = chars.len();
     while start > 0 {
         let ch = chars[start - 1];
-        if matches!(ch, '"' | '\'') && start >= 2 && chars[start - 2].is_ascii_digit() {
+        if ends_with_digit_attached_unit(&chars, 0, start) {
             break;
         }
         if is_sentence_edge_punct(ch) {
@@ -584,16 +610,18 @@ fn trailing_sentence_punct(text: &str) -> String {
     chars[start..].iter().collect()
 }
 
-/// True when the leading token of `next` cannot splice cleanly onto `merged`
-/// (explicitly marked standalone closing punctuation like `we can. , Next`,
-/// conflicting markerless closing punctuation like `done., Next`, or a
-/// markerless lexical/numeric continuation fragment like `walking ed`).
+/// True when the leading token(s) of `next` cannot splice cleanly onto `merged`
+/// (explicitly marked standalone closing punctuation like `we can. , Next` or
+/// `, Next` after an empty window, markerless closing punctuation followed by
+/// another closing punctuation token like `done. , Next`, conflicting
+/// markerless closing punctuation like `done., Next`, or a markerless
+/// lexical/numeric continuation fragment like `walking ed`).
 fn has_invalid_seam_continuation(merged: &[Word], next: &[Word]) -> bool {
     let Some(first) = next.first() else {
         return false;
     };
     if is_closing_punct_only(&first.text) {
-        if !first.attached_to_previous {
+        if !first.attached_to_previous || merged.is_empty() {
             return true;
         }
         if let Some(last) = merged.last() {
@@ -602,8 +630,19 @@ fn has_invalid_seam_continuation(merged: &[Word], next: &[Word]) -> bool {
                 return true;
             }
         }
+        if let Some(second) = next.get(1) {
+            if is_closing_punct_only(&second.text) || second.attached_to_previous {
+                return true;
+            }
+        }
     } else if first.attached_to_previous {
         return true;
+    } else if first.text.chars().all(is_sentence_edge_punct) {
+        if let Some(second) = next.get(1) {
+            if is_closing_punct_only(&second.text) && !second.attached_to_previous {
+                return true;
+            }
+        }
     }
     false
 }
@@ -774,9 +813,10 @@ pub fn merge_words_at_cut(
     if prev.is_empty() {
         // Distinguish a genuine first window (`overlap_start_s == 0 && cut_info.is_none()`)
         // from an empty preceding window whose next window opens with a markerless
-        // fragment (`ed now`) — request full decoding for the latter.
+        // fragment (`ed now`) or standalone closing punctuation (`, Next`) —
+        // request full decoding for the latter.
         if (overlap_start_s > 0.0 || cut_info.is_some())
-            && next.first().is_some_and(|w| w.attached_to_previous)
+            && has_invalid_seam_continuation(&[], next)
         {
             return (next.to_vec(), SeamOutcome::Disagreed);
         }
@@ -839,22 +879,33 @@ pub fn merge_words_at_cut(
         let has_extra_overlap_right = unmatched_right_in_overlap
             .iter()
             .any(|w| !is_discardable_edge_punct(&w.text) || w.text == ".");
-        if !has_non_discardable_word(discarded_left)
+        if discarded_left.len() <= 1
+            && !has_non_discardable_word(discarded_left)
             && !has_non_discardable_word(discarded_right)
             && !has_extra_overlap_right
         {
             let mut merged = prev[..left_match_end].to_vec();
             let right_after_match = &next[j + length..];
             let mut punct_decision = PunctDecision::Resolved;
-            if left_match_end == prev.len() {
-                if let Some(last_kept) = merged.last_mut() {
-                    punct_decision = adopt_continuation_punctuation(
-                        last_kept,
-                        &next[j + length - 1],
-                        right_after_match,
-                        cut_info,
-                    );
+            if let Some(last_kept) = merged.last_mut() {
+                // If `prev` emitted a standalone trailing sentence-punctuation
+                // token immediately after the matched word (`["we", "can", "."]`),
+                // fold it onto `last_kept` before reconciling against `right`
+                // so terminal punctuation present on both sides never vanishes.
+                if let [punct_word] = discarded_left {
+                    if is_closing_punct_only(&punct_word.text)
+                        && trailing_sentence_punct(&last_kept.text).is_empty()
+                    {
+                        last_kept.text.push_str(&punct_word.text);
+                        last_kept.end_s = last_kept.end_s.max(punct_word.end_s);
+                    }
                 }
+                punct_decision = adopt_continuation_punctuation(
+                    last_kept,
+                    &next[j + length - 1],
+                    right_after_match,
+                    cut_info,
+                );
             }
             let bad_continuation = has_invalid_seam_continuation(&merged, right_after_match);
             append_with_seam_attachment(&mut merged, right_after_match);
@@ -920,6 +971,7 @@ pub fn merge_words_at_cut(
 fn leading_repeat(kept_tail: &[Word], next_head: &[Word]) -> usize {
     let limit = kept_tail.len().min(next_head.len());
     for count in (1..=limit).rev() {
+        let mut overlap_pairs = 0_usize;
         let matches = kept_tail[kept_tail.len() - count..]
             .iter()
             .zip(next_head[..count].iter())
@@ -931,16 +983,13 @@ fn leading_repeat(kept_tail: &[Word], next_head: &[Word]) -> usize {
                 {
                     return false;
                 }
-                if count == 1 {
-                    // Require touching or overlapping spans (zero slack) for an
-                    // isolated 1-word repeat so disjoint 80 ms occurrences
-                    // (e.g. 116 ms apart) never collapse.
-                    left.start_s <= right.end_s && right.start_s <= left.end_s
-                } else {
-                    true
+                if words_spans_overlap(left, right) {
+                    overlap_pairs += 1;
                 }
+                true
             });
-        if matches {
+        let required_overlaps = count.min(MIN_AGREEMENT_WORDS);
+        if matches && overlap_pairs >= required_overlaps {
             return count;
         }
     }
@@ -1924,5 +1973,102 @@ mod tests {
             cut,
         );
         assert_eq!(o_agreed_marked_comma, SeamOutcome::Disagreed);
+
+        // Astra reverify2 J & M:
+        // 1. Disjoint 2-word runs must NOT merge as Agreed (both simultaneous 0-duration and staggered).
+        let (_, o_disjoint_2word_sim) = merge_words_at_cut(
+            &[Word::new("go", 5.60, 5.60), Word::new("now", 5.60, 5.68)],
+            &[
+                Word::new("go", 5.476, 5.476),
+                Word::new("now", 5.476, 5.556),
+                Word::new("please", 6.356, 6.436),
+            ],
+            4.516,
+            cut,
+        );
+        assert_eq!(o_disjoint_2word_sim, SeamOutcome::Disagreed);
+
+        let (_, o_disjoint_2word_stag) = merge_words_at_cut(
+            &[Word::new("go", 5.60, 5.68), Word::new("now", 5.68, 5.76)],
+            &[
+                Word::new("go", 5.436, 5.516),
+                Word::new("now", 5.516, 5.596),
+                Word::new("please", 6.356, 6.436),
+            ],
+            4.516,
+            cut,
+        );
+        assert_eq!(o_disjoint_2word_stag, SeamOutcome::Disagreed);
+
+        // 2. Single vs double ASCII apostrophe units (`10'` vs `10''`) must disagree;
+        //    curly quote unit marks (`10”.` + `10”`) must strip `.` without doubling `”`.
+        let (_, o_foot_vs_inch_ascii) = merge_words_at_cut(
+            &[Word::new("set", 5.60, 5.76), Word::new("10'", 5.84, 6.00)],
+            &[
+                Word::new("set", 5.636, 5.796),
+                Word::new("10''", 5.876, 6.036),
+                Word::new("off", 6.20, 6.32),
+            ],
+            4.516,
+            cut,
+        );
+        assert_eq!(o_foot_vs_inch_ascii, SeamOutcome::Disagreed);
+
+        let (m_curly_unit, o_curly_unit) = merge_words_at_cut(
+            &[Word::new("set", 5.60, 5.76), Word::new("10”.", 5.84, 6.00)],
+            &[
+                Word::new("set", 5.636, 5.796),
+                Word::new("10”", 5.876, 6.036),
+                Word::new("off", 6.20, 6.32),
+            ],
+            4.516,
+            cut,
+        );
+        assert_eq!(o_curly_unit, SeamOutcome::Agreed { words: 2 });
+        assert_eq!(words_to_text(&m_curly_unit), "set 10” off");
+
+        // 3. Marked comma after empty preceding window -> Disagreed.
+        let (_, o_empty_marked_comma) = merge_words_at_cut(
+            &[],
+            &[
+                Word::new(",", 6.116, 6.196),
+                Word::new("Next", 6.596, 6.676),
+            ],
+            4.516,
+            cut,
+        );
+        assert_eq!(o_empty_marked_comma, SeamOutcome::Disagreed);
+
+        // 4. Markerless period followed by marked comma (`done. , Next`) -> Disagreed.
+        let mut bare_dot = Word::new(".", 6.116, 6.196);
+        bare_dot.attached_to_previous = true;
+        let (_, o_double_bare) = merge_words_at_cut(
+            &[Word::new("done", 4.00, 4.08)],
+            &[
+                bare_dot,
+                Word::new(",", 6.196, 6.276),
+                Word::new("Next", 6.596, 6.676),
+            ],
+            4.516,
+            cut,
+        );
+        assert_eq!(o_double_bare, SeamOutcome::Disagreed);
+
+        // 5. Left standalone `.` + right attached `can.` must keep terminal `.` (`we can.`).
+        let (m_standalone_dot, o_standalone_dot) = merge_words_at_cut(
+            &[
+                Word::new("we", 4.80, 4.88),
+                Word::new("can", 5.20, 5.28),
+                Word::new(".", 5.36, 5.44),
+            ],
+            &[
+                Word::new("we", 4.836, 4.916),
+                Word::new("can.", 5.236, 5.396),
+            ],
+            4.516,
+            cut,
+        );
+        assert_eq!(o_standalone_dot, SeamOutcome::Agreed { words: 2 });
+        assert_eq!(words_to_text(&m_standalone_dot), "we can.");
     }
 }
