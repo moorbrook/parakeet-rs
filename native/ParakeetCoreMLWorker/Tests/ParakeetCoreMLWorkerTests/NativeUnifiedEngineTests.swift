@@ -224,7 +224,7 @@ struct NativeUnifiedEngineTests {
             "\u{2581}be", "fore", "\u{2581}he", "ight", "*", "=", "_",
             "\u{2581}you", "\u{2581}say", "8", "ach", "ine", "\u{2581}by",
             "\u{2581}any", "one", "\u{2581}yet", "\u{2581}C", "al", "c", "ul",
-            "ate", "\u{2581}min", "us", "\u{2581}ent",
+            "ate", "\u{2581}min", "us", "\u{2581}ent", "\u{2581}at",
         ]
         var vocab: [Int: String] = [:]
         var idOf: [String: Int] = [:]
@@ -893,6 +893,103 @@ struct NativeUnifiedEngineTests {
                 [("\u{2581}the", 185), ("\u{2581}m", 187), ("ach", 187), ("ine", 187)]
             ) == "the machine"
         )
+        // Astra reverify6 P1 regressions:
+        // A1: direct +31.5 / notify +31.5 (`do not@184->185` already anchored + clipped `not@186` of `notify@187`)
+        #expect(
+            mergeChunkPair(
+                [
+                    ("\u{2581}con", 169), ("tin", 170), ("ue", 170), (".", 178),
+                    ("\u{2581}P", 180), ("le", 180), ("ase", 180),
+                    ("\u{2581}do", 183), ("\u{2581}not", 184), ("\u{2581}not", 186),
+                ],
+                [
+                    ("\u{2581}con", 171), ("tin", 171), ("ue", 171), (",", 179),
+                    ("\u{2581}P", 181), ("le", 181), ("ase", 181),
+                    ("\u{2581}do", 183), ("\u{2581}not", 185),
+                    ("\u{2581}not", 187), ("if", 188), ("y", 188), ("\u{2581}any", 192), ("one", 193),
+                ]
+            ) == "continue. Please do not notify anyone"
+        )
+        // A2: twice +17.625 (`we can go.@186` vs `we cannot@191 go@194 now@197`)
+        #expect(
+            mergeChunkPair(
+                [
+                    ("\u{2581}No", 180), (",", 181), ("\u{2581}no", 183), (",", 184),
+                    ("\u{2581}we", 185), ("\u{2581}can", 186), ("\u{2581}go", 186), (".", 186),
+                ],
+                [
+                    ("\u{2581}No", 181), (",", 182), ("\u{2581}no", 184), (",", 187),
+                    ("\u{2581}we", 190), ("\u{2581}can", 191), ("not", 192),
+                    ("\u{2581}go", 194), ("\u{2581}now", 197),
+                ]
+            ) == "No, no, we cannot go now"
+        )
+        // B1: repeat +36 & twono +35.25 (sentence-pause `.` on `continue.` before `No`)
+        #expect(
+            mergeChunkPair(
+                [
+                    ("\u{2581}con", 174), ("tin", 174), ("ue", 174), (".", 183),
+                    ("\u{2581}No", 185),
+                ],
+                [
+                    ("\u{2581}con", 175), ("tin", 175), ("ue", 175), (".", 183),
+                    ("\u{2581}No", 187), (",", 188), ("\u{2581}no", 189), (",", 191), ("\u{2581}do", 193),
+                ]
+            ) == "continue. No, no, do"
+        )
+        #expect(
+            mergeChunkPair(
+                [
+                    ("\u{2581}con", 173), ("tin", 173), ("ue", 173), (".", 182),
+                    ("\u{2581}No", 184), (",", 186),
+                ],
+                [
+                    ("\u{2581}con", 174), ("tin", 174), ("ue", 175), (".", 182),
+                    ("\u{2581}No", 186), (",", 187), ("\u{2581}no", 188), (",", 190), ("\u{2581}lea", 192), ("ve", 192),
+                ]
+            ) == "continue. No, no, leave"
+        )
+        // B2: punct +3.875 (`$1` -> `$100` currency-prefixed numeric clip)
+        #expect(
+            mergeAndRender(
+                [("\u{2581}at", 182), ("\u{2581}", 184), ("$", 184), ("1", 184)],
+                [("\u{2581}at", 183), ("\u{2581}", 185), ("$", 185), ("1", 185), ("0", 187), ("0", 187)]
+            ) == "at $100"
+        )
+        // C1: fresh-subtract +21.25 (`8` + `min@186` vs `8-2@185..191`)
+        #expect(
+            mergeChunkPair(
+                [
+                    ("\u{2581}C", 177), ("al", 177), ("c", 178), ("ul", 178), ("ate", 178),
+                    ("\u{2581}", 184), ("8", 184), ("\u{2581}min", 186),
+                ],
+                [
+                    ("\u{2581}C", 178), ("al", 178), ("c", 179), ("ul", 179), ("ate", 179),
+                    ("\u{2581}", 185), ("8", 185), ("-", 187), ("2", 191), ("\u{2581}and", 194),
+                ]
+            ) == "Calculate 8-2 and"
+        )
+        // C2: 4..6-word compound expressions & shared-char multi-symbol (`-$` vs `$5`)
+        let compExpr = mergeAndRender(
+            [("\u{2581}set", 163), ("\u{2581}", 168), ("5", 168), ("%", 169), ("-", 170), ("2", 171), ("%", 172), ("\u{2581}now", 185)],
+            [("\u{2581}set", 163), ("\u{2581}", 167), ("5", 167), ("\u{2581}", 168), ("%", 168), ("\u{2581}", 169), ("-", 169), ("2", 170), ("\u{2581}", 171), ("%", 171), ("\u{2581}now", 185)]
+        )
+        #expect(compExpr == "set 5%-2% now" || compExpr == "set 5 % -2 % now")
+        let lossExpr = mergeAndRender(
+            [("\u{2581}set", 163), ("\u{2581}", 168), ("-", 168), ("\u{2581}", 169), ("$", 169), ("5", 170), ("\u{2581}now", 185)],
+            [("\u{2581}set", 163), ("\u{2581}", 169), ("-", 169), ("$", 170), ("\u{2581}", 171), ("5", 171), ("\u{2581}now", 185)]
+        )
+        #expect(lossExpr == "set - $5 now" || lossExpr == "set -$ 5 now")
+        let diffExpr = mergeAndRender(
+            [("\u{2581}set", 163), ("\u{2581}", 174), ("8", 174), ("\u{2581}", 175), ("-", 175), ("\u{2581}", 176), ("2", 176), ("-", 177), ("1", 178), ("\u{2581}now", 185)],
+            [("\u{2581}set", 163), ("\u{2581}", 173), ("8", 173), ("-", 174), ("2", 175), ("\u{2581}", 176), ("-", 176), ("\u{2581}", 177), ("1", 177), ("\u{2581}now", 185)]
+        )
+        #expect(diffExpr.replacingOccurrences(of: " ", with: "") == "set8-2-1now")
+        let negDiffExpr = mergeAndRender(
+            [("\u{2581}set", 163), ("\u{2581}", 168), ("-", 168), ("\u{2581}", 169), ("8", 169), ("-", 170), ("2", 171), ("\u{2581}now", 185)],
+            [("\u{2581}set", 163), ("\u{2581}", 167), ("-", 167), ("8", 168), ("\u{2581}", 169), ("-", 169), ("\u{2581}", 170), ("2", 170), ("\u{2581}now", 185)]
+        )
+        #expect(negDiffExpr.replacingOccurrences(of: " ", with: "") == "set-8-2now")
 
         // Astra final L (M9 regression): adopted punct updates word metadata so leading `.` does not double
         let doublePunctRes = mergeAndInspect(

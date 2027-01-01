@@ -747,6 +747,13 @@ final class NativeUnifiedEngine {
         // repeats like `we No,` + `we no go` stay distinct.
         func wordsMatch(_ l: IndexedWord, _ r: IndexedWord) -> Bool {
             guard !l.word.isPunctOnly, !r.word.isPunctOnly else { return false }
+            if isPureExpressionOperator(l.word) || isPureExpressionOperator(r.word) {
+                if hasNearbyCompoundExpression(at: l.wordIndex, in: leftWords)
+                    || hasNearbyCompoundExpression(at: r.wordIndex, in: rightWords)
+                {
+                    return false
+                }
+            }
             guard l.word.core == r.word.core else { return false }
             let delta = abs(l.word.lexicalStartFrame - r.word.lexicalStartFrame)
             return delta <= maxMatchFrameDelta
@@ -857,8 +864,8 @@ final class NativeUnifiedEngine {
                 if overlapLeft[li].wordIndex + 1 == nextL.wordIndex
                     && overlapRight[ri].wordIndex + 1 == nextR.wordIndex
                 {
-                    let gapL = nextL.word.lexicalStartFrame - lw.lexicalEndFrame
-                    let gapR = nextR.word.lexicalStartFrame - rw.lexicalEndFrame
+                    let gapL = max(0, nextL.word.lexicalStartFrame - lw.endFrame)
+                    let gapR = max(0, nextR.word.lexicalStartFrame - rw.endFrame)
                     if min(gapL, gapR) <= localGapLimit {
                         hasFollowingNeighbor = true
                     }
@@ -872,8 +879,8 @@ final class NativeUnifiedEngine {
                 if prevL.wordIndex + 1 == overlapLeft[li].wordIndex
                     && prevR.wordIndex + 1 == overlapRight[ri].wordIndex
                 {
-                    let gapL = lw.lexicalStartFrame - prevL.word.lexicalEndFrame
-                    let gapR = rw.lexicalStartFrame - prevR.word.lexicalEndFrame
+                    let gapL = max(0, lw.lexicalStartFrame - prevL.word.endFrame)
+                    let gapR = max(0, rw.lexicalStartFrame - prevR.word.endFrame)
                     if min(gapL, gapR) <= localGapLimit {
                         // A trailing punctuated word whose punctuation vanished
                         // on `right` (`we@181 No,@185` vs `we@181 no@189`,
@@ -940,8 +947,32 @@ final class NativeUnifiedEngine {
         leftSpan: inout [StreamWord],
         rightSpan: inout [StreamWord],
         overlapEndFrame: Int,
-        isTruncatedLeftChunk: Bool = false
+        isTruncatedLeftChunk: Bool = false,
+        lastLeftAnchorCore: String? = nil
     ) {
+        // On a truncated non-final 15 s chunk, drop a final-frame two-word
+        // hallucinated prefix+echo guess (`we can go.@186` vs `we cannot@191 go@194`
+        // in `twice +17.625`) without ever touching standalone negations.
+        if isTruncatedLeftChunk, leftSpan.count >= 2, rightSpan.count >= 2 {
+            let lw0 = leftSpan[leftSpan.count - 2]
+            let lw1 = leftSpan[leftSpan.count - 1]
+            let rw0 = rightSpan[0]
+            let rw1 = rightSpan[1]
+            if lw0.lexicalEndFrame >= overlapEndFrame
+                && lw1.lexicalEndFrame >= overlapEndFrame
+                && !standaloneNegationWords.contains(lw0.core)
+                && !standaloneNegationWords.contains(lw1.core)
+                && !hasTrailingSentencePunct(lw0.text)
+                && isClippedPrefixFragment(lw0, of: rw0)
+                && lw1.core == rw1.core
+                && rw0.lexicalStartFrame >= lw0.lexicalStartFrame
+                && rw0.lexicalStartFrame <= lw0.lexicalEndFrame + 5
+            {
+                leftSpan.removeLast(2)
+                return
+            }
+        }
+
         guard let lw = leftSpan.last, let rw = rightSpan.first else { return }
         guard rw.lexicalStartFrame >= lw.lexicalStartFrame else { return }
 
@@ -960,7 +991,11 @@ final class NativeUnifiedEngine {
             lw.endFrame >= overlapEndFrame - (isDottedLiteralPrefix ? 4 : 2)
         guard nearLeftCut else { return }
 
-        let isNumericPrefix = lw.core.first?.isNumber == true
+        let isNumericPrefix =
+            lw.core.first?.isNumber == true
+            || (lw.core.count >= 2
+                && (lw.core.first == "$" || lw.core.first == "-" || lw.core.first == "+")
+                && lw.core.dropFirst().first?.isNumber == true)
         let numericClippedPrefix = isNumericPrefix
             && (!hasTrailingSentencePunct(lw.text) || isDottedLiteralPrefix)
             && rw.lexicalStartFrame <= lw.lexicalEndFrame + 3
@@ -974,10 +1009,21 @@ final class NativeUnifiedEngine {
                 && lw.lexicalEndFrame >= overlapEndFrame - 1
                 && rw.lexicalStartFrame <= lw.lexicalEndFrame + 2)
 
+        // Standalone negations (`not`, `no`, ...) are never dropped as prefixes
+        // UNLESS either `rw` directly overlaps `lw` OR, on a truncated chunk,
+        // the immediately preceding anchor already matched that exact negation
+        // (`do not@184->185` + cut-edge clipped `not@186` of `notify@187`).
+        let safeForNegation =
+            !standaloneNegationWords.contains(lw.core)
+            || rw.lexicalStartFrame < lw.lexicalEndFrame
+            || (isTruncatedLeftChunk
+                && lastLeftAnchorCore == lw.core
+                && lw.lexicalEndFrame >= overlapEndFrame
+                && rw.lexicalStartFrame <= lw.lexicalEndFrame)
+
         let alphabeticClippedPrefix = !isNumericPrefix
             && !hasTrailingSentencePunct(lw.text)
-            && (!standaloneNegationWords.contains(lw.core)
-                || rw.lexicalStartFrame < lw.lexicalEndFrame)
+            && safeForNegation
             && alphaAtCut
             && isClippedPrefixFragment(lw, of: rw)
 
@@ -1187,24 +1233,53 @@ final class NativeUnifiedEngine {
         "-", "+", "*", "/", "%", "$", "=", "_",
     ]
 
-    /// Canonical key for a 1..3-word numeric/operator expression span so split
-    /// vs grouped encodings (`8` + `-2` vs `8-` + `2`, `5` + `%` vs `5%`,
-    /// `-` + `5` vs `-5`, `8` + `minus` + `2` vs `8-2`) match atomically as one
-    /// contested cluster without dropping operators or duplicating operands.
-    private static func canonicalExpressionKey(_ words: ArraySlice<StreamWord>) -> String? {
+    private static func isPureExpressionOperator(_ word: StreamWord) -> Bool {
+        !word.core.isEmpty && word.core.allSatisfy { expressionOperatorChars.contains($0) }
+    }
+
+    private static func hasNearbyCompoundExpression(at wordIndex: Int, in words: [StreamWord]) -> Bool {
+        let lo = max(0, wordIndex - 2)
+        let hi = min(words.count - 1, wordIndex + 2)
+        guard lo <= hi else { return false }
+        for idx in lo...hi {
+            let core = words[idx].core
+            if core.contains(where: { expressionOperatorChars.contains($0) })
+                && core.contains(where: \.isNumber)
+            {
+                return true
+            }
+        }
+        return false
+    }
+
+    /// Canonical key for a 1..6-word numeric/operator expression span (or pure
+    /// multi-operator split like `%-` vs `%` + `-`, `-$` vs `-` + `$`) so split
+    /// vs grouped encodings reconcile atomically without dropping operators or
+    /// duplicating operands.
+    private static func canonicalExpressionKey(
+        _ words: ArraySlice<StreamWord>,
+        allowClippedTrailingOperator: Bool = false
+    ) -> String? {
         guard !words.isEmpty else { return nil }
         var hasDigit = false
         for w in words where w.core.contains(where: \.isNumber) {
             hasDigit = true
             break
         }
-        guard hasDigit else { return nil }
+        let allPureOperators = words.allSatisfy { w in
+            !w.core.isEmpty && w.core.allSatisfy { expressionOperatorChars.contains($0) }
+        }
+        guard hasDigit || allPureOperators else { return nil }
         var out = ""
-        for w in words {
+        for (offset, w) in words.enumerated() {
+            let isLast = offset == words.count - 1
             switch w.core {
             case "minus": out += "-"
             case "plus": out += "+"
             case "percent": out += "%"
+            case "min" where allowClippedTrailingOperator && isLast: out += "-"
+            case "pl" where allowClippedTrailingOperator && isLast: out += "+"
+            case "per" where allowClippedTrailingOperator && isLast: out += "%"
             default: out += w.core
             }
         }
@@ -1218,24 +1293,43 @@ final class NativeUnifiedEngine {
         leftLex: [StreamWord],
         li: Int,
         rightLex: [StreamWord],
-        ri: Int
-    ) -> (Int, Int)? {
-        let maxA = min(3, leftLex.count - li)
-        let maxB = min(3, rightLex.count - ri)
+        ri: Int,
+        overlapEndFrame: Int
+    ) -> (Int, Int, Bool)? {
+        let maxA = min(6, leftLex.count - li)
+        let maxB = min(6, rightLex.count - ri)
         guard maxA >= 1, maxB >= 1 else { return nil }
         for a in stride(from: maxA, through: 1, by: -1) {
             let leftRun = leftLex[li..<(li + a)]
-            guard let keyL = canonicalExpressionKey(leftRun) else { continue }
+            let atLeftCut =
+                li + a == leftLex.count && leftRun.last!.endFrame >= overlapEndFrame - 1
+            let exactKeyL = canonicalExpressionKey(leftRun)
+            let clippedKeyL =
+                atLeftCut
+                ? canonicalExpressionKey(leftRun, allowClippedTrailingOperator: true)
+                : nil
+            guard exactKeyL != nil || clippedKeyL != nil else { continue }
             for b in stride(from: maxB, through: 1, by: -1) {
-                guard a + b > 2 else { continue }
                 let rightRun = rightLex[ri..<(ri + b)]
-                guard let keyR = canonicalExpressionKey(rightRun), keyL == keyR else { continue }
+                guard let keyR = canonicalExpressionKey(rightRun) else { continue }
                 let startDiff = abs(
                     leftRun.first!.lexicalStartFrame - rightRun.first!.lexicalStartFrame)
-                let endDiff = abs(
-                    leftRun.last!.lexicalEndFrame - rightRun.last!.lexicalEndFrame)
-                if startDiff <= 4 && endDiff <= 4 {
-                    return (a, b)
+                if let keyL = exactKeyL,
+                    keyL == keyR,
+                    a + b > 2 || (a == 1 && b == 1 && isPureExpressionOperator(leftRun.first!))
+                {
+                    let endDiff = abs(
+                        leftRun.last!.lexicalEndFrame - rightRun.last!.lexicalEndFrame)
+                    if startDiff <= 4 && endDiff <= 4 {
+                        return (a, b, false)
+                    }
+                }
+                if let keyL = clippedKeyL,
+                    keyR.count > keyL.count,
+                    keyR.hasPrefix(keyL),
+                    startDiff <= 3
+                {
+                    return (a, b, true)
                 }
             }
         }
@@ -1270,17 +1364,17 @@ final class NativeUnifiedEngine {
         let leftLex = rawLeftLex.filter { lw in
             hasAlphanumericChar(lw)
                 || !rawRightLex.contains { rw in
-                    hasAlphanumericChar(rw)
+                    rw.core.contains(where: \.isLetter)
                         && lexicalIntervalsOverlap(lw, rw)
-                        && !rw.text.contains(lw.core)
+                        && !lw.core.contains(where: { rw.text.contains($0) })
                 }
         }
         let rightLex = rawRightLex.filter { rw in
             hasAlphanumericChar(rw)
                 || !rawLeftLex.contains { lw in
-                    hasAlphanumericChar(lw)
+                    lw.core.contains(where: \.isLetter)
                         && lexicalIntervalsOverlap(lw, rw)
-                        && !lw.text.contains(rw.core)
+                        && !rw.core.contains(where: { lw.text.contains($0) })
                 }
         }
 
@@ -1301,20 +1395,26 @@ final class NativeUnifiedEngine {
         var ri = 0
 
         while li < leftLex.count && ri < rightLex.count {
-            if let (a, b) = matchEquivalentExpressionRun(
-                leftLex: leftLex, li: li, rightLex: rightLex, ri: ri)
+            if let (a, b, forceRight) = matchEquivalentExpressionRun(
+                leftLex: leftLex, li: li, rightLex: rightLex, ri: ri,
+                overlapEndFrame: overlapEndFrame)
             {
                 let clusterL = Array(leftLex[li..<(li + a)])
                 let clusterR = Array(rightLex[ri..<(ri + b)])
                 li += a
                 ri += b
-                let leftMargin2 =
-                    2 * overlapEndFrame
-                    - (clusterL.first!.lexicalStartFrame + clusterL.last!.lexicalEndFrame)
-                let rightMargin2 =
-                    (clusterR.first!.lexicalStartFrame + clusterR.last!.lexicalEndFrame)
-                    - 2 * overlapStartFrame
-                let chooseRight = rightMargin2 > leftMargin2
+                let chooseRight: Bool
+                if forceRight {
+                    chooseRight = true
+                } else {
+                    let leftMargin2 =
+                        2 * overlapEndFrame
+                        - (clusterL.first!.lexicalStartFrame + clusterL.last!.lexicalEndFrame)
+                    let rightMargin2 =
+                        (clusterR.first!.lexicalStartFrame + clusterR.last!.lexicalEndFrame)
+                        - 2 * overlapStartFrame
+                    chooseRight = rightMargin2 > leftMargin2
+                }
                 if chooseRight {
                     for w in clusterR {
                         result.append(MergedWord(word: w, fromLeft: false, fromRight: true))
@@ -1512,7 +1612,8 @@ final class NativeUnifiedEngine {
                 leftSpan: &leftSuffix,
                 rightSpan: &rightSuffix,
                 overlapEndFrame: overlapEndFrame,
-                isTruncatedLeftChunk: isTruncatedLeftChunk
+                isTruncatedLeftChunk: isTruncatedLeftChunk,
+                lastLeftAnchorCore: leftWords[lastLeft].core
             )
             result.append(
                 contentsOf: reconcileWordSpans(
