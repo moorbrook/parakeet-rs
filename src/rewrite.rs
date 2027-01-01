@@ -79,6 +79,18 @@ pub struct ModelChoice<'a> {
 /// `vocabulary` is the user's custom terms, passed so the rewrite keeps
 /// their spelling.
 pub fn rewrite(raw: &str, model: ModelChoice<'_>, vocabulary: &[String]) -> Outcome {
+    rewrite_guarded(raw, model, vocabulary, || true)
+}
+
+/// Rewrite `raw` through the running OpenCode service within [`DEADLINE`],
+/// checking `can_dispatch` immediately before every `POST` (after service
+/// discovery and before any `/api/generate` fallback after `404`).
+pub fn rewrite_guarded(
+    raw: &str,
+    model: ModelChoice<'_>,
+    vocabulary: &[String],
+    mut can_dispatch: impl FnMut() -> bool,
+) -> Outcome {
     if raw.trim().is_empty() {
         return Outcome::Raw("empty transcript".to_string());
     }
@@ -86,11 +98,20 @@ pub fn rewrite(raw: &str, model: ModelChoice<'_>, vocabulary: &[String]) -> Outc
     let Some(service) = state_dir().and_then(|dir| find_in(&dir, started, DEADLINE)) else {
         return Outcome::Raw("OpenCode isn't running".to_string());
     };
-    rewrite_with(&service, raw, model, vocabulary, started, DEADLINE)
+    rewrite_with_guard(
+        &service,
+        raw,
+        model,
+        vocabulary,
+        started,
+        DEADLINE,
+        &mut can_dispatch,
+    )
 }
 
 /// The decision, against a known service: only a 200 answer carrying
 /// non-empty text is a rewrite; everything else keeps the raw transcript.
+#[cfg(test)]
 fn rewrite_with(
     service: &Service,
     raw: &str,
@@ -99,7 +120,26 @@ fn rewrite_with(
     started: Instant,
     deadline: Duration,
 ) -> Outcome {
-    match generate(service, &prompt(raw, vocabulary), model, started, deadline) {
+    rewrite_with_guard(service, raw, model, vocabulary, started, deadline, &mut || true)
+}
+
+fn rewrite_with_guard(
+    service: &Service,
+    raw: &str,
+    model: ModelChoice<'_>,
+    vocabulary: &[String],
+    started: Instant,
+    deadline: Duration,
+    can_dispatch: &mut dyn FnMut() -> bool,
+) -> Outcome {
+    match generate(
+        service,
+        &prompt(raw, vocabulary),
+        model,
+        started,
+        deadline,
+        can_dispatch,
+    ) {
         Ok(text) if !text.trim().is_empty() => Outcome::Rewritten(text.trim().to_string()),
         Ok(_) => Outcome::Raw("OpenCode returned empty text".to_string()),
         Err(error) => Outcome::Raw(format!("{error:#}")),
@@ -152,6 +192,7 @@ fn generate(
     model: ModelChoice<'_>,
     started: Instant,
     deadline: Duration,
+    can_dispatch: &mut dyn FnMut() -> bool,
 ) -> Result<String> {
     let model = match model.key.trim() {
         "" => None,
@@ -171,6 +212,9 @@ fn generate(
     let body = serde_json::to_vec(&Request { prompt, model })?;
     let mut response = None;
     for route in GENERATE_ROUTES {
+        if !can_dispatch() {
+            bail!("rewrite authorization revoked before POST {route}");
+        }
         let attempt = service.request("POST", route, Some(&body), started, deadline)?;
         let missing = attempt.status == 404;
         response = Some(attempt);
@@ -705,6 +749,49 @@ mod tests {
         );
         let received = server.join().unwrap();
         assert!(received[1].starts_with("POST /api/generate HTTP/1.1\r\n"));
+    }
+
+    #[test]
+    fn dispatch_guard_blocks_initial_post_and_fallback_post_after_404() {
+        // Guard false before first POST sends zero requests.
+        let (service, server) = serve(vec![]);
+        let mut checks = 0usize;
+        let outcome = rewrite_with_guard(
+            &service,
+            RAW,
+            MODEL,
+            &[],
+            Instant::now(),
+            Duration::from_secs(5),
+            &mut || {
+                checks += 1;
+                false
+            },
+        );
+        assert_eq!(checks, 1);
+        assert!(matches!(outcome, Outcome::Raw(ref r) if r.contains("revoked")));
+        assert!(server.join().unwrap().is_empty());
+
+        // Guard true for first POST (404), false before fallback POST -> only 1 POST sent.
+        let (service2, server2) = serve(vec![Some((404, r#"{"message":"not found"}"#))]);
+        let mut checks2 = 0usize;
+        let outcome2 = rewrite_with_guard(
+            &service2,
+            RAW,
+            MODEL,
+            &[],
+            Instant::now(),
+            Duration::from_secs(5),
+            &mut || {
+                checks2 += 1;
+                checks2 == 1
+            },
+        );
+        assert_eq!(checks2, 2);
+        assert!(matches!(outcome2, Outcome::Raw(ref r) if r.contains("revoked")));
+        let received2 = server2.join().unwrap();
+        assert_eq!(received2.len(), 1);
+        assert!(received2[0].starts_with("POST /api/experimental/generate HTTP/1.1\r\n"));
     }
 
     #[test]

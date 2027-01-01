@@ -222,6 +222,7 @@ struct NativeUnifiedEngineTests {
             "\u{2581}it", "\u{2581}ord", "er",
             "wn", "\u{2581}con", "tin", "ue", "\u{2581}app", "ro", "v", "al",
             "\u{2581}be", "fore", "\u{2581}he", "ight", "*", "=", "_",
+            "\u{2581}you", "\u{2581}say", "8", "ach", "ine", "\u{2581}by",
         ]
         var vocab: [Int: String] = [:]
         var idOf: [String: Int] = [:]
@@ -273,6 +274,34 @@ struct NativeUnifiedEngineTests {
                 overlapStartFrame: overlapStartFrame,
                 overlapEndFrame: overlapEndFrame
             ).text
+        }
+        func mergeChunkPair(
+            _ left: [(String, Int)],
+            _ right: [(String, Int)],
+            overlapStartFrame: Int = 162,
+            overlapEndFrame: Int = 187
+        ) -> String {
+            let trimmedLeft = NativeUnifiedEngine.trimChunkRightCliff(
+                seq(left),
+                cliffFrame: overlapEndFrame - 3,
+                wordStartTokenIds: starts,
+                vocabulary: vocab,
+                caseVariantIds: caseMap
+            )
+            var merged = NativeUnifiedEngine.mergeChunks(
+                trimmedLeft, seq(right),
+                frameDuration: 0.08,
+                overlapSeconds: 2.0,
+                wordStartTokenIds: starts,
+                caseVariantIds: caseMap,
+                vocabulary: vocab,
+                overlapStartFrame: overlapStartFrame,
+                overlapEndFrame: overlapEndFrame
+            )
+            NativeUnifiedEngine.enforceMonotonicFrames(&merged)
+            return merged.map { vocab[$0.token]! }.joined()
+                .replacingOccurrences(of: "\u{2581}", with: " ")
+                .trimmingCharacters(in: .whitespaces)
         }
 
         // Standard overlap + case-variant matching (custom window bounds [100, 125))
@@ -529,25 +558,41 @@ struct NativeUnifiedEngineTests {
                 [("\u{2581}do", 164), ("\u{2581}not", 187), ("ice", 188)]
             ) == "do not, notice"
         )
-        // A2. Fresh notify +22 & twice +15/+16: cut-touching clipped prefix (`to@186`+`today@188`, `can@186`+`cannot@188`) trims cleanly
+        // A2. Real-chunk notify +22/+22.375 & twice +15/+15.375/+16: right-cliff
+        // trimming before mergeChunks prevents truncated cut-edge tokens (`to@186`,
+        // `can@186`) from corrupting the full continuation in window 1.
         #expect(
-            mergeAndRender(
+            mergeChunkPair(
                 [("\u{2581}the", 182), ("\u{2581}off", 183), ("ice", 183), ("\u{2581}to", 186)],
                 [("\u{2581}the", 183), ("\u{2581}off", 184), ("ice", 184), ("\u{2581}to", 188), ("day", 189), (".", 194)]
             ) == "the office today."
         )
         #expect(
-            mergeAndRender(
+            mergeChunkPair(
+                [("\u{2581}the", 182), ("\u{2581}off", 184), ("ice", 184), ("\u{2581}to", 186)],
+                [("\u{2581}the", 183), ("\u{2581}off", 184), ("ice", 185), ("\u{2581}to", 188), ("day", 189), (".", 194)]
+            ) == "the office today."
+        )
+        #expect(
+            mergeChunkPair(
                 [("\u{2581}No", 177), (",", 179), ("\u{2581}no", 180), (",", 183), ("\u{2581}we", 185), ("\u{2581}can", 186)],
                 [("\u{2581}No", 178), (",", 180), ("\u{2581}no", 181), (",", 184), ("\u{2581}we", 187), ("\u{2581}can", 188), ("not", 189), ("\u{2581}go", 192), ("\u{2581}now", 194)]
             ) == "No, no, we cannot go now"
         )
-        // A3. Fresh turn +39: spurious cut-edge period on `Please.@186` dropped before lowercase `do@191`
         #expect(
-            mergeAndRender(
-                [("\u{2581}the", 176), (".", 184), ("\u{2581}P", 185), ("le", 185), ("ase", 186), (".", 186)],
-                [("\u{2581}the", 178), (".", 186), ("\u{2581}P", 188), ("le", 188), ("ase", 189), ("\u{2581}do", 191), ("\u{2581}not", 193)]
-            ) == "the. Please do not"
+            mergeChunkPair(
+                [("\u{2581}No", 178), (",", 179), ("\u{2581}no", 181), (",", 183), ("\u{2581}we", 186), ("\u{2581}can", 186)],
+                [("\u{2581}No", 179), (",", 180), ("\u{2581}no", 181), (",", 185), ("\u{2581}we", 187), ("\u{2581}can", 189), ("not", 190), ("\u{2581}go", 192), ("\u{2581}now", 195)]
+            ) == "No, no, we cannot go now"
+        )
+        // A3. Real-chunk turn +39: right-cliff trimming removes the spurious
+        // chunk-end `.` word (`Please.@185..186`) before mergeChunks while
+        // keeping `mergeChunks` conservative on bare same-case repeats (`go. go`).
+        #expect(
+            mergeChunkPair(
+                [("\u{2581}the", 176), ("\u{2581}con", 177), ("tin", 177), ("ue", 177), (".", 184), ("\u{2581}P", 185), ("le", 185), ("ase", 186), (".", 186)],
+                [("\u{2581}the", 176), ("\u{2581}con", 178), ("tin", 178), ("ue", 178), (".", 186), ("\u{2581}P", 188), ("le", 188), ("ase", 189), ("\u{2581}do", 191), ("\u{2581}not", 193)]
+            ) == "the continue. Please do not"
         )
         // B1. Saved n1-long +141 & repeat-order +126: cold-start lag on `No, no, do not` keeps exact two `no`s
         #expect(
@@ -620,33 +665,49 @@ struct NativeUnifiedEngineTests {
             ) == "we not - go"
         )
 
-        // Astra reverify3 High A/B/C regressions:
-        // High A: unshifted complete `can@186` + `cancel@188..189` and `to@186` + `town@188..189` survive intact
-        for rightStart in [188, 189, 190] {
-            #expect(
-                mergeAndRender(
-                    [("\u{2581}we", 182), ("\u{2581}can", 186)],
-                    [
-                        ("\u{2581}we", 182), ("\u{2581}can", rightStart),
-                        ("ce", rightStart + 1), ("l", rightStart + 1),
-                        ("\u{2581}the", 193), ("\u{2581}ord", 194), ("er", 195),
-                    ]
-                ) == "we can cancel the order"
-            )
-            #expect(
-                mergeAndRender(
-                    [("\u{2581}we", 174), ("\u{2581}go", 182), ("\u{2581}to", 186)],
-                    [
-                        ("\u{2581}we", 174), ("\u{2581}go", 182),
-                        ("\u{2581}to", rightStart), ("wn", rightStart + 1),
-                    ]
-                ) == "we go to town"
-            )
+        // Astra reverify3 & reverify4 High A/B/C regressions:
+        // High A: complete `can@186` + `cancel@188..190` and `to@186` + `town@188..190`
+        // survive intact across anchor shifts 0, +1, and +3, while exact cut-edge
+        // clipped fragments (`C@185->CSV@186`, `mach@185->machine@186`) still trim.
+        for anchorShift in [0, 1, 3] {
+            for rightStart in [188, 189, 190] {
+                #expect(
+                    mergeAndRender(
+                        [("\u{2581}and", 176), ("\u{2581}we", 182), ("\u{2581}can", 186)],
+                        [
+                            ("\u{2581}and", 176), ("\u{2581}we", 182 + anchorShift),
+                            ("\u{2581}can", rightStart), ("ce", rightStart + 1), ("l", rightStart + 1),
+                            ("\u{2581}the", 193), ("\u{2581}ord", 194), ("er", 195),
+                        ]
+                    ) == "and we can cancel the order"
+                )
+                #expect(
+                    mergeAndRender(
+                        [("\u{2581}and", 176), ("\u{2581}go", 182), ("\u{2581}to", 186)],
+                        [
+                            ("\u{2581}and", 176), ("\u{2581}go", 182 + anchorShift),
+                            ("\u{2581}to", rightStart), ("wn", rightStart + 1),
+                        ]
+                    ) == "and go to town"
+                )
+            }
         }
-        // High B1: real 1-frame shift on `turn +39` (`continue.@177->178`, `Please.@185..186->Please@188`)
-        // and 0-frame shift on `form +27` (`formal@183->183`, `approval.@185..186->approval@187`)
         #expect(
             mergeAndRender(
+                [("\u{2581}a", 184), ("\u{2581}C", 185)],
+                [("\u{2581}a", 184), ("\u{2581}C", 186), ("S", 188), ("V", 190), ("\u{2581}f", 194), ("ile", 195)]
+            ) == "a CSV file"
+        )
+        #expect(
+            mergeAndRender(
+                [("\u{2581}the", 184), ("\u{2581}m", 185), ("ach", 185)],
+                [("\u{2581}the", 184), ("\u{2581}m", 186), ("ach", 186), ("ine", 186)]
+            ) == "the machine"
+        )
+        // High B1: real chunk right-cliff trimming resolves `turn +39` and `form +27`,
+        // while bare `mergeChunks` never collapses intentional same-case `go. go` or `No. no`.
+        #expect(
+            mergeChunkPair(
                 [
                     ("\u{2581}con", 177), ("tin", 177), ("ue", 177), (".", 184),
                     ("\u{2581}P", 185), ("le", 185), ("ase", 186), (".", 186),
@@ -659,7 +720,7 @@ struct NativeUnifiedEngineTests {
             ) == "continue. Please do not"
         )
         #expect(
-            mergeAndRender(
+            mergeChunkPair(
                 [
                     ("\u{2581}for", 183), ("m", 183), ("al", 183),
                     ("\u{2581}app", 185), ("ro", 186), ("v", 186), ("al", 186), (".", 186),
@@ -671,33 +732,55 @@ struct NativeUnifiedEngineTests {
                 ]
             ) == "formal approval before"
         )
-        // High B1 control: `we@181 No.@185..186` vs `we@181 no@189 go@193` still preserves both `No.` and `no`
+        #expect(
+            mergeAndRender(
+                [("\u{2581}you", 176), ("\u{2581}say", 181), ("\u{2581}go", 185), (".", 186)],
+                [("\u{2581}you", 176), ("\u{2581}say", 181), ("\u{2581}go", 188), ("\u{2581}now", 191)]
+            ) == "you say go. go now"
+        )
         #expect(
             mergeAndRender(
                 [("\u{2581}we", 181), ("\u{2581}No", 185), (".", 186)],
                 [("\u{2581}we", 181), ("\u{2581}no", 189), ("\u{2581}go", 193)]
             ) == "we No. no go"
         )
-        // High B2: `unit +10/+11` and `decimal/184/185` (`3.` / `3` before `3.5`) NEVER duplicate `3.`
+        // High B2: numeric/dotted decimal & percentage prefixes (`3.`/`3` -> `3.5`/`3.5mm`,
+        // `5` -> `5%`, `decimal/184..190`) NEVER duplicate across cut offsets.
+        for rightStart in [188, 189, 190] {
+            #expect(
+                mergeAndRender(
+                    [("\u{2581}set", 174), ("\u{2581}to", 180), ("\u{2581}", 186), ("3", 186), (".", 186)],
+                    [("\u{2581}set", 175), ("\u{2581}to", 181), ("\u{2581}", rightStart), ("3", rightStart), (".", rightStart + 1), ("5", rightStart + 2)]
+                ) == "set to 3.5"
+            )
+        }
         #expect(
             mergeAndRender(
-                [("\u{2581}set", 174), ("\u{2581}to", 180), ("\u{2581}", 184), ("3", 184), (".", 186)],
-                [("\u{2581}set", 175), ("\u{2581}to", 181), ("\u{2581}", 185), ("3", 185), (".", 186), ("5", 187)]
-            ) == "set to 3.5"
-        )
-        #expect(
-            mergeAndRender(
-                [("\u{2581}he", 179), ("ight", 179), ("\u{2581}to", 182), ("\u{2581}", 184), ("3", 184)],
-                [("\u{2581}he", 179), ("ight", 179), ("\u{2581}to", 183), ("\u{2581}", 185), ("3", 185), (".", 187), ("5", 190)]
+                [("\u{2581}he", 176), ("ight", 176), ("\u{2581}to", 179), ("\u{2581}", 181), ("3", 181), (".", 183)],
+                [("\u{2581}he", 177), ("ight", 177), ("\u{2581}to", 180), ("\u{2581}", 182), ("3", 182), (".", 184), ("5", 187)]
             ) == "height to 3.5"
         )
         #expect(
             mergeAndRender(
-                [("\u{2581}he", 180), ("ight", 180), ("\u{2581}to", 183), ("\u{2581}", 185), ("3", 185), (".", 186)],
-                [("\u{2581}he", 180), ("ight", 180), ("\u{2581}to", 184), ("\u{2581}", 186), ("3", 186), (".", 188), ("5", 191)]
+                [("\u{2581}he", 180), ("ight", 180), ("\u{2581}to", 184), ("\u{2581}", 185), ("3", 185)],
+                [("\u{2581}he", 181), ("ight", 181), ("\u{2581}to", 184), ("\u{2581}", 186), ("3", 186), (".", 188), ("5", 191)]
             ) == "height to 3.5"
         )
-        // High C: same-frame non-sentence symbol (`-`, `+`, `*`, `/`, `%`, `=`, `$`, `_`) NEVER overwrites `not`
+        #expect(
+            mergeAndRender(
+                [("\u{2581}by", 184), ("\u{2581}", 185), ("5", 185)],
+                [("\u{2581}by", 184), ("\u{2581}", 186), ("5", 186), ("%", 188)]
+            ) == "by 5%"
+        )
+        #expect(
+            mergeAndRender(
+                [("\u{2581}a", 183), ("\u{2581}", 184), ("3", 184), (".", 186)],
+                [("\u{2581}a", 183), ("\u{2581}", 185), ("3", 185), (".", 187), ("5", 190), ("m", 194), ("m", 195)]
+            ) == "a 3.5mm"
+        )
+        // High C: same-frame non-sentence symbol (`-`, `+`, `*`, `/`, `%`, `=`, `$`, `_`)
+        // NEVER overwrites `not`, while split vs grouped signed/expression tokens
+        // (`set - 5` + `set -5`, `5 %` + `5%`, `8 - 2` + `8-2`) ALWAYS retain the operator.
         for sym in ["-", "+", "*", "/", "%", "=", "$", "_"] {
             #expect(
                 mergeAndRender(
@@ -706,6 +789,24 @@ struct NativeUnifiedEngineTests {
                 ) == "do not cancel"
             )
         }
+        #expect(
+            mergeAndRender(
+                [("\u{2581}", 170), ("-", 170), ("\u{2581}", 171), ("5", 171)],
+                [("\u{2581}set", 164), ("\u{2581}", 170), ("-", 170), ("5", 171)]
+            ) == "set - 5"
+        )
+        #expect(
+            mergeAndRender(
+                [("\u{2581}", 170), ("5", 170), ("\u{2581}", 171), ("%", 171)],
+                [("\u{2581}set", 164), ("\u{2581}", 170), ("5", 170), ("%", 171)]
+            ) == "set 5 %"
+        )
+        #expect(
+            mergeAndRender(
+                [("\u{2581}", 170), ("8", 170), ("\u{2581}", 171), ("-", 171), ("\u{2581}", 172), ("2", 172)],
+                [("\u{2581}set", 164), ("\u{2581}", 170), ("8", 170), ("-", 171), ("2", 172)]
+            ) == "set 8 - 2"
+        )
 
         // Astra final L (M9 regression): adopted punct updates word metadata so leading `.` does not double
         let doublePunctRes = mergeAndInspect(

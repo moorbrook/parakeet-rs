@@ -464,13 +464,13 @@ pub fn current_protection_status() -> ProtectionStatus {
     if is_secure_event_input_enabled() {
         return ProtectionStatus::Protected;
     }
-    let ax = ax_focused_context(false);
-    if ax.is_secure_field {
-        return ProtectionStatus::Protected;
-    }
     let Some((pid, _)) = frontmost_app() else {
         return ProtectionStatus::Unknown;
     };
+    let ax = ax_focused_context(false);
+    if is_secure_event_input_enabled() || ax.is_secure_field {
+        return ProtectionStatus::Protected;
+    }
     if ax.subrole_verified && ax.element.is_some() && ax.owner_pid == Some(pid) {
         ProtectionStatus::VerifiedOrdinary
     } else {

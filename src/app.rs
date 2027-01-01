@@ -459,24 +459,34 @@ impl App {
         }
 
         enum ClipboardCommitOutcome {
+            Aborted,
             BlockedByProtection(ProtectionStatus),
             Copied,
             Failed(anyhow::Error),
         }
         let commit_outcome = {
             let _io_guard = self.clipboard_io.lock();
-            let live_status = check_protection();
-            if live_status != ProtectionStatus::VerifiedOrdinary {
-                ClipboardCommitOutcome::BlockedByProtection(live_status)
+            if crate::ax_paste::is_app_terminating() {
+                ClipboardCommitOutcome::Aborted
             } else {
-                match write_clipboard(private_suffix) {
-                    Ok(()) => ClipboardCommitOutcome::Copied,
-                    Err(e) => ClipboardCommitOutcome::Failed(e),
+                let live_status = check_protection();
+                if crate::ax_paste::is_app_terminating() {
+                    ClipboardCommitOutcome::Aborted
+                } else if live_status != ProtectionStatus::VerifiedOrdinary {
+                    ClipboardCommitOutcome::BlockedByProtection(live_status)
+                } else {
+                    match write_clipboard(private_suffix) {
+                        Ok(()) => ClipboardCommitOutcome::Copied,
+                        Err(e) => ClipboardCommitOutcome::Failed(e),
+                    }
                 }
             }
         };
 
         match commit_outcome {
+            ClipboardCommitOutcome::Aborted => {
+                log::warn!("clipboard rescue aborted: app terminating");
+            }
             ClipboardCommitOutcome::BlockedByProtection(status) => {
                 self.set_pending_rescue(private_suffix.to_string());
                 let notice = if status == ProtectionStatus::Protected {
@@ -780,7 +790,7 @@ impl App {
                     timer,
                     crate::ax_paste::current_protection_status,
                     || {},
-                    rewrite_transcript,
+                    rewrite_transcript_guarded,
                     paste::deliver_to_target,
                 );
             },
@@ -803,7 +813,7 @@ impl App {
     ) where
         P: FnMut() -> ProtectionStatus,
         H: FnMut(),
-        R: FnMut(&str, &Settings, &[String]) -> (String, bool),
+        R: FnMut(&str, &Settings, &[String], &mut dyn FnMut() -> bool) -> (String, bool),
         D: FnMut(&str, Option<&FocusTarget>) -> std::result::Result<(), DeliveryError>,
     {
         if self.fsm.current_pipeline_gen() != Some(session_gen) {
@@ -903,48 +913,75 @@ impl App {
                 let vocab = self.recognizer.loaded_terms();
                 before_rewrite_dispatch();
                 // Re-verify ownership, shutdown, and live 3-state protection
-                // AFTER `announce_state_seq` and `loaded_terms` immediately
-                // before external rewrite dispatch so a shutdown or focus move
-                // to Protected/Unknown never sends text out (Findings G & R).
-                if self.fsm.current_pipeline_gen() != Some(session_gen)
-                    || crate::ax_paste::is_app_terminating()
-                {
-                    log::warn!(
-                        "transcribe: session {session_gen} lost ownership or app terminating before rewrite dispatch; aborting"
-                    );
-                    return;
+                // AFTER `announce_state_seq` and `loaded_terms` AND immediately
+                // before EVERY external POST (after discovery and before any
+                // 404 fallback) so shutdown or focus shift to Protected/Unknown
+                // never sends text out (Findings G & R).
+                #[derive(Clone, Copy, PartialEq, Eq)]
+                enum RewriteRevocation {
+                    Aborted,
+                    Protected,
+                    Unverified,
                 }
-                let live_rewrite_status = query_protection();
-                if self.fsm.current_pipeline_gen() != Some(session_gen)
-                    || crate::ax_paste::is_app_terminating()
-                {
-                    log::warn!(
-                        "transcribe: session {session_gen} lost ownership or app terminating during live protection check; aborting"
-                    );
-                    return;
-                }
-                if live_rewrite_status == ProtectionStatus::Protected {
-                    log::warn!(
-                        "transcribe: protected input became active before rewrite dispatch; retaining privately"
-                    );
-                    self.handle_delivery_error_for_capture(
+                let mut revocation: Option<RewriteRevocation> = None;
+                let mut authorize_dispatch = || -> bool {
+                    if self.fsm.current_pipeline_gen() != Some(session_gen)
+                        || crate::ax_paste::is_app_terminating()
+                    {
+                        revocation = Some(RewriteRevocation::Aborted);
+                        return false;
+                    }
+                    let live = query_protection();
+                    if self.fsm.current_pipeline_gen() != Some(session_gen)
+                        || crate::ax_paste::is_app_terminating()
+                    {
+                        revocation = Some(RewriteRevocation::Aborted);
+                        return false;
+                    }
+                    if live == ProtectionStatus::Protected {
+                        revocation = Some(RewriteRevocation::Protected);
+                        return false;
+                    }
+                    if !should_run_external_rewrite(
                         capture_protection,
-                        DeliveryError::SecureInput { unsent: raw },
-                    );
-                    self.on_session_finished(session_gen);
-                    return;
-                }
-                if !should_run_external_rewrite(
-                    capture_protection,
-                    live_rewrite_status,
-                    settings.rewrite_enabled,
-                ) {
-                    log::warn!(
-                        "transcribe: live={live_rewrite_status:?} before rewrite dispatch; skipping external rewrite"
-                    );
-                    (raw, false)
+                        live,
+                        settings.rewrite_enabled,
+                    ) {
+                        revocation = Some(RewriteRevocation::Unverified);
+                        return false;
+                    }
+                    true
+                };
+                let rewrite_result = if authorize_dispatch() {
+                    Some(run_rewrite(&raw, &settings, &vocab, &mut authorize_dispatch))
                 } else {
-                    run_rewrite(&raw, &settings, &vocab)
+                    None
+                };
+                match revocation {
+                    Some(RewriteRevocation::Aborted) => {
+                        log::warn!(
+                            "transcribe: session {session_gen} lost ownership or app terminating before rewrite POST; aborting"
+                        );
+                        return;
+                    }
+                    Some(RewriteRevocation::Protected) => {
+                        log::warn!(
+                            "transcribe: protected input became active before rewrite POST; retaining privately"
+                        );
+                        self.handle_delivery_error_for_capture(
+                            capture_protection,
+                            DeliveryError::SecureInput { unsent: raw },
+                        );
+                        self.on_session_finished(session_gen);
+                        return;
+                    }
+                    Some(RewriteRevocation::Unverified) => {
+                        log::warn!(
+                            "transcribe: destination unverified before rewrite POST; skipping external rewrite"
+                        );
+                        (raw, false)
+                    }
+                    None => rewrite_result.unwrap_or((raw, false)),
                 }
             }
         } else {
@@ -975,6 +1012,14 @@ impl App {
                 }
             }
             Err(err) => {
+                if self.fsm.current_pipeline_gen() != Some(session_gen)
+                    || crate::ax_paste::is_app_terminating()
+                {
+                    log::warn!(
+                        "transcribe: session {session_gen} lost ownership or app terminating after delivery error; skipping rescue"
+                    );
+                    return;
+                }
                 self.handle_delivery_error_for_capture(capture_protection, err);
             }
         }
@@ -1958,15 +2003,21 @@ pub fn validate_rewrite_settings(model: &str, variant: &str) -> Result<(String, 
 }
 
 /// The OpenCode rewrite of `raw`, or `raw` unchanged when no service
-/// answers in time or the answer is unusable. Returns `(text, fell_back)` so
-/// the caller can prioritize delivery failures over rewrite notices.
-fn rewrite_transcript(raw: &str, settings: &Settings, vocabulary: &[String]) -> (String, bool) {
+/// answers in time, authorization is revoked before a POST, or the answer is
+/// unusable. Returns `(text, fell_back)` so the caller can prioritize delivery
+/// failures over rewrite notices.
+fn rewrite_transcript_guarded(
+    raw: &str,
+    settings: &Settings,
+    vocabulary: &[String],
+    can_dispatch: &mut dyn FnMut() -> bool,
+) -> (String, bool) {
     let started = std::time::Instant::now();
     let model = rewrite::ModelChoice {
         key: &settings.rewrite_model,
         variant: &settings.rewrite_variant,
     };
-    let outcome = rewrite::rewrite(raw, model, vocabulary);
+    let outcome = rewrite::rewrite_guarded(raw, model, vocabulary, can_dispatch);
     let elapsed_ms = started.elapsed().as_millis();
     let fell_back = match &outcome {
         rewrite::Outcome::Rewritten(text) => {
@@ -3115,7 +3166,7 @@ mod tests {
             PhaseTimer::start(PhaseTimerMode::Bench, "t-bypasscapture".into()),
             || ProtectionStatus::VerifiedOrdinary,
             || {},
-            |raw, _, _| {
+            |raw, _, _, _| {
                 rewrites += 1;
                 (raw.to_string(), false)
             },
@@ -3157,7 +3208,7 @@ mod tests {
             || {
                 entered_rewriting_ui2 += 1;
             },
-            |raw, _, _| {
+            |raw, _, _, _| {
                 rewrites2 += 1;
                 (raw.to_string(), false)
             },
@@ -3198,7 +3249,7 @@ mod tests {
                 assert_eq!(app_for_mid.fsm.state(), DictationState::Rewriting);
                 let _ = app_for_mid.fsm.take_for_shutdown(DictationState::Idle);
             },
-            |raw, _, _| {
+            |raw, _, _, _| {
                 rewrites3 += 1;
                 (raw.to_string(), false)
             },
@@ -3246,7 +3297,7 @@ mod tests {
             move || {
                 protection_phase4_h.store(1, Ordering::Release);
             },
-            |raw, _, _| {
+            |raw, _, _, _| {
                 rewrites4 += 1;
                 (raw.to_string(), false)
             },
@@ -3299,7 +3350,7 @@ mod tests {
             move || {
                 protection_phase5_h.store(1, Ordering::Release);
             },
-            |raw, _, _| {
+            |raw, _, _, _| {
                 rewrites5 += 1;
                 (raw.to_string(), false)
             },
@@ -3314,6 +3365,61 @@ mod tests {
         );
         assert_eq!(delivered5, vec!["local text after unknown switch"]);
         assert_eq!(app.fsm.state(), DictationState::Idle);
+
+        // 6. Finding G (reverify4): focus switching to Protected DURING service
+        //    discovery (inside run_rewrite before the POST guard fires) MUST
+        //    revoke dispatch, retain privately, and skip delivery.
+        let gen6 = start_transcribing(&app);
+        let phase6 = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let phase6_q = Arc::clone(&phase6);
+        let phase6_r = Arc::clone(&phase6);
+        let mut posts6 = 0usize;
+        let mut deliveries6 = 0usize;
+        app.run_post_capture_pipeline(
+            gen6,
+            &[],
+            16_000,
+            Some("secret during discovery".into()),
+            Some(FocusTarget {
+                pid: 100,
+                bundle_id: Some("com.apple.Notes".into()),
+                ax_element: None,
+                ax_owner_pid: Some(100),
+                selection: None,
+                protection: ProtectionStatus::VerifiedOrdinary,
+            }),
+            PhaseTimer::start(PhaseTimerMode::Bench, "t-secure-during-discovery".into()),
+            move || {
+                if phase6_q.load(Ordering::Acquire) == 0 {
+                    ProtectionStatus::VerifiedOrdinary
+                } else {
+                    ProtectionStatus::Protected
+                }
+            },
+            || {},
+            move |raw, _, _, can_dispatch| {
+                // Simulate protection flipping during GET /api/info discovery
+                phase6_r.store(1, Ordering::Release);
+                if can_dispatch() {
+                    posts6 += 1;
+                    (raw.to_string(), false)
+                } else {
+                    (raw.to_string(), true)
+                }
+            },
+            |_, _| {
+                deliveries6 += 1;
+                Ok(())
+            },
+        );
+        assert_eq!(posts6, 0, "Protected switch during discovery must block POST");
+        assert_eq!(deliveries6, 0);
+        assert_eq!(
+            app.rescue.lock().pending.as_ref().map(|p| p.text.as_str()),
+            Some("secret during discovery")
+        );
+        assert_eq!(app.fsm.state(), DictationState::Idle);
+        app.rescue.lock().pending = None;
     }
 
     #[test]
