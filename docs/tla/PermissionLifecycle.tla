@@ -90,6 +90,25 @@ DismissDashboard ==
        refreshCompleted, openSettingsWhilePrompt
      >>
 
+ClickGrantImmediateGrant ==
+  /\ installed
+  /\ dialogVisible
+  /\ ~promptLive
+  /\ ~tccGranted[activeId]
+  /\ recheckGen < MaxGen
+  /\ lastGranted' = FALSE
+  /\ tccGranted' = [tccGranted EXCEPT ![activeId] = TRUE]
+  /\ tccSuppressed' = [tccSuppressed EXCEPT ![activeId] = FALSE]
+  /\ dialogVisible' \in {FALSE, TRUE}
+  /\ refreshWhenActive' = FALSE
+  /\ recheckGen' = recheckGen + 1
+  /\ refreshCompleted' = TRUE
+  /\ justReset' = FALSE
+  /\ UNCHANGED <<
+       installed, activeId, appActive, promptLive, pendingRechecks,
+       activationObserved, openSettingsWhilePrompt
+     >>
+
 ClickGrantPromptAppears ==
   /\ installed
   /\ dialogVisible
@@ -230,7 +249,10 @@ AppReactivate ==
      >>
 
 \* Current recheck fires:
-\* - Granted: refreshes dashboard ONLY if activation did not already complete refresh (Finding W).
+\* - Granted: clears refreshWhenActive (Finding W) and schedules/presents
+\*   dashboard ONLY if refresh was not already completed (dialogVisible' may be
+\*   FALSE while ScheduleDashboard is still queued on the main thread, or TRUE
+\*   once presented).
 \* - PromptLive (~appActive \/ activationObserved): pure no-op.
 \* - NeedsSettingsFallback (not granted, active, no activation): opens System Settings.
 RecheckFireCurrent ==
@@ -239,19 +261,20 @@ RecheckFireCurrent ==
   /\ pendingRechecks' = pendingRechecks \ {recheckGen}
   /\ justReset' = FALSE
   /\ IF tccGranted[activeId]
-     THEN /\ IF refreshCompleted
+     THEN /\ refreshWhenActive' = FALSE
+          /\ IF refreshCompleted
              THEN UNCHANGED <<dialogVisible, refreshCompleted>>
-             ELSE /\ dialogVisible' = TRUE
+             ELSE /\ dialogVisible' \in {FALSE, TRUE}
                   /\ refreshCompleted' = TRUE
           /\ UNCHANGED <<appActive, openSettingsWhilePrompt>>
      ELSE IF ~appActive \/ activationObserved
-          THEN /\ UNCHANGED <<dialogVisible, appActive, refreshCompleted, openSettingsWhilePrompt>>
+          THEN /\ UNCHANGED <<dialogVisible, appActive, refreshWhenActive, refreshCompleted, openSettingsWhilePrompt>>
           ELSE /\ openSettingsWhilePrompt' = (openSettingsWhilePrompt \/ promptLive)
                /\ appActive' = FALSE
-               /\ UNCHANGED <<dialogVisible, refreshCompleted>>
+               /\ UNCHANGED <<dialogVisible, refreshWhenActive, refreshCompleted>>
   /\ UNCHANGED <<
        installed, activeId, tccGranted, tccSuppressed, lastGranted,
-       refreshWhenActive, promptLive, recheckGen, activationObserved
+       promptLive, recheckGen, activationObserved
      >>
 
 \* Delayed recheck triggers NeedsSettingsFallback, both Settings URLs fail to open,
@@ -321,6 +344,7 @@ Next ==
   \/ Install
   \/ ShowDashboard
   \/ DismissDashboard
+  \/ ClickGrantImmediateGrant
   \/ ClickGrantPromptAppears
   \/ ClickGrantPromptSuppressed
   \/ ClickOpenSettings

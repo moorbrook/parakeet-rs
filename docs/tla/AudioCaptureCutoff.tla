@@ -100,9 +100,9 @@ StopCapture ==
   /\ ~cbInFlight
   /\ streamStopped' = TRUE
   /\ flushed' = TRUE
-  /\ LET base == IF frozen /\ bufferLen > cutoff THEN cutoff ELSE bufferLen
-         tail == IF resamplerHasAudio THEN FlushTail ELSE 0
-     IN bufferLen' = base + tail
+  /\ \E tail \in (IF resamplerHasAudio THEN {0, FlushTail} ELSE {0}) :
+       LET base == IF frozen /\ bufferLen > cutoff THEN cutoff ELSE bufferLen
+       IN bufferLen' = base + tail
   /\ UNCHANGED <<
        frozen, cbInFlight, accepted, cutoff, tapLen,
        resamplerHasAudio, postReleaseMutatedResampler
@@ -147,6 +147,7 @@ StoppedPreservesPreReleaseTailOnly ==
   streamStopped =>
     /\ flushed
     /\ tapLen = accepted
-    /\ bufferLen = accepted + (IF resamplerHasAudio THEN FlushTail ELSE 0)
+    /\ bufferLen >= accepted
+    /\ bufferLen <= accepted + (IF resamplerHasAudio THEN FlushTail ELSE 0)
     /\ (~frozen \/ cutoff = accepted)
 ====

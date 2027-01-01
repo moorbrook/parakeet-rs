@@ -1007,8 +1007,17 @@ impl WorkerProcess {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn read_ready(&mut self, deadline: Instant) -> Result<()> {
-        self.read_ready_response_cancellable(deadline, None)
+        self.read_ready_cancellable(deadline, None)
+    }
+
+    pub(crate) fn read_ready_cancellable(
+        &mut self,
+        deadline: Instant,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<()> {
+        self.read_ready_response_cancellable(deadline, cancel)
             .map(|_| ())
     }
 
@@ -1040,9 +1049,17 @@ impl WorkerProcess {
         Ok(response)
     }
 
-    pub(crate) fn vad_probability(&mut self, samples: &[f32], deadline: Instant) -> Result<f32> {
-        self.write_request(samples, 16_000, samples.len() as u32, deadline)?;
-        let response = self.read_response(deadline)?;
+    pub(crate) fn vad_probability_cancellable(
+        &mut self,
+        samples: &[f32],
+        deadline: Instant,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<f32> {
+        if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+            bail!("Core ML VAD request cancelled");
+        }
+        self.write_request_cancellable(samples, 16_000, samples.len() as u32, deadline, cancel)?;
+        let response = self.read_response_cancellable(deadline, cancel)?;
         response.require_success("vad")?;
         let probability = response
             .probability
@@ -1053,6 +1070,7 @@ impl WorkerProcess {
         Ok(probability)
     }
 
+    #[cfg(test)]
     fn write_request(
         &mut self,
         samples: &[f32],
@@ -1132,6 +1150,7 @@ impl WorkerProcess {
         })
     }
 
+    #[cfg(test)]
     fn read_response(&mut self, deadline: Instant) -> Result<WorkerResponse> {
         self.read_response_cancellable(deadline, None)
     }

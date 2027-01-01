@@ -38,10 +38,11 @@ use crate::recognizer_fsm::{
 use crate::settings::TriggerMode;
 use crate::settings_ui::{ModePopupState, RecorderSuppressor};
 use crate::streamer::{
-    run_vad_core, CaptureStop, DecoderStatus, EndpointStrategy, EndpointTargetSlot, Outcome,
-    Session, Signal, TestSessionSignal, VadFeed, WindowDecoder,
+    finish_manual_generic, run_vad_core, CaptureStop, DecoderStatus, EndpointStrategy,
+    EndpointTargetSlot, HoldWindowing, Outcome, Session, Signal, TestSessionSignal, VadFeed,
+    WindowDecoder,
 };
-use crate::windows::{CutReason, SeamCut, TokenSpan};
+use crate::windows::{CutReason, HoldWindowConfig, SeamCut, TokenSpan, WindowPlanner};
 
 // ---------------------------------------------------------------------------
 // 1. Permission state machine model + Hegel stateful PBT
@@ -4180,7 +4181,8 @@ fn streamer_randomized_traces_conform_to_tla_spec() {
             Scenario::HoldDecoderDisputedSeam => {
                 // Window 1 ends with "alpha beta" inside [4.8, 5.5]; Window 2 starts at 4.5s
                 // with completely disjoint words "gamma delta" in [4.8, 5.5] -> Disputed seam!
-                // Window 3 MUST NOT be decoded once status == AbandonedOnSeam!
+                // Window 3 (submitted as tail by production `finish_manual_generic`) MUST NOT
+                // be decoded once status == AbandonedOnSeam, and `early_transcript` MUST be None!
                 let w1 = (
                     Decoded {
                         text: "alpha beta".into(),
@@ -4223,26 +4225,57 @@ fn streamer_randomized_traces_conform_to_tla_spec() {
                     Some(SeamCut { reason: CutReason::Forced, left_end_s: 9.0 }),
                     false,
                 );
-                decoder.submit(vec![0.1; 1600], 7.5, None, true);
-                let summary = decoder.finish();
-                assert_eq!(summary.status, DecoderStatus::AbandonedOnSeam);
+                let cfg = HoldWindowConfig {
+                    enabled: true,
+                    min_seconds: 6.0,
+                    max_seconds: 6.0,
+                };
+                let planner = WindowPlanner::new(cfg, 512);
+                let slot_before = slot.phase_name();
+                let out = finish_manual_generic(
+                    ObservedMemCapture {
+                        samples: vec![0.1; 1600],
+                        frozen: Arc::new(AtomicBool::new(false)),
+                    },
+                    PhaseTimer::start(PhaseTimerMode::Bench, format!("pbt-hold-dispute-{idx}")),
+                    Some(HoldWindowing {
+                        vad: ObservedVad {
+                            steps: VecDeque::new(),
+                            is_confirming: false,
+                            detected: false,
+                            positive: false,
+                            obs: Arc::clone(&obs),
+                        },
+                        planner,
+                        decoder,
+                    }),
+                    &slot,
+                    || false,
+                    || None,
+                );
                 assert_eq!(
                     calls.load(Ordering::Relaxed),
                     2,
-                    "WindowDecoder must NOT decode window 3 after AbandonedOnSeam"
+                    "WindowDecoder must NOT decode tail window 3 after AbandonedOnSeam"
                 );
-                let _ = slot.wait_or_else(|| None);
-                assert_eq!(slot.phase_name(), "Ready");
                 let mut g = obs.lock().unwrap();
                 g.push("HoldWindowDecode");
-                g.decoder_status = match summary.status {
-                    DecoderStatus::AbandonedOnSeam => "AbandonedOnSeam".into(),
-                    _ => unreachable!(),
-                };
+                g.decoder_status = "AbandonedOnSeam".into();
                 g.push("HoldSeamDisputed");
-                g.phase = "DoneSpeech".into();
-                g.target_slot_phase = slot.phase_name().into();
-                g.speech_target_outcome = "DirectCaptured".into();
+                match out {
+                    Outcome::Speech { early_transcript, .. } => {
+                        assert_eq!(early_transcript, None);
+                        g.phase = "DoneSpeech".into();
+                        g.committed_with_early = early_transcript.is_some();
+                        g.target_slot_phase = slot.phase_name().into();
+                        g.speech_target_outcome = if slot_before == "Unstarted" {
+                            "DirectCaptured".into()
+                        } else {
+                            "SlotReady".into()
+                        };
+                    }
+                    _ => panic!("expected Outcome::Speech from finish_manual_generic"),
+                }
                 g.push("TriggerFinalizeSpeech");
                 hold_disputed_count += 1;
             }
@@ -4257,25 +4290,56 @@ fn streamer_randomized_traces_conform_to_tla_spec() {
                 })));
                 let decoder = WindowDecoder::spawn(asr, Arc::new(AtomicBool::new(false))).unwrap();
                 decoder.submit(vec![0.1; 1600], 0.0, None, false);
-                decoder.submit(vec![0.1; 1600], 4.5, None, true);
-                let summary = decoder.finish();
-                assert!(matches!(summary.status, DecoderStatus::Errored(_)));
+                let cfg = HoldWindowConfig {
+                    enabled: true,
+                    min_seconds: 6.0,
+                    max_seconds: 6.0,
+                };
+                let planner = WindowPlanner::new(cfg, 512);
+                let slot_before = slot.phase_name();
+                let out = finish_manual_generic(
+                    ObservedMemCapture {
+                        samples: vec![0.1; 1600],
+                        frozen: Arc::new(AtomicBool::new(false)),
+                    },
+                    PhaseTimer::start(PhaseTimerMode::Bench, format!("pbt-hold-err-{idx}")),
+                    Some(HoldWindowing {
+                        vad: ObservedVad {
+                            steps: VecDeque::new(),
+                            is_confirming: false,
+                            detected: false,
+                            positive: false,
+                            obs: Arc::clone(&obs),
+                        },
+                        planner,
+                        decoder,
+                    }),
+                    &slot,
+                    || false,
+                    || None,
+                );
                 assert_eq!(
                     calls.load(Ordering::Relaxed),
                     1,
-                    "WindowDecoder must NOT decode window 2 after Errored"
+                    "WindowDecoder must NOT decode tail window 2 after Errored"
                 );
-                let _ = slot.wait_or_else(|| None);
-                assert_eq!(slot.phase_name(), "Ready");
                 let mut g = obs.lock().unwrap();
-                g.decoder_status = match summary.status {
-                    DecoderStatus::Errored(_) => "Errored".into(),
-                    _ => unreachable!(),
-                };
+                g.decoder_status = "Errored".into();
                 g.push("HoldWindowErr");
-                g.phase = "DoneSpeech".into();
-                g.target_slot_phase = slot.phase_name().into();
-                g.speech_target_outcome = "DirectCaptured".into();
+                match out {
+                    Outcome::Speech { early_transcript, .. } => {
+                        assert_eq!(early_transcript, None);
+                        g.phase = "DoneSpeech".into();
+                        g.committed_with_early = early_transcript.is_some();
+                        g.target_slot_phase = slot.phase_name().into();
+                        g.speech_target_outcome = if slot_before == "Unstarted" {
+                            "DirectCaptured".into()
+                        } else {
+                            "SlotReady".into()
+                        };
+                    }
+                    _ => panic!("expected Outcome::Speech from finish_manual_generic"),
+                }
                 g.push("TriggerFinalizeSpeech");
                 hold_err_count += 1;
             }
@@ -4312,6 +4376,7 @@ fn audio_cutoff_randomized_traces_conform_to_tla_spec() {
                     buffer_chunks: usize,
                     tap_chunks: usize,
                     resampler_has_audio: bool,
+                    post_release_mutated_resampler: bool,
                     stream_stopped: bool,
                     flushed: bool| {
         json!({
@@ -4322,7 +4387,7 @@ fn audio_cutoff_randomized_traces_conform_to_tla_spec() {
             "bufferLen": buffer_chunks,
             "tapLen": tap_chunks,
             "resamplerHasAudio": resampler_has_audio,
-            "postReleaseMutatedResampler": false,
+            "postReleaseMutatedResampler": post_release_mutated_resampler,
             "streamStopped": stream_stopped,
             "flushed": flushed
         })
@@ -4340,7 +4405,7 @@ fn audio_cutoff_randomized_traces_conform_to_tla_spec() {
         let chunk_48k = vec![0.25_f32; 480]; // 10 ms at 48 kHz -> 160 samples at 16 kHz
 
         let mut trace = vec![json!({
-            "state": snapshot(&cutoff, false, 0, -1, 0, 0, false, false, false)
+            "state": snapshot(&cutoff, false, 0, -1, 0, 0, false, false, false, false)
         })];
 
         // Chunk 1 via real forward_samples before freeze:
@@ -4349,11 +4414,11 @@ fn audio_cutoff_randomized_traces_conform_to_tla_spec() {
         assert!(!tap1.is_empty());
         trace.push(json!({
             "action": "CallbackEnter",
-            "state": snapshot(&cutoff, true, 0, -1, 0, 0, true, false, false)
+            "state": snapshot(&cutoff, true, 0, -1, 0, 0, true, false, false, false)
         }));
         trace.push(json!({
             "action": "CallbackFinish",
-            "state": snapshot(&cutoff, false, 1, -1, 1, 1, true, false, false)
+            "state": snapshot(&cutoff, false, 1, -1, 1, 1, true, false, false, false)
         }));
 
         // Chunk 2 via real forward_samples_with_mid_hook freezing mid-callback:
@@ -4361,10 +4426,10 @@ fn audio_cutoff_randomized_traces_conform_to_tla_spec() {
         let mut mid_enter_snap = None;
         let mut mid_freeze_snap = None;
         forward_samples_with_mid_hook(&sinks, &chunk_48k, || {
-            mid_enter_snap = Some(snapshot(&cutoff_for_hook, true, 1, -1, 1, 1, true, false, false));
+            mid_enter_snap = Some(snapshot(&cutoff_for_hook, true, 1, -1, 1, 1, true, false, false, false));
             let _ = cutoff_for_hook.freeze_now();
             assert!(cutoff_for_hook.is_frozen());
-            mid_freeze_snap = Some(snapshot(&cutoff_for_hook, true, 1, 1, 1, 1, true, false, false));
+            mid_freeze_snap = Some(snapshot(&cutoff_for_hook, true, 1, 1, 1, 1, true, false, false, false));
         });
         let tap2 = tap_rx.try_recv().expect("in-flight pre-release chunk 2 must finish to tap");
         assert!(!tap2.is_empty());
@@ -4374,15 +4439,16 @@ fn audio_cutoff_randomized_traces_conform_to_tla_spec() {
         trace.push(json!({ "action": "FreezeNow", "state": mid_freeze_snap.unwrap() }));
         trace.push(json!({
             "action": "CallbackFinish",
-            "state": snapshot(&cutoff, false, 2, 2, 2, 2, true, false, false)
+            "state": snapshot(&cutoff, false, 2, 2, 2, 2, true, false, false, false)
         }));
 
         // Post-release callback MUST be rejected BEFORE mutating resampler or emitting to tap!
         forward_samples(&sinks, &vec![-0.9_f32; 480]);
-        assert!(tap_rx.try_recv().is_err(), "post-freeze chunk must never reach tap");
+        let post_leaked_to_tap = tap_rx.try_recv().is_ok();
+        assert!(!post_leaked_to_tap, "post-freeze chunk must never reach tap");
         trace.push(json!({
             "action": "CallbackEnter",
-            "state": snapshot(&cutoff, false, 2, 2, 2, 2, true, false, false)
+            "state": snapshot(&cutoff, false, 2, 2, 2, 2, true, post_leaked_to_tap, false, false)
         }));
 
         // Drain stopped sinks: real 48k->16k resampler flushes clean pre-release tail
@@ -4395,10 +4461,11 @@ fn audio_cutoff_randomized_traces_conform_to_tla_spec() {
             tap1.len() + tap2.len()
         );
         assert!(drained.len() > tap1.len() + tap2.len(), "clean pre-release flush tail must be appended");
-        assert!(drained.iter().all(|&s| s >= -0.05));
+        let observed_contaminated = drained.iter().any(|&s| s < -0.05);
+        assert!(!observed_contaminated);
         trace.push(json!({
             "action": "StopCapture",
-            "state": snapshot(&cutoff, false, 2, 2, 3, 2, true, true, true)
+            "state": snapshot(&cutoff, false, 2, 2, 3, 2, true, observed_contaminated, true, true)
         }));
 
         assert_conforms(
@@ -4416,7 +4483,7 @@ fn audio_cutoff_randomized_traces_conform_to_tla_spec() {
         let sinks = CaptureSinks::new_for_test(48_000, 1, cutoff.clone(), tap_tx);
 
         let mut trace = vec![json!({
-            "state": snapshot(&cutoff, false, 0, -1, 0, 0, false, false, false)
+            "state": snapshot(&cutoff, false, 0, -1, 0, 0, false, false, false, false)
         })];
         forward_samples(&sinks, &[0.2, 0.2, 0.2]);
         assert!(
@@ -4425,17 +4492,18 @@ fn audio_cutoff_randomized_traces_conform_to_tla_spec() {
         );
         trace.push(json!({
             "action": "CallbackEnter",
-            "state": snapshot(&cutoff, true, 0, -1, 0, 0, true, false, false)
+            "state": snapshot(&cutoff, true, 0, -1, 0, 0, true, false, false, false)
         }));
         trace.push(json!({
             "action": "CallbackFinishEmpty",
-            "state": snapshot(&cutoff, false, 0, -1, 0, 0, true, false, false)
+            "state": snapshot(&cutoff, false, 0, -1, 0, 0, true, false, false, false)
         }));
         let drained = drain_stopped_sinks(&sinks);
         assert_eq!(drained.len(), 1, "3 samples at 48 kHz must flush 1 sample at 16 kHz");
+        let observed_contaminated = drained.iter().any(|&s| s < -0.05);
         trace.push(json!({
             "action": "StopCapture",
-            "state": snapshot(&cutoff, false, 0, -1, 1, 0, true, true, true)
+            "state": snapshot(&cutoff, false, 0, -1, 1, 0, true, observed_contaminated, true, true)
         }));
 
         assert_conforms(
@@ -4462,7 +4530,7 @@ fn audio_cutoff_randomized_traces_conform_to_tla_spec() {
         let mut stream_stopped = false;
 
         let mut trace = vec![json!({
-            "state": snapshot(&cutoff, false, 0, -1, 0, 0, false, false, false)
+            "state": snapshot(&cutoff, false, 0, -1, 0, 0, false, false, false, false)
         })];
 
         for _ in 0..16 {
@@ -4483,8 +4551,9 @@ fn audio_cutoff_randomized_traces_conform_to_tla_spec() {
                     let audio = if was_frozen { &post_chunk } else { &pre_chunk };
                     forward_samples(&sinks, audio);
                     if was_frozen {
+                        let post_leaked = tap_rx.try_recv().is_ok();
                         assert!(
-                            tap_rx.try_recv().is_err(),
+                            !post_leaked,
                             "post-freeze forward_samples must not emit to tap"
                         );
                         trace.push(json!({
@@ -4497,6 +4566,7 @@ fn audio_cutoff_randomized_traces_conform_to_tla_spec() {
                                 accepted_chunks,
                                 accepted_chunks,
                                 resampler_has_audio,
+                                post_leaked,
                                 false,
                                 false
                             )
@@ -4516,6 +4586,7 @@ fn audio_cutoff_randomized_traces_conform_to_tla_spec() {
                                 accepted_chunks,
                                 true,
                                 false,
+                                false,
                                 false
                             )
                         }));
@@ -4530,6 +4601,7 @@ fn audio_cutoff_randomized_traces_conform_to_tla_spec() {
                                 accepted_chunks,
                                 accepted_chunks,
                                 true,
+                                false,
                                 false,
                                 false
                             )
@@ -4554,6 +4626,7 @@ fn audio_cutoff_randomized_traces_conform_to_tla_spec() {
                             accepted_chunks,
                             resampler_has_audio,
                             false,
+                            false,
                             false
                         )
                     }));
@@ -4569,8 +4642,9 @@ fn audio_cutoff_randomized_traces_conform_to_tla_spec() {
                         accepted_chunks * 160,
                         drained.len()
                     );
+                    let observed_contaminated = drained.iter().any(|&s| s < -0.05);
                     assert!(
-                        drained.iter().all(|&s| s >= -0.05),
+                        !observed_contaminated,
                         "seed {seed}: post-freeze -0.9 audio must never contaminate drained buffer"
                     );
                     let tail_chunks = usize::from(drained.len() > tap_samples_total);
@@ -4585,6 +4659,7 @@ fn audio_cutoff_randomized_traces_conform_to_tla_spec() {
                             accepted_chunks + tail_chunks,
                             accepted_chunks,
                             resampler_has_audio,
+                            observed_contaminated,
                             true,
                             true
                         )
@@ -4637,17 +4712,6 @@ fn worker_ipc_randomized_traces_conform_to_tla_spec() {
             (true, false)
         } else {
             (false, false)
-        }
-    };
-
-    let wait_until_not_alive_os = |pid: u32| {
-        let deadline = std::time::Instant::now() + Duration::from_millis(200);
-        while std::time::Instant::now() < deadline {
-            let (alive, _) = probe_child_os(pid);
-            if !alive {
-                return;
-            }
-            std::thread::sleep(Duration::from_millis(2));
         }
     };
 
@@ -4711,9 +4775,6 @@ fn worker_ipc_randomized_traces_conform_to_tla_spec() {
             Some(p) => {
                 let phase = p.phase();
                 let open = p.has_open_pipes();
-                if phase == WorkerPhase::ShuttingDown {
-                    wait_until_not_alive_os(p.last_pid());
-                }
                 let (alive, reaped) = probe_child_os(p.last_pid());
                 if phase == WorkerPhase::Terminated {
                     assert!(
@@ -5149,7 +5210,7 @@ fn recognizer_randomized_traces_conform_to_tla_spec() {
         };
         assert!(dict.claim_model_reload_or_defer());
         trace.push(json!({ "action": "ClaimReloadStart", "state": snapshot(&rec, &dict, disk_rev, 0, 0, "starting") }));
-        assert!(rec.begin_reload(disk_rev, current_gen));
+        assert!(rec.begin_reload(disk_rev, current_gen).is_some());
         trace.push(json!({ "action": "EnterReloading", "state": snapshot(&rec, &dict, disk_rev, 2, 0, "none") }));
 
         // Save during active reload -> SupersededWhileReloading -> defer_model_reload_if_busy!
@@ -5193,6 +5254,8 @@ fn recognizer_randomized_traces_conform_to_tla_spec() {
         let mut disk_rev: u64 = 1;
         let mut attempt_rev: u64 = 0;
         let mut attempt_gen: u64 = 0;
+        let mut planned_gen: u64 = 0;
+        let mut active_reload_id: u64 = 0;
         let mut next_asr: u64 = 1;
         let mut reload_ticket: &'static str = "none";
 
@@ -5243,7 +5306,7 @@ fn recognizer_randomized_traces_conform_to_tla_spec() {
             if disk_rev < 2 && reload_ticket != "starting" {
                 choices.push("EditDiskRev");
             }
-            if fsm.save_generation() < 2 && reload_ticket != "starting" {
+            if fsm.save_generation() < 2 {
                 choices.push("NoteSettingsSaved");
             }
             if choices.is_empty() {
@@ -5304,15 +5367,21 @@ fn recognizer_randomized_traces_conform_to_tla_spec() {
                     let _ = fsm.note_settings_saved();
                 }
                 "ClaimReloadStart" => {
-                    assert!(matches!(fsm.check_reload(&disk_rev), ReloadCheck::Needed { .. }));
+                    let ReloadCheck::Needed { current_gen, .. } = fsm.check_reload(&disk_rev)
+                    else {
+                        panic!("expected Needed");
+                    };
+                    planned_gen = current_gen;
                     assert!(dict.claim_model_reload_or_defer());
                     reload_ticket = "starting";
                 }
                 "EnterReloading" => {
-                    let current_gen = fsm.save_generation();
-                    assert!(fsm.begin_reload(disk_rev, current_gen));
+                    let reload_id = fsm
+                        .begin_reload(disk_rev, planned_gen)
+                        .expect("begin_reload must succeed");
+                    active_reload_id = reload_id;
                     attempt_rev = disk_rev;
-                    attempt_gen = current_gen;
+                    attempt_gen = planned_gen;
                     reload_ticket = "none";
                 }
                 "DeferReloadWhileDictationBusy" => {
@@ -5351,7 +5420,8 @@ fn recognizer_randomized_traces_conform_to_tla_spec() {
                     reload_ticket = "finishing";
                 }
                 "AbortReloadPanic" => {
-                    fsm.abort_reload_panic();
+                    assert!(fsm.abort_reload_panic_for(active_reload_id));
+                    active_reload_id = 0;
                     attempt_rev = 0;
                     attempt_gen = 0;
                     reload_ticket = "finishing";

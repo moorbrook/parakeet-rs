@@ -186,6 +186,13 @@ impl RecorderSuppressor {
 
     pub(crate) fn should_suppress_hid(&mut self, keycode: u16, event_ts: f64) -> bool {
         self.prune_older_than(event_ts - CAPTURE_RETENTION_S);
+        // Classify preceding armed intervals `[start_ts, capture_ts)` BEFORE
+        // matching `recent_captures` so a delayed same-key event arriving 4 ms
+        // early inside the armed window cannot consume the captured edge
+        // (Finding N).
+        if self.matches_active_or_recent_interval(event_ts) {
+            return true;
+        }
         if let Some(pos) = self.recent_captures.iter().position(|c| {
             !c.eject
                 && c.keycode == Some(keycode)
@@ -194,18 +201,21 @@ impl RecorderSuppressor {
             self.recent_captures.remove(pos);
             return true;
         }
-        self.matches_active_or_recent_interval(event_ts)
+        false
     }
 
     pub(crate) fn should_suppress_eject(&mut self, event_ts: f64) -> bool {
         self.prune_older_than(event_ts - CAPTURE_RETENTION_S);
+        if self.matches_active_or_recent_interval(event_ts) {
+            return true;
+        }
         if let Some(pos) = self.recent_captures.iter().position(|c| {
             c.eject && (event_ts - c.event_ts).abs() <= EVENT_TS_MATCH_TOLERANCE_S
         }) {
             self.recent_captures.remove(pos);
             return true;
         }
-        self.matches_active_or_recent_interval(event_ts)
+        false
     }
 }
 
@@ -1333,5 +1343,16 @@ mod tests {
         // Captured F5 at 300.500 IS suppressed once and consumed.
         assert!(sup.should_suppress_hid(KeyCode::F5, 300.500));
         assert!(!sup.should_suppress_hid(KeyCode::F5, 300.500));
+
+        // Finding N (reverify2): a delayed same-key callback 4 ms earlier inside
+        // `[400.000, 400.500)` is suppressed by the interval WITHOUT consuming
+        // the recorded capture at 400.500, so the exact captured edge at 400.500
+        // is still suppressed!
+        sup.arm(400.000);
+        sup.record_capture(Some(KeyCode::F5), false, 400.500);
+        assert!(sup.should_suppress_hid(KeyCode::F5, 400.496));
+        assert!(sup.should_suppress_hid(KeyCode::F5, 400.500));
+        assert!(!sup.should_suppress_hid(KeyCode::F5, 400.500));
+        assert!(!sup.should_suppress_hid(KeyCode::F5, 400.520));
     }
 }

@@ -49,8 +49,13 @@ vars == <<
   liveWindowId, closingWindowIds, nextWindowId, popupLocked, preservedMode
 >>
 
+\* Unconditional interval suppression (armed window or preceding recorded
+\* intervals) suppresses EVERY key without consuming `capturedEdges` (Finding N).
+HardSuppressed(ts) ==
+  (recorderArmed /\ ts >= recordingStartTs) \/ (ts \in intervalTicks)
+
 IsSuppressed(k, ts) ==
-  (recorderArmed /\ ts >= recordingStartTs) \/ (<<k, ts>> \in capturedEdges) \/ (ts \in intervalTicks)
+  HardSuppressed(ts) \/ (<<k, ts>> \in capturedEdges)
 
 Init ==
   /\ binding = "Chord"
@@ -89,24 +94,34 @@ ReinstallTap ==
        liveWindowId, closingWindowIds, nextWindowId, popupLocked, preservedMode
      >>
 
-\* HID chord press at timestamp `ts`: suppressed iff IsSuppressed("Chord", ts).
-\* Matching a recorded ("Chord", ts) capture consumes ONLY that edge; a captured
-\* CapsLock or Eject at `ts` does NOT suppress a Chord press at `ts`.
+\* HID chord press at timestamp `ts`:
+\* - Unconditionally suppressed during armed/interval ticks without consuming
+\*   `capturedEdges` (Finding N).
+\* - When `<<"Chord", ts>> \in capturedEdges` (outside armed/interval ticks),
+\*   either the incoming HID chord has the SAME keycode (suppressed & consumes
+\*   the captured edge) OR a DIFFERENT chord keycode (not suppressed — e.g. F5
+\*   captured while Cmd+Space arrives at `ts`).
 HidKeyDownAt(ts) ==
   /\ ts \in Ticks
   /\ tapHealth = "Active"
   /\ binding = "Chord"
   /\ held = "Idle"
-  /\ IF IsSuppressed("Chord", ts)
-     THEN /\ capturedEdges' =
-               IF <<"Chord", ts>> \in capturedEdges
-               THEN capturedEdges \ {<<"Chord", ts>>}
-               ELSE capturedEdges
-          /\ UNCHANGED <<
-               binding, held, boundSessionGen, activeCapsGen, nextGen, tapHealth,
-               recorderArmed, recordingStartTs, intervalTicks,
-               liveWindowId, closingWindowIds, nextWindowId, popupLocked, preservedMode
-             >>
+  /\ IF HardSuppressed(ts)
+     THEN UNCHANGED vars
+     ELSE IF <<"Chord", ts>> \in capturedEdges
+     THEN \/ /\ capturedEdges' = capturedEdges \ {<<"Chord", ts>>}
+             /\ UNCHANGED <<
+                  binding, held, boundSessionGen, activeCapsGen, nextGen, tapHealth,
+                  recorderArmed, recordingStartTs, intervalTicks,
+                  liveWindowId, closingWindowIds, nextWindowId, popupLocked, preservedMode
+                >>
+          \/ /\ held' = "Chord"
+             /\ boundSessionGen' = 0
+             /\ UNCHANGED <<
+                  binding, activeCapsGen, nextGen, tapHealth,
+                  recorderArmed, recordingStartTs, capturedEdges, intervalTicks,
+                  liveWindowId, closingWindowIds, nextWindowId, popupLocked, preservedMode
+                >>
      ELSE /\ held' = "Chord"
           /\ boundSessionGen' = 0
           /\ UNCHANGED <<
@@ -131,11 +146,10 @@ HidCapsLockDownAt(ts) ==
   /\ ts \in Ticks
   /\ tapHealth = "Active"
   /\ held = "Idle"
-  /\ IF IsSuppressed("CapsLock", ts)
-     THEN /\ capturedEdges' =
-               IF <<"CapsLock", ts>> \in capturedEdges
-               THEN capturedEdges \ {<<"CapsLock", ts>>}
-               ELSE capturedEdges
+  /\ IF HardSuppressed(ts)
+     THEN UNCHANGED vars
+     ELSE IF <<"CapsLock", ts>> \in capturedEdges
+     THEN /\ capturedEdges' = capturedEdges \ {<<"CapsLock", ts>>}
           /\ UNCHANGED <<
                binding, held, boundSessionGen, activeCapsGen, nextGen, tapHealth,
                recorderArmed, recordingStartTs, intervalTicks,
@@ -158,11 +172,10 @@ EjectKeyDownAt(ts) ==
   /\ ts \in Ticks
   /\ binding = "Eject"
   /\ held = "Idle"
-  /\ IF IsSuppressed("Eject", ts)
-     THEN /\ capturedEdges' =
-               IF <<"Eject", ts>> \in capturedEdges
-               THEN capturedEdges \ {<<"Eject", ts>>}
-               ELSE capturedEdges
+  /\ IF HardSuppressed(ts)
+     THEN UNCHANGED vars
+     ELSE IF <<"Eject", ts>> \in capturedEdges
+     THEN /\ capturedEdges' = capturedEdges \ {<<"Eject", ts>>}
           /\ UNCHANGED <<
                binding, held, boundSessionGen, activeCapsGen, nextGen, tapHealth,
                recorderArmed, recordingStartTs, intervalTicks,

@@ -598,6 +598,12 @@ impl PermissionMachine {
                 scope,
             } => {
                 if granted {
+                    // Advance generation so any earlier pending recheck timer is
+                    // superseded, and clear `refresh_when_active` since we are
+                    // already scheduling the granted refresh now (Finding W).
+                    self.input_request_generation += 1;
+                    self.input_request_refresh_completed = true;
+                    self.refresh_when_active = false;
                     vec![PermissionEffect::ScheduleDashboard(scope)]
                 } else {
                     self.input_request_generation += 1;
@@ -626,6 +632,11 @@ impl PermissionMachine {
                     self.input_request_activation_observed,
                 ) {
                     InputMonitoringRecheckOutcome::Granted => {
+                        // Consume `refresh_when_active` when the timer-first
+                        // refresh completes so dismissing the refreshed
+                        // dashboard and later reactivating never reopens it
+                        // (Finding W).
+                        self.refresh_when_active = false;
                         if self.input_request_refresh_completed {
                             Vec::new()
                         } else {
@@ -1381,5 +1392,111 @@ mod tests {
             vec![PermissionEffect::ScheduleDashboard(DashboardScope::Startup)]
         );
         assert!(machine.input_request_refresh_completed());
+    }
+
+    #[test]
+    fn timer_first_grant_clears_refresh_when_active_and_immediate_grant_supersedes_timer() {
+        let mut machine = PermissionMachine::new();
+        let ungranted = state(
+            PermissionStatus::NotGranted,
+            PermissionStatus::Granted,
+            PermissionStatus::Granted,
+        );
+        let granted = state(
+            PermissionStatus::Granted,
+            PermissionStatus::Granted,
+            PermissionStatus::Granted,
+        );
+
+        let _ = machine.step(PermissionEvent::Install {
+            state: ungranted,
+            preview_scope: None,
+        });
+        let _ = machine.step(PermissionEvent::DashboardOpened);
+        let _ = machine.step(PermissionEvent::DashboardDismissed { state: ungranted });
+        let _ = machine.step(PermissionEvent::DashboardActionClicked {
+            permission: Permission::InputMonitoring,
+            status: PermissionStatus::NotGranted,
+            scope: DashboardScope::Startup,
+        });
+        let effects = machine.step(PermissionEvent::InputMonitoringRequestReturned {
+            permission: Permission::InputMonitoring,
+            granted: false,
+            scope: DashboardScope::Startup,
+        });
+        let gen1 = match effects.as_slice() {
+            [PermissionEffect::ScheduleInputRecheck { generation, .. }] => *generation,
+            other => panic!("expected ScheduleInputRecheck, got {other:?}"),
+        };
+
+        // Timer-first grant fires before activation, schedules refresh, and clears refresh_when_active.
+        let timer_effects = machine.step(PermissionEvent::InputMonitoringRecheckFired {
+            permission: Permission::InputMonitoring,
+            scope: DashboardScope::Startup,
+            generation: gen1,
+            granted: true,
+            app_active: false,
+        });
+        assert_eq!(
+            timer_effects,
+            vec![PermissionEffect::ScheduleDashboard(DashboardScope::Startup)]
+        );
+        assert!(!machine.refresh_when_active());
+        let _ = machine.step(PermissionEvent::DashboardOpened);
+        let _ = machine.step(PermissionEvent::DashboardDismissed { state: granted });
+
+        // Later activation after dismissal MUST NOT reopen the dashboard.
+        assert!(machine
+            .step(PermissionEvent::AppDidBecomeActive { state: granted })
+            .is_empty());
+
+        // Scenario 2: pending timer from request 1 is superseded by an immediate grant on request 2.
+        let mut m2 = PermissionMachine::new();
+        let _ = m2.step(PermissionEvent::Install {
+            state: ungranted,
+            preview_scope: None,
+        });
+        let _ = m2.step(PermissionEvent::DashboardOpened);
+        let _ = m2.step(PermissionEvent::DashboardDismissed { state: ungranted });
+        let _ = m2.step(PermissionEvent::DashboardActionClicked {
+            permission: Permission::InputMonitoring,
+            status: PermissionStatus::NotGranted,
+            scope: DashboardScope::Startup,
+        });
+        let eff1 = m2.step(PermissionEvent::InputMonitoringRequestReturned {
+            permission: Permission::InputMonitoring,
+            granted: false,
+            scope: DashboardScope::Startup,
+        });
+        let stale_gen = match eff1.as_slice() {
+            [PermissionEffect::ScheduleInputRecheck { generation, .. }] => *generation,
+            other => panic!("expected ScheduleInputRecheck, got {other:?}"),
+        };
+        let _ = m2.step(PermissionEvent::DashboardActionClicked {
+            permission: Permission::InputMonitoring,
+            status: PermissionStatus::NotGranted,
+            scope: DashboardScope::Startup,
+        });
+        let imm = m2.step(PermissionEvent::InputMonitoringRequestReturned {
+            permission: Permission::InputMonitoring,
+            granted: true,
+            scope: DashboardScope::Startup,
+        });
+        assert_eq!(
+            imm,
+            vec![PermissionEffect::ScheduleDashboard(DashboardScope::Startup)]
+        );
+        assert!(!m2.refresh_when_active());
+        assert_ne!(m2.input_request_generation(), stale_gen);
+        // Earlier timer firing later must be ignored as stale!
+        assert!(m2
+            .step(PermissionEvent::InputMonitoringRecheckFired {
+                permission: Permission::InputMonitoring,
+                scope: DashboardScope::Startup,
+                generation: stale_gen,
+                granted: false,
+                app_active: true,
+            })
+            .is_empty());
     }
 }

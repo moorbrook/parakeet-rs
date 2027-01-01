@@ -213,9 +213,9 @@ WatcherFinishNoSpeech(k) ==
   /\ UNCHANGED <<reloadDeferred, starter, bucketsRunning, used, vetoed, transcribed>>
 
 WatcherPanic(k) ==
-  /\ watcher[k] = "running"
+  /\ watcher[k] \in {"running", "done"}
   /\ watcher' = [watcher EXCEPT ![k] = "panicked"]
-  /\ IF fsmState = "Listening" /\ activeGen = k
+  /\ IF activeGen = k /\ fsmState \in {"Listening", "Transcribing", "Rewriting"}
      THEN /\ fsmState' = "Idle"
           /\ activeMode' = "none"
           /\ activeGen' = 0
@@ -249,9 +249,10 @@ FinishPostCapture(k) ==
      >>
 
 \* Models take_for_shutdown(Idle) / recover(Idle): atomically clears any live
-\* session or post-capture owner; stale workers remain fenced by activeGen.
+\* session, post-capture owner, or ModelLoading state; stale workers remain
+\* fenced by activeGen.
 Shutdown ==
-  /\ fsmState \in {"Listening", "Transcribing", "Rewriting"}
+  /\ fsmState \in {"ModelLoading", "Listening", "Transcribing", "Rewriting"}
   /\ fsmState' = "Idle"
   /\ activeMode' = "none"
   /\ activeGen' = 0

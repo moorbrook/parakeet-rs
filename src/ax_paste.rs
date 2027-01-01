@@ -75,6 +75,10 @@ pub fn mark_app_terminating() {
     APP_TERMINATING.store(true, Ordering::Release);
 }
 
+pub(crate) fn is_app_terminating() -> bool {
+    APP_TERMINATING.load(Ordering::Acquire)
+}
+
 /// Owned, retained Accessibility UI element reference (`AXUIElementRef`).
 /// CoreFoundation UI elements are immutable value handles that support
 /// cross-thread `CFRetain` / `CFEqual` / `CFRelease`.
@@ -117,6 +121,23 @@ impl Drop for AxElementHandle {
             // released once here.
             unsafe { CFRelease(self.0) };
         }
+    }
+}
+
+#[cfg(test)]
+impl AxElementHandle {
+    /// Construct a real retained CoreFoundation object (`CFString`) for unit
+    /// tests so `CFEqual` / `CFRetain` / `CFRelease` exercise real CF identity
+    /// without touching live macOS Accessibility windows.
+    pub(crate) fn from_test_tag(tag: &str) -> Self {
+        use core_foundation::base::TCFType;
+        use core_foundation::string::CFString;
+        let s = CFString::new(tag);
+        let ptr = s.as_concrete_TypeRef().cast::<c_void>();
+        // SAFETY: `s` is a valid live `CFString`; `CFRetain` yields a +1 owned
+        // reference that `AxElementHandle::drop` will release once.
+        let retained = unsafe { CFRetain(ptr) };
+        Self(retained)
     }
 }
 
@@ -615,9 +636,26 @@ pub fn is_safe_multiline_editor(bundle_id: &str) -> bool {
     )
 }
 
+/// True when `text` is a single non-whitespace token (`file.tar.gz`,
+/// `api.getUser`, `PART.RS`, `ID7b12`), as opposed to multi-word prose.
+fn is_single_token(text: &str) -> bool {
+    !text.is_empty() && !text.chars().any(char::is_whitespace)
+}
+
+/// Strip trailing sentence punctuation from a single token while keeping
+/// internal dots (`file.rs.` -> `file.rs`, `tar.gz` -> `tar.gz`).
+fn trim_trailing_sentence_punct(text: &str) -> &str {
+    let trimmed = text.trim_end_matches(['.', ',', '!', '?', ';', ':']);
+    if trimmed.is_empty() {
+        text
+    } else {
+        trimmed
+    }
+}
+
 /// True when `text` is a single ALL-CAPS code/extension token with no spaces
-/// or lowercase letters (e.g. `"AB"`, `"CD"`, `"RS"`, `"TXT"`), as opposed to
-/// ordinary prose (`"NASA is ready."`, `"launched"`, `"Next"`).
+/// or lowercase letters (e.g. `"AB"`, `"CD"`, `"RS"`, `"PDF"`, `"RC1"`), as
+/// opposed to ordinary prose (`"NASA is ready."`, `"launched"`, `"Next"`).
 fn is_single_all_caps_code_token(text: &str) -> bool {
     !text.is_empty()
         && text.chars().any(|c| c.is_ascii_uppercase())
@@ -626,25 +664,16 @@ fn is_single_all_caps_code_token(text: &str) -> bool {
             .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_')
 }
 
-/// True when `text` is a single lowercase identifier token with no spaces
-/// (e.g. `"rs"`, `"five"` after `"part."` or `"3."`), as opposed to prose.
-fn is_single_lowercase_ident(text: &str) -> bool {
-    let mut chars = text.chars();
-    let Some(first) = chars.next() else {
-        return false;
-    };
-    first.is_ascii_lowercase()
-        && chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
-}
-
 /// Whether prepending a single space avoids gluing `next_text` onto the
 /// character immediately before the caret (`prev_char`), while keeping
 /// replacement selections, numeric/code runs (`3` + `5`, `AB` + `12`,
-/// `12` + `AB`, `AB` + `CD`), numeric commas (`3,` + `5`), decimals (`3.` + `5`),
-/// and dotted identifiers/extensions (`part.` + `rs`, `part.` + `RS`) intact,
-/// and preserving ordinary word/sentence separation (`5` + `boxes`,
-/// `NASA` + `launched`, `OK.` + `NASA is ready.`, `3.` + `Next`,
-/// `end.` + `Second.`, `hello` + `world`).
+/// `12` + `AB`, `AB` + `CD`, `ID7` + `b12`), numeric commas (`3,` + `5`),
+/// decimals (`3.` + `5`), and dotted identifiers/extensions (`part.` + `rs`,
+/// `file.` + `tar.gz`, `api.` + `getUser`, `PART.` + `RS`, `bolt2.` + `PDF`,
+/// `v2.` + `RC1`, `file.` + `rs.`, `data.` + `items[0]`) intact, and
+/// preserving ordinary word/sentence separation (`5` + `boxes`,
+/// `NASA` + `launched`, `OK.` + `NASA is ready.`, `OK.` + `NASA`,
+/// `3.` + `Next`, `end.` + `Second.`, `hello` + `world`).
 pub fn needs_leading_space(
     prev_prev: Option<char>,
     prev_char: Option<char>,
@@ -666,10 +695,22 @@ pub fn needs_leading_space(
         return false;
     }
 
-    // Keep numeric runs (`3` + `5`) and digit+ALL-CAPS code tokens (`12` + `AB`)
-    // intact, while separating digits from ordinary prose (`5` + `boxes`).
+    let single_token = is_single_token(next_text);
+
+    // Keep numeric runs (`3` + `5`), digit+ALL-CAPS code tokens (`12` + `AB`),
+    // and identifier continuations (`ID7` + `b12`) intact, while separating
+    // digits from ordinary prose (`5` + `boxes`).
     if prev.is_ascii_digit() {
-        return !(next.is_ascii_digit() || is_single_all_caps_code_token(next_text));
+        if next.is_ascii_digit() || is_single_all_caps_code_token(next_text) {
+            return false;
+        }
+        if single_token
+            && prev_prev.is_some_and(|c| c.is_ascii_uppercase() || c == '_')
+            && next_text.chars().any(|c| c.is_ascii_digit())
+        {
+            return false;
+        }
+        return true;
     }
 
     // Keep numeric commas (`3,` + `5`) intact.
@@ -678,26 +719,41 @@ pub fn needs_leading_space(
     }
 
     // Distinguish decimals (`3.` + `5`, `.` + `5`) and dotted identifiers /
-    // extensions (`part.` + `rs`, `part.` + `RS`, `3.` + `five`) from ordinary
-    // sentences (`OK.` + `NASA is ready.`, `3.` + `Next`, `end.` + `Second.`,
+    // extensions (`part.` + `rs`, `file.` + `tar.gz`, `api.` + `getUser`,
+    // `pkg.` + `v2.beta`, `file.` + `rs.`, `data.` + `items[0]`, `part.` + `RS`,
+    // `bolt2.` + `PDF`, `v2.` + `RC1`, `PART.` + `RS`) from ordinary sentences
+    // (`OK.` + `NASA is ready.`, `OK.` + `NASA`, `3.` + `Next`, `end.` + `Second.`,
     // `end.` + `I went`, `done.` + `(note)`).
     if prev == '.' {
-        if next.is_ascii_digit() || is_single_lowercase_ident(next_text) {
+        if next.is_ascii_digit() {
             return false;
         }
-        if prev_prev.is_some_and(|c| c.is_ascii_lowercase())
-            && is_single_all_caps_code_token(next_text)
-        {
-            return false;
+        if single_token {
+            let stem = trim_trailing_sentence_punct(next_text);
+            if stem.starts_with(|c: char| c.is_ascii_lowercase()) {
+                return false;
+            }
+            if is_single_all_caps_code_token(stem) {
+                if prev_prev
+                    .is_some_and(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
+                {
+                    return false;
+                }
+                if prev_prev.is_some_and(|c| c.is_ascii_uppercase())
+                    && (stem.len() <= 3 || stem.chars().any(|c| c.is_ascii_digit()))
+                {
+                    return false;
+                }
+            }
         }
         return true;
     }
 
     // Keep code tokens (`AB` + `12`, `AB` + `CD`) intact, while separating
     // uppercase acronyms/pronouns from ordinary prose (`NASA` + `launched`,
-    // `I` + `went`).
+    // `NASA` + `2 missions`, `I` + `went`).
     if prev.is_ascii_uppercase() {
-        if next.is_ascii_digit() {
+        if next.is_ascii_digit() && single_token {
             return false;
         }
         let prev_is_caps_run = prev_prev
@@ -1797,6 +1853,17 @@ mod tests {
         assert!(needs_leading_space(Some('K'), Some('.'), false, "NASA"));
         assert!(needs_leading_space(Some('d'), Some('.'), false, "NASA is ready."));
         assert!(needs_leading_space(Some('A'), Some('B'), false, "CD ef"));
+        assert!(needs_leading_space(Some('S'), Some('A'), false, "2 missions"));
+        // Astra reverify2 S: compound/camelCase/digit-alnum identifiers stay joined.
+        assert!(!needs_leading_space(Some('e'), Some('.'), false, "tar.gz"));
+        assert!(!needs_leading_space(Some('i'), Some('.'), false, "getUser"));
+        assert!(!needs_leading_space(Some('T'), Some('.'), false, "RS"));
+        assert!(!needs_leading_space(Some('2'), Some('.'), false, "PDF"));
+        assert!(!needs_leading_space(Some('g'), Some('.'), false, "v2.beta"));
+        assert!(!needs_leading_space(Some('e'), Some('.'), false, "rs."));
+        assert!(!needs_leading_space(Some('a'), Some('.'), false, "items[0]"));
+        assert!(!needs_leading_space(Some('2'), Some('.'), false, "RC1"));
+        assert!(!needs_leading_space(Some('D'), Some('7'), false, "b12"));
 
         // Do not add space after whitespace, opening delimiters, quotes, or unknown context.
         assert!(!needs_leading_space(None, None, false, "Hello"));

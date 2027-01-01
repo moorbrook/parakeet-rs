@@ -462,11 +462,15 @@ impl DictationFsm {
                     let session_gen = inner.next_session_gen;
                     inner.next_session_gen = inner.next_session_gen.wrapping_add(1).max(1);
                     let ui_seq = crate::hud::next_state_seq();
+                    let cutoff = CaptureCutoffHandle::new();
+                    let endpoint_target = Arc::new(
+                        EndpointTargetSlot::for_session_with_cutoff(session_gen, cutoff.clone()),
+                    );
                     inner.phase = DictationPhase::Listening {
                         session_gen,
                         mode: desired_start_mode,
-                        cutoff: CaptureCutoffHandle::new(),
-                        endpoint_target: Arc::new(EndpointTargetSlot::for_session(session_gen)),
+                        cutoff,
+                        endpoint_target,
                         slot: ListeningSlot::Starting {
                             pending_terminate: None,
                         },
@@ -555,11 +559,15 @@ impl DictationFsm {
             DictationPhase::Idle => {
                 let session_gen = inner.next_session_gen;
                 inner.next_session_gen = inner.next_session_gen.wrapping_add(1).max(1);
+                let cutoff = CaptureCutoffHandle::new();
+                let endpoint_target = Arc::new(
+                    EndpointTargetSlot::for_session_with_cutoff(session_gen, cutoff.clone()),
+                );
                 inner.phase = DictationPhase::Listening {
                     session_gen,
                     mode: ActiveSessionMode::Hold,
-                    cutoff: CaptureCutoffHandle::new(),
-                    endpoint_target: Arc::new(EndpointTargetSlot::for_session(session_gen)),
+                    cutoff,
+                    endpoint_target,
                     slot: ListeningSlot::Starting {
                         pending_terminate: None,
                     },

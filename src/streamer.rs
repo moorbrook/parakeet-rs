@@ -37,6 +37,12 @@ const NO_SPEECH_TIMEOUT: Duration = Duration::from_secs(5);
 /// have the same upper bound on a single utterance.
 const MANUAL_MAX_RECORDING: Duration = Duration::from_secs(30);
 const MAX_MANUAL_SAMPLES: usize = (MANUAL_MAX_RECORDING.as_secs() as usize) * (SAMPLE_RATE as usize);
+/// Upper bound on Tap capture before speech onset is confirmed
+/// (`NO_SPEECH_TIMEOUT + MAX_SPEECH_S`), preventing an unbounded startup
+/// backlog from reaching CoreAudio/tap while VAD loads (Finding H).
+const MAX_TAP_STARTUP_SAMPLES: usize =
+    ((NO_SPEECH_TIMEOUT.as_secs() as usize) + (crate::vad::MAX_SPEECH_S as usize))
+        * (SAMPLE_RATE as usize);
 
 /// How long the Hold loop blocks on the audio tap before re-checking the
 /// hotkey signal. This is the floor on release-to-observed latency, so it is
@@ -141,6 +147,7 @@ struct VadRun {
     tap_rx: Receiver<Vec<f32>>,
     signal_rx: Receiver<Signal>,
     endpoint_target: Arc<EndpointTargetSlot>,
+    cancel_flag: Arc<AtomicBool>,
     speculative_cancel: Arc<AtomicBool>,
     timer: PhaseTimer,
 }
@@ -177,8 +184,16 @@ struct EndpointTargetInner {
     /// Generation-bound slots fail closed as `ProtectionStatus::Unknown` if no
     /// pre-release field+selection snapshot was verified for this session.
     session_gen: Option<u64>,
+    /// Shared capture cutoff handle coupled to this session. The instant
+    /// `cutoff.freeze_now()` flips `CUTOFF_FROZEN_BIT` (whether by release,
+    /// cancel, VAD endpoint, or cap), no further monitor observation may
+    /// overwrite `pre_release_field` (Findings F & G).
+    cutoff: Option<CaptureCutoffHandle>,
+    /// Explicit seal latched whenever capture freezes even on non-CoreAudio
+    /// `CaptureStop` test harnesses.
+    observations_sealed: bool,
     /// Latest verified `(owner_pid, AxElementHandle, SelectionRange)` observed
-    /// during `Listening` before release/Stop so both automatic VAD endpoints
+    /// during `Listening` before capture freeze so both automatic VAD endpoints
     /// and async pinned AX enrichment reject any field or selection switch.
     pre_release_field: Option<ObservedFieldSnapshot>,
 }
@@ -233,28 +248,56 @@ pub(crate) struct EndpointTargetSlot {
 
 impl EndpointTargetSlot {
     pub(crate) fn new() -> Self {
-        Self::with_options(None, Duration::from_millis(250))
+        Self::with_options(None, None, Duration::from_millis(250))
     }
 
+    pub(crate) fn for_session_with_cutoff(
+        session_gen: u64,
+        cutoff: CaptureCutoffHandle,
+    ) -> Self {
+        Self::with_options(Some(session_gen), Some(cutoff), Duration::from_millis(250))
+    }
+
+    #[cfg(test)]
     pub(crate) fn for_session(session_gen: u64) -> Self {
-        Self::with_options(Some(session_gen), Duration::from_millis(250))
+        Self::with_options(Some(session_gen), None, Duration::from_millis(250))
     }
 
     #[cfg(test)]
     pub(crate) fn with_wait_timeout(wait_timeout: Duration) -> Self {
-        Self::with_options(None, wait_timeout)
+        Self::with_options(None, None, wait_timeout)
     }
 
-    fn with_options(session_gen: Option<u64>, wait_timeout: Duration) -> Self {
+    fn with_options(
+        session_gen: Option<u64>,
+        cutoff: Option<CaptureCutoffHandle>,
+        wait_timeout: Duration,
+    ) -> Self {
         Self {
             inner: Mutex::new(EndpointTargetInner {
                 phase: EndpointTargetState::Unstarted,
                 session_gen,
+                cutoff,
+                observations_sealed: false,
                 pre_release_field: None,
             }),
             ready_cv: Condvar::new(),
             wait_timeout,
         }
+    }
+
+    /// Seal `pre_release_field` against any subsequent `protection-monitor`
+    /// update at the exact audio-freeze boundary (Findings F & G).
+    pub(crate) fn seal_observations(&self) {
+        self.inner.lock().observations_sealed = true;
+    }
+
+    fn observations_frozen(inner: &EndpointTargetInner) -> bool {
+        inner.observations_sealed
+            || inner
+                .cutoff
+                .as_ref()
+                .is_some_and(CaptureCutoffHandle::is_frozen)
     }
 
     #[cfg(test)]
@@ -294,15 +337,16 @@ impl EndpointTargetSlot {
     }
 
     /// Record the latest verified field+selection snapshot observed during
-    /// `Listening` for `session_gen` (ignored if generation mismatches or once
-    /// the endpoint edge has been pinned).
+    /// `Listening` for `session_gen` (ignored if generation mismatches, once
+    /// audio capture has frozen, or once the endpoint edge has been pinned).
     pub(crate) fn record_observed_field(
         &self,
         session_gen: u64,
         snapshot: ObservedFieldSnapshot,
     ) {
         let mut inner = self.inner.lock();
-        if inner.session_gen.map_or(true, |g| g == session_gen)
+        if !Self::observations_frozen(&inner)
+            && inner.session_gen.map_or(true, |g| g == session_gen)
             && matches!(inner.phase, EndpointTargetState::Unstarted)
         {
             inner.pre_release_field = Some(snapshot);
@@ -311,10 +355,11 @@ impl EndpointTargetSlot {
 
     /// Clear any cached pre-release field observation for `session_gen` when
     /// a subsequent monitor poll observes `ProtectionStatus::Unknown` or lacks
-    /// a verified selection snapshot.
+    /// a verified selection snapshot (ignored after audio capture has frozen).
     pub(crate) fn clear_observed_field(&self, session_gen: u64) {
         let mut inner = self.inner.lock();
-        if inner.session_gen.map_or(true, |g| g == session_gen)
+        if !Self::observations_frozen(&inner)
+            && inner.session_gen.map_or(true, |g| g == session_gen)
             && matches!(inner.phase, EndpointTargetState::Unstarted)
         {
             inner.pre_release_field = None;
@@ -371,10 +416,6 @@ impl EndpointTargetSlot {
             inner.phase = EndpointTargetState::Ready(None);
             self.ready_cv.notify_all();
         }
-    }
-
-    fn wait_or_capture(&self) -> Option<FocusTarget> {
-        self.wait_or_else(crate::ax_paste::capture_focus_target)
     }
 
     pub(crate) fn wait_or_else(
@@ -586,9 +627,12 @@ fn start_with_strategy_on_device_and_handles(
     let (outcome_tx, outcome_rx) = channel::<Outcome>();
 
     // Enforce Hold's 30 s sample deadline directly at CoreAudio acceptance
-    // before capture starts so a stalled Hold VAD load can never over-record.
-    if matches!(mode, Mode::Manual) {
-        cutoff.set_max_samples(MAX_MANUAL_SAMPLES);
+    // before capture starts so a stalled Hold VAD load can never over-record,
+    // and bound Tap's pre-onset startup backlog so stalled VAD loads cannot
+    // accumulate unbounded audio before speech onset publishes the tighter cap.
+    match mode {
+        Mode::Manual => cutoff.set_max_samples(MAX_MANUAL_SAMPLES),
+        Mode::VadAutoStop => cutoff.set_max_samples(MAX_TAP_STARTUP_SAMPLES),
     }
 
     let capture = AudioCapture::start_with_tap_and_cutoff(tap_tx, input_device, cutoff.clone())
@@ -672,6 +716,7 @@ fn start_with_strategy_on_device_and_handles(
                         tap_rx,
                         signal_rx,
                         endpoint_target: endpoint_target_for_watcher,
+                        cancel_flag: cancel_flag_for_watcher,
                         speculative_cancel: speculative_cancel_for_watcher,
                         timer,
                     }),
@@ -694,6 +739,7 @@ fn start_with_strategy_on_device_and_handles(
                         }
                         None if capture_started_at.elapsed() > MANUAL_MAX_RECORDING => {
                             let _ = capture.cutoff_handle().freeze_now();
+                            endpoint_target_for_watcher.seal_observations();
                             let mut timer = timer;
                             timer.mark_vad_endpoint();
                             finish_manual(
@@ -721,6 +767,7 @@ fn start_with_strategy_on_device_and_handles(
                                 timer,
                                 capture_started_at,
                                 &endpoint_target_for_watcher,
+                                &cancel_flag_for_watcher,
                                 windowing,
                             )
                         }
@@ -892,7 +939,7 @@ fn build_hold_windowing(
         log::warn!("hold windowing off: {reason}");
         return None;
     }
-    let vad = match Vad::load_candidate(vad_model) {
+    let vad = match Vad::load_candidate_cancellable(vad_model, Some(&cancel)) {
         Ok(vad) => vad,
         Err(error) => {
             log::warn!("hold windowing off: loading Silero failed: {error:#}");
@@ -915,19 +962,48 @@ fn build_hold_windowing(
 
 pub(crate) trait VadFeed {
     fn accept_waveform(&mut self, samples: &[f32]) -> Result<()>;
+    fn accept_waveform_cancellable(
+        &mut self,
+        samples: &[f32],
+        cancel: Option<&AtomicBool>,
+    ) -> Result<()> {
+        if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+            return Err(anyhow!("VAD frame cancelled"));
+        }
+        self.accept_waveform(samples)
+    }
     fn detected(&self) -> bool;
     fn last_frame_positive(&self) -> bool;
+    /// Exact first positive sample of the first confirmed speech streak when
+    /// tracked internally by the VAD implementation.
+    fn speech_onset_sample(&self) -> Option<u64> {
+        None
+    }
+    fn request_shutdown(&mut self) {}
 }
 
 impl VadFeed for Vad {
     fn accept_waveform(&mut self, samples: &[f32]) -> Result<()> {
         Vad::accept_waveform(self, samples)
     }
+    fn accept_waveform_cancellable(
+        &mut self,
+        samples: &[f32],
+        cancel: Option<&AtomicBool>,
+    ) -> Result<()> {
+        Vad::accept_waveform_cancellable(self, samples, cancel)
+    }
     fn detected(&self) -> bool {
         Vad::detected(self)
     }
     fn last_frame_positive(&self) -> bool {
         Vad::last_frame_positive(self)
+    }
+    fn speech_onset_sample(&self) -> Option<u64> {
+        Vad::speech_onset_sample(self)
+    }
+    fn request_shutdown(&mut self) {
+        Vad::request_shutdown(self);
     }
 }
 
@@ -959,10 +1035,11 @@ fn run_vad(run: VadRun) -> Outcome {
         tap_rx,
         signal_rx,
         endpoint_target,
+        cancel_flag,
         speculative_cancel,
         timer,
     } = run;
-    run_vad_core(
+    run_vad_core_cancellable(
         capture,
         vad.confirming,
         vad.candidate,
@@ -972,6 +1049,7 @@ fn run_vad(run: VadRun) -> Outcome {
         tap_rx,
         signal_rx,
         &endpoint_target,
+        &cancel_flag,
         &speculative_cancel,
         timer,
         crate::ax_paste::is_protected_input_active,
@@ -984,21 +1062,24 @@ fn max_tap_endpoint_samples(speech_start_sample: Option<u64>) -> usize {
 }
 
 /// Complete an explicit `Signal::Finalize` in Tap mode:
-/// - Freeze capture and check protection first.
+/// - Freeze capture, seal `endpoint_target` observations, and check protection first.
 /// - Stop capture BEFORE resolving `endpoint_target` so an empty recording
 ///   returns `Outcome::Cancelled` while leaving `targetSlot` untouched.
 /// - If `Finalize` arrived before VAD had observed speech onset and the
 ///   recording exceeds `MAX_MANUAL_SAMPLES`, scan unprocessed frames through
-///   `confirming` to locate speech onset so leading silence never truncates
-///   final speech (Finding H).
+///   `confirming` using cooperative cancellation (`cancel_flag` + `signal_rx`)
+///   to locate exact first-positive speech onset (Findings H & Q).
 #[allow(clippy::too_many_arguments)]
 fn finish_vad_finalize<C, Vc, P, F>(
     capture: C,
     confirming: &mut Vc,
     processed_vad_samples: u64,
     mut speech_start_sample: Option<u64>,
+    mut pending_positive_onset: Option<u64>,
     mut timer: PhaseTimer,
     endpoint_target: &EndpointTargetSlot,
+    signal_rx: &Receiver<Signal>,
+    cancel_flag: &AtomicBool,
     is_protected: &mut P,
     capture_focus: &mut F,
 ) -> Outcome
@@ -1009,6 +1090,12 @@ where
     F: FnMut() -> Option<FocusTarget>,
 {
     capture.freeze_capture();
+    endpoint_target.seal_observations();
+    if cancel_flag.load(Ordering::Acquire) || matches!(poll_signal(signal_rx), Some(Signal::Cancel))
+    {
+        let _ = capture.stop_capture();
+        return Outcome::Cancelled;
+    }
     if is_protected() {
         let _ = capture.stop_capture();
         return Outcome::SecureInterrupted;
@@ -1028,16 +1115,43 @@ where
         let win = WINDOW_SAMPLES as usize;
         let mut offset = (processed_vad_samples as usize).min(samples.len());
         while offset + win <= samples.len() {
-            if let Err(err) = confirming.accept_waveform(&samples[offset..offset + win]) {
+            if cancel_flag.load(Ordering::Acquire)
+                || matches!(poll_signal(signal_rx), Some(Signal::Cancel))
+            {
+                return Outcome::Cancelled;
+            }
+            if let Err(err) = confirming
+                .accept_waveform_cancellable(&samples[offset..offset + win], Some(cancel_flag))
+            {
+                if cancel_flag.load(Ordering::Acquire)
+                    || matches!(poll_signal(signal_rx), Some(Signal::Cancel))
+                {
+                    return Outcome::Cancelled;
+                }
                 log::warn!("onset scan during early Finalize failed ({err:#}); using 30s ceiling");
                 break;
             }
-            if confirming.detected() {
-                speech_start_sample = Some(offset as u64);
+            let detected = confirming.detected();
+            if confirming.last_frame_positive() {
+                pending_positive_onset.get_or_insert(offset as u64);
+            } else if !detected {
+                pending_positive_onset = None;
+            }
+            if detected {
+                speech_start_sample = Some(
+                    confirming
+                        .speech_onset_sample()
+                        .or(pending_positive_onset)
+                        .unwrap_or(offset as u64),
+                );
                 break;
             }
             offset += win;
         }
+    }
+    if cancel_flag.load(Ordering::Acquire) || matches!(poll_signal(signal_rx), Some(Signal::Cancel))
+    {
+        return Outcome::Cancelled;
     }
     samples.truncate(max_tap_endpoint_samples(speech_start_sample));
     if samples.is_empty() {
@@ -1062,7 +1176,50 @@ where
 }
 
 #[allow(clippy::too_many_arguments)]
+#[cfg(test)]
 pub(crate) fn run_vad_core<C, Vc, Vk, P, F>(
+    capture: C,
+    confirming: Vc,
+    candidate: Option<Vk>,
+    asr: Arc<Asr>,
+    endpoint_strategy: EndpointStrategy,
+    confirmation_ms: u32,
+    tap_rx: Receiver<Vec<f32>>,
+    signal_rx: Receiver<Signal>,
+    endpoint_target: &EndpointTargetSlot,
+    speculative_cancel: &AtomicBool,
+    timer: PhaseTimer,
+    is_protected: P,
+    capture_focus: F,
+) -> Outcome
+where
+    C: CaptureStop,
+    Vc: VadFeed,
+    Vk: VadFeed,
+    P: FnMut() -> bool,
+    F: FnMut() -> Option<FocusTarget>,
+{
+    let cancel_flag = AtomicBool::new(false);
+    run_vad_core_cancellable(
+        capture,
+        confirming,
+        candidate,
+        asr,
+        endpoint_strategy,
+        confirmation_ms,
+        tap_rx,
+        signal_rx,
+        endpoint_target,
+        &cancel_flag,
+        speculative_cancel,
+        timer,
+        is_protected,
+        capture_focus,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn run_vad_core_cancellable<C, Vc, Vk, P, F>(
     capture: C,
     mut confirming: Vc,
     mut candidate: Option<Vk>,
@@ -1072,6 +1229,7 @@ pub(crate) fn run_vad_core<C, Vc, Vk, P, F>(
     tap_rx: Receiver<Vec<f32>>,
     signal_rx: Receiver<Signal>,
     endpoint_target: &EndpointTargetSlot,
+    cancel_flag: &AtomicBool,
     speculative_cancel: &AtomicBool,
     mut timer: PhaseTimer,
     mut is_protected: P,
@@ -1096,11 +1254,19 @@ where
     let mut saw_speech = false;
     let mut speech_started_at: Option<Instant> = None;
     let mut speech_start_sample: Option<u64> = None;
+    let mut pending_positive_onset: Option<u64> = None;
 
     loop {
+        if cancel_flag.load(Ordering::Acquire) {
+            capture.freeze_capture();
+            endpoint_target.seal_observations();
+            let _ = capture.stop_capture();
+            return Outcome::Cancelled;
+        }
         match poll_signal(&signal_rx) {
             Some(Signal::Cancel) => {
                 capture.freeze_capture();
+                endpoint_target.seal_observations();
                 let _ = capture.stop_capture();
                 return Outcome::Cancelled;
             }
@@ -1110,8 +1276,11 @@ where
                     &mut confirming,
                     processed_vad_samples,
                     speech_start_sample,
+                    pending_positive_onset,
                     timer,
                     endpoint_target,
+                    &signal_rx,
+                    cancel_flag,
                     &mut is_protected,
                     &mut capture_focus,
                 );
@@ -1124,6 +1293,7 @@ where
             if is_protected() {
                 log::warn!("run_vad: protected input became active; cancelling session");
                 capture.freeze_capture();
+                endpoint_target.seal_observations();
                 let _ = capture.stop_capture();
                 return Outcome::SecureInterrupted;
             }
@@ -1131,6 +1301,7 @@ where
 
         if !saw_speech && session_start.elapsed() > NO_SPEECH_TIMEOUT {
             capture.freeze_capture();
+            endpoint_target.seal_observations();
             let _ = capture.stop_capture();
             return Outcome::NoSpeech;
         }
@@ -1142,7 +1313,10 @@ where
         if let Some(t) = speech_started_at {
             if t.elapsed() > Duration::from_secs(crate::vad::MAX_SPEECH_S as u64) {
                 capture.freeze_capture();
-                if matches!(poll_signal(&signal_rx), Some(Signal::Cancel)) {
+                endpoint_target.seal_observations();
+                if cancel_flag.load(Ordering::Acquire)
+                    || matches!(poll_signal(&signal_rx), Some(Signal::Cancel))
+                {
                     let _ = capture.stop_capture();
                     return Outcome::Cancelled;
                 }
@@ -1169,9 +1343,16 @@ where
         mono_audio.extend(chunk);
 
         while window_buf.len() >= WINDOW_SAMPLES as usize {
+            if cancel_flag.load(Ordering::Acquire) {
+                capture.freeze_capture();
+                endpoint_target.seal_observations();
+                let _ = capture.stop_capture();
+                return Outcome::Cancelled;
+            }
             match poll_signal(&signal_rx) {
                 Some(Signal::Cancel) => {
                     capture.freeze_capture();
+                    endpoint_target.seal_observations();
                     let _ = capture.stop_capture();
                     return Outcome::Cancelled;
                 }
@@ -1181,8 +1362,11 @@ where
                         &mut confirming,
                         processed_vad_samples,
                         speech_start_sample,
+                        pending_positive_onset,
                         timer,
                         endpoint_target,
+                        &signal_rx,
+                        cancel_flag,
                         &mut is_protected,
                         &mut capture_focus,
                     );
@@ -1190,26 +1374,48 @@ where
                 None => {}
             }
 
+            let frame_start = processed_vad_samples;
             window.clear();
             window.extend(window_buf.drain(..WINDOW_SAMPLES as usize));
-            if let Err(error) = confirming.accept_waveform(&window) {
+            if let Err(error) = confirming.accept_waveform_cancellable(&window, Some(cancel_flag)) {
                 capture.freeze_capture();
+                endpoint_target.seal_observations();
                 let _ = capture.stop_capture();
+                if cancel_flag.load(Ordering::Acquire)
+                    || matches!(poll_signal(&signal_rx), Some(Signal::Cancel))
+                {
+                    return Outcome::Cancelled;
+                }
                 return Outcome::Error(error.context("confirming Core ML VAD inference failed"));
             }
             processed_vad_samples = processed_vad_samples.saturating_add(u64::from(WINDOW_SAMPLES));
 
             let detected_now = confirming.detected();
             let confirming_positive = confirming.last_frame_positive();
+            if !saw_speech {
+                if confirming_positive {
+                    pending_positive_onset.get_or_insert(frame_start);
+                } else if !detected_now {
+                    pending_positive_onset = None;
+                }
+            }
             let mut candidate_detected = None;
             let mut candidate_positive = false;
             if let Some(cand) = candidate.as_mut() {
-                match cand.accept_waveform(&window) {
+                match cand.accept_waveform_cancellable(&window, Some(cancel_flag)) {
                     Ok(()) => {
                         candidate_detected = Some(cand.detected());
                         candidate_positive = cand.last_frame_positive();
                     }
                     Err(error) => {
+                        if cancel_flag.load(Ordering::Acquire)
+                            || matches!(poll_signal(&signal_rx), Some(Signal::Cancel))
+                        {
+                            capture.freeze_capture();
+                            endpoint_target.seal_observations();
+                            let _ = capture.stop_capture();
+                            return Outcome::Cancelled;
+                        }
                         log::warn!(
                             "candidate Core ML VAD inference failed; degrading to serial mode: {error:#}"
                         );
@@ -1222,8 +1428,12 @@ where
             if detected_now && !saw_speech {
                 saw_speech = true;
                 speech_started_at = Some(Instant::now());
-                speech_start_sample =
-                    Some(processed_vad_samples.saturating_sub(u64::from(WINDOW_SAMPLES)));
+                speech_start_sample = Some(
+                    confirming
+                        .speech_onset_sample()
+                        .or(pending_positive_onset)
+                        .unwrap_or(frame_start),
+                );
                 capture.set_max_samples(max_tap_endpoint_samples(speech_start_sample));
             }
 
@@ -1247,6 +1457,11 @@ where
 
             if effective_strategy == EndpointStrategy::Serial && !detected_now && saw_speech {
                 capture.freeze_capture();
+                endpoint_target.seal_observations();
+                if cancel_flag.load(Ordering::Acquire) {
+                    let _ = capture.stop_capture();
+                    return Outcome::Cancelled;
+                }
                 match poll_signal(&signal_rx) {
                     Some(Signal::Cancel) => {
                         let _ = capture.stop_capture();
@@ -1258,8 +1473,11 @@ where
                             &mut confirming,
                             processed_vad_samples,
                             speech_start_sample,
+                            pending_positive_onset,
                             timer,
                             endpoint_target,
+                            &signal_rx,
+                            cancel_flag,
                             &mut is_protected,
                             &mut capture_focus,
                         );
@@ -1320,9 +1538,16 @@ where
                                 }
                             };
                             timer.mark_asr_done();
+                            if cancel_flag.load(Ordering::Acquire) {
+                                capture.freeze_capture();
+                                endpoint_target.seal_observations();
+                                let _ = capture.stop_capture();
+                                return Outcome::Cancelled;
+                            }
                             match poll_signal(&signal_rx) {
                                 Some(Signal::Cancel) => {
                                     capture.freeze_capture();
+                                    endpoint_target.seal_observations();
                                     let _ = capture.stop_capture();
                                     return Outcome::Cancelled;
                                 }
@@ -1332,8 +1557,11 @@ where
                                         &mut confirming,
                                         processed_vad_samples,
                                         speech_start_sample,
+                                        pending_positive_onset,
                                         timer,
                                         endpoint_target,
+                                        &signal_rx,
+                                        cancel_flag,
                                         &mut is_protected,
                                         &mut capture_focus,
                                     );
@@ -1359,6 +1587,11 @@ where
 
             if effective_strategy == EndpointStrategy::Speculative && !detected_now && saw_speech {
                 capture.freeze_capture();
+                endpoint_target.seal_observations();
+                if cancel_flag.load(Ordering::Acquire) {
+                    let _ = capture.stop_capture();
+                    return Outcome::Cancelled;
+                }
                 match poll_signal(&signal_rx) {
                     Some(Signal::Cancel) => {
                         let _ = capture.stop_capture();
@@ -1370,8 +1603,11 @@ where
                             &mut confirming,
                             processed_vad_samples,
                             speech_start_sample,
+                            pending_positive_onset,
                             timer,
                             endpoint_target,
+                            &signal_rx,
+                            cancel_flag,
                             &mut is_protected,
                             &mut capture_focus,
                         );
@@ -1409,7 +1645,10 @@ where
                     || (processed_vad_samples as usize) >= tap_cap
                 {
                     capture.freeze_capture();
-                    if matches!(poll_signal(&signal_rx), Some(Signal::Cancel)) {
+                    endpoint_target.seal_observations();
+                    if cancel_flag.load(Ordering::Acquire)
+                        || matches!(poll_signal(&signal_rx), Some(Signal::Cancel))
+                    {
                         let _ = capture.stop_capture();
                         return Outcome::Cancelled;
                     }
@@ -1594,12 +1833,13 @@ impl WindowDecoder {
 }
 
 /// Silero state and the cut planner for one held recording.
-struct HoldWindowing {
-    vad: Vad,
-    planner: WindowPlanner,
-    decoder: WindowDecoder,
+pub(crate) struct HoldWindowing<V = Vad> {
+    pub(crate) vad: V,
+    pub(crate) planner: WindowPlanner,
+    pub(crate) decoder: WindowDecoder,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_manual(
     capture: AudioCapture,
     tap_rx: Receiver<Vec<f32>>,
@@ -1607,6 +1847,7 @@ fn run_manual(
     mut timer: PhaseTimer,
     session_start: Instant,
     endpoint_target: &EndpointTargetSlot,
+    cancel_flag: &AtomicBool,
     mut windowing: Option<HoldWindowing>,
 ) -> Outcome {
     let mut last_secure_check = Instant::now();
@@ -1617,8 +1858,16 @@ fn run_manual(
     let mut manual_samples_fed: usize = 0;
 
     loop {
+        if cancel_flag.load(Ordering::Acquire) {
+            endpoint_target.seal_observations();
+            if let Some(windowing) = windowing {
+                windowing.decoder.cancel_and_finish();
+            }
+            return finish(capture, Outcome::Cancelled);
+        }
         match poll_signal(&signal_rx) {
             Some(Signal::Cancel) => {
+                endpoint_target.seal_observations();
                 if let Some(windowing) = windowing {
                     windowing.decoder.cancel_and_finish();
                 }
@@ -1635,6 +1884,7 @@ fn run_manual(
             || manual_samples_fed >= MAX_MANUAL_SAMPLES
         {
             let _ = capture.cutoff_handle().freeze_now();
+            endpoint_target.seal_observations();
             timer.mark_vad_endpoint();
             return finish_manual(capture, timer, windowing, endpoint_target);
         }
@@ -1643,6 +1893,7 @@ fn run_manual(
             last_secure_check = Instant::now();
             if crate::ax_paste::is_protected_input_active() {
                 log::warn!("run_manual: protected input became active; cancelling Hold");
+                endpoint_target.seal_observations();
                 if let Some(windowing) = windowing {
                     windowing.decoder.cancel_and_finish();
                 }
@@ -1663,8 +1914,16 @@ fn run_manual(
             }
         };
         while let Some(samples) = chunk {
+            if cancel_flag.load(Ordering::Acquire) {
+                endpoint_target.seal_observations();
+                if let Some(windowing) = windowing {
+                    windowing.decoder.cancel_and_finish();
+                }
+                return finish(capture, Outcome::Cancelled);
+            }
             match poll_signal(&signal_rx) {
                 Some(Signal::Cancel) => {
+                    endpoint_target.seal_observations();
                     if let Some(windowing) = windowing {
                         windowing.decoder.cancel_and_finish();
                     }
@@ -1680,6 +1939,7 @@ fn run_manual(
                 || manual_samples_fed >= MAX_MANUAL_SAMPLES
             {
                 let _ = capture.cutoff_handle().freeze_now();
+                endpoint_target.seal_observations();
                 timer.mark_vad_endpoint();
                 return finish_manual(capture, timer, windowing, endpoint_target);
             }
@@ -1691,9 +1951,26 @@ fn run_manual(
                 window_buf.extend_from_slice(bounded);
                 cut_audio.extend_from_slice(bounded);
                 while window_buf.len() >= WINDOW_SAMPLES as usize {
+                    if cancel_flag.load(Ordering::Acquire) {
+                        endpoint_target.seal_observations();
+                        if let Some(windowing) = windowing {
+                            windowing.decoder.cancel_and_finish();
+                        }
+                        return finish(capture, Outcome::Cancelled);
+                    }
                     frame.clear();
                     frame.extend(window_buf.drain(..WINDOW_SAMPLES as usize));
-                    if let Err(error) = state.vad.accept_waveform(&frame) {
+                    if let Err(error) = state
+                        .vad
+                        .accept_waveform_cancellable(&frame, Some(cancel_flag))
+                    {
+                        if cancel_flag.load(Ordering::Acquire) {
+                            endpoint_target.seal_observations();
+                            if let Some(windowing) = windowing {
+                                windowing.decoder.cancel_and_finish();
+                            }
+                            return finish(capture, Outcome::Cancelled);
+                        }
                         vad_failure = Some(error);
                         break;
                     }
@@ -1743,6 +2020,7 @@ fn run_manual(
 
         if session_start.elapsed() > MANUAL_MAX_RECORDING {
             let _ = capture.cutoff_handle().freeze_now();
+            endpoint_target.seal_observations();
             timer.mark_vad_endpoint();
             return finish_manual(capture, timer, windowing, endpoint_target);
         }
@@ -1755,19 +2033,45 @@ fn run_manual(
 /// during the hold.
 fn finish_manual(
     capture: AudioCapture,
-    mut timer: PhaseTimer,
+    timer: PhaseTimer,
     windowing: Option<HoldWindowing>,
     endpoint_target: &EndpointTargetSlot,
 ) -> Outcome {
-    let _ = capture.cutoff_handle().freeze_now();
-    if crate::ax_paste::is_protected_input_active() {
+    finish_manual_generic(
+        capture,
+        timer,
+        windowing,
+        endpoint_target,
+        crate::ax_paste::is_protected_input_active,
+        crate::ax_paste::capture_focus_target,
+    )
+}
+
+pub(crate) fn finish_manual_generic<C, V, P, F>(
+    capture: C,
+    mut timer: PhaseTimer,
+    windowing: Option<HoldWindowing<V>>,
+    endpoint_target: &EndpointTargetSlot,
+    mut is_protected: P,
+    mut capture_focus: F,
+) -> Outcome
+where
+    C: CaptureStop,
+    V: VadFeed,
+    P: FnMut() -> bool,
+    F: FnMut() -> Option<FocusTarget>,
+{
+    capture.freeze_capture();
+    endpoint_target.seal_observations();
+    if is_protected() {
         log::warn!("finish_manual: protected input active at release; discarding Hold");
         if let Some(windowing) = windowing {
             windowing.decoder.cancel_and_finish();
         }
-        return finish(capture, Outcome::SecureInterrupted);
+        let _ = capture.stop_capture();
+        return Outcome::SecureInterrupted;
     }
-    let focus_target = endpoint_target.wait_or_capture();
+    let focus_target = endpoint_target.wait_or_else(&mut capture_focus);
     if focus_target
         .as_ref()
         .is_some_and(|t| t.protection == crate::ax_paste::ProtectionStatus::Protected)
@@ -1776,9 +2080,10 @@ fn finish_manual(
         if let Some(windowing) = windowing {
             windowing.decoder.cancel_and_finish();
         }
-        return finish(capture, Outcome::SecureInterrupted);
+        let _ = capture.stop_capture();
+        return Outcome::SecureInterrupted;
     }
-    let recording = match capture.stop() {
+    let recording = match capture.stop_capture() {
         Ok(recording) => recording,
         Err(error) => {
             if let Some(windowing) = windowing {
@@ -2965,5 +3270,584 @@ mod tests {
             .wait_or_else(|| Some(simulated_protected))
             .expect("returns protected target");
         assert_eq!(resolved2.protection, ProtectionStatus::Protected);
+    }
+
+    #[test]
+    fn f_g_post_freeze_monitor_observations_cannot_overwrite_pre_freeze_field_or_unknown() {
+        use crate::ax_paste::{AxElementHandle, SelectionRange};
+
+        let elem_a = AxElementHandle::from_test_tag("field-A");
+        let elem_b = AxElementHandle::from_test_tag("field-B");
+        let sel_a = SelectionRange {
+            location: 10,
+            length: 0,
+        };
+        let sel_b = SelectionRange {
+            location: 90,
+            length: 0,
+        };
+
+        // Case 1 (kills `slot_selection` mutation & verifies F):
+        // Record field A BEFORE freeze; matching field A succeeds as VerifiedOrdinary;
+        // post-freeze attempt to overwrite with field B is rejected so live field B fails closed!
+        let cutoff1 = CaptureCutoffHandle::new();
+        let slot1 = EndpointTargetSlot::for_session_with_cutoff(10, cutoff1.clone());
+        slot1.record_observed_field(
+            10,
+            ObservedFieldSnapshot {
+                owner_pid: 100,
+                element: elem_a.clone(),
+                selection: sel_a,
+            },
+        );
+        let _ = cutoff1.freeze_now();
+        // Late monitor poll AFTER freeze tries to replace A with B -> MUST be ignored!
+        slot1.record_observed_field(
+            10,
+            ObservedFieldSnapshot {
+                owner_pid: 100,
+                element: elem_b.clone(),
+                selection: sel_b,
+            },
+        );
+        let resolved_b = slot1
+            .wait_or_else(|| {
+                Some(FocusTarget {
+                    pid: 100,
+                    bundle_id: Some("com.apple.Notes".into()),
+                    ax_element: Some(elem_b.clone()),
+                    ax_owner_pid: Some(100),
+                    selection: Some(sel_b),
+                    protection: ProtectionStatus::VerifiedOrdinary,
+                })
+            })
+            .expect("target");
+        assert_eq!(
+            resolved_b.protection,
+            ProtectionStatus::Unknown,
+            "post-freeze monitor write of field B must not authorize delivery to field B"
+        );
+
+        // Matching field A recorded pre-freeze MUST succeed as VerifiedOrdinary (kills `slot_selection`!).
+        let cutoff_ok = CaptureCutoffHandle::new();
+        let slot_ok = EndpointTargetSlot::for_session_with_cutoff(11, cutoff_ok.clone());
+        slot_ok.record_observed_field(
+            11,
+            ObservedFieldSnapshot {
+                owner_pid: 100,
+                element: elem_a.clone(),
+                selection: sel_a,
+            },
+        );
+        let _ = cutoff_ok.freeze_now();
+        let resolved_a = slot_ok
+            .wait_or_else(|| {
+                Some(FocusTarget {
+                    pid: 100,
+                    bundle_id: Some("com.apple.Notes".into()),
+                    ax_element: Some(elem_a.clone()),
+                    ax_owner_pid: Some(100),
+                    selection: Some(sel_a),
+                    protection: ProtectionStatus::VerifiedOrdinary,
+                })
+            })
+            .expect("target");
+        assert_eq!(resolved_a.protection, ProtectionStatus::VerifiedOrdinary);
+
+        // Case 2 (Finding G): Unknown throughout capture -> freeze -> late ordinary
+        // observation MUST NOT replace Unknown!
+        let cutoff_unk = CaptureCutoffHandle::new();
+        let slot_unk = EndpointTargetSlot::for_session_with_cutoff(12, cutoff_unk.clone());
+        let _ = cutoff_unk.freeze_now();
+        slot_unk.record_observed_field(
+            12,
+            ObservedFieldSnapshot {
+                owner_pid: 100,
+                element: elem_b.clone(),
+                selection: sel_b,
+            },
+        );
+        let resolved_unk = slot_unk
+            .wait_or_else(|| {
+                Some(FocusTarget {
+                    pid: 100,
+                    bundle_id: Some("com.apple.Notes".into()),
+                    ax_element: Some(elem_b),
+                    ax_owner_pid: Some(100),
+                    selection: Some(sel_b),
+                    protection: ProtectionStatus::VerifiedOrdinary,
+                })
+            })
+            .expect("target");
+        assert_eq!(resolved_unk.protection, ProtectionStatus::Unknown);
+    }
+
+    #[test]
+    fn h_confirming_7_frame_onset_publishes_exact_30s_sample_cap_and_kills_samplecap_mutation() {
+        struct CapRecordingCapture {
+            samples: Vec<f32>,
+            published_caps: Arc<Mutex<Vec<usize>>>,
+        }
+        impl CaptureStop for CapRecordingCapture {
+            fn freeze_capture(&self) {}
+            fn set_max_samples(&self, max_samples: usize) {
+                self.published_caps.lock().push(max_samples);
+            }
+            fn stop_capture(self) -> Result<Recording> {
+                Ok(Recording {
+                    samples: self.samples,
+                    sample_rate: SAMPLE_RATE,
+                })
+            }
+        }
+        // Emulates production `Vad::load_confirming` (7 positive frames confirm speech,
+        // with true speech onset at frame 0 of the 7-frame streak, not frame 6).
+        struct SevenFrameConfirmVad {
+            positive_streak: usize,
+            frame: usize,
+            confirmed_at: Option<u64>,
+            last_pos: bool,
+            probs: Vec<f32>,
+        }
+        impl VadFeed for SevenFrameConfirmVad {
+            fn accept_waveform(&mut self, _samples: &[f32]) -> Result<()> {
+                let p = self.probs.get(self.frame).copied().unwrap_or(0.0);
+                self.last_pos = p > 0.5;
+                if self.last_pos {
+                    self.positive_streak += 1;
+                    if self.positive_streak == 7 && self.confirmed_at.is_none() {
+                        let onset_frame = self.frame + 1 - 7;
+                        self.confirmed_at = Some((onset_frame * WINDOW_SAMPLES as usize) as u64);
+                    }
+                } else {
+                    self.positive_streak = 0;
+                }
+                self.frame += 1;
+                Ok(())
+            }
+            fn detected(&self) -> bool {
+                self.confirmed_at.is_some() && self.positive_streak > 0
+            }
+            fn last_frame_positive(&self) -> bool {
+                self.last_pos
+            }
+            fn speech_onset_sample(&self) -> Option<u64> {
+                self.confirmed_at
+            }
+        }
+
+        // Case 1: speech starts at sample 0 -> cap MUST be exact 480_000 (not 483_072)!
+        let (tap_tx, tap_rx) = channel();
+        let (_sig_tx, sig_rx) = channel();
+        // 7 positive + 1 silent -> triggers serial endpoint after publishing cap.
+        let mut probs = vec![0.9; 7];
+        probs.push(0.0);
+        for _ in 0..probs.len() {
+            tap_tx.send(vec![0.1; WINDOW_SAMPLES as usize]).unwrap();
+        }
+        let published = Arc::new(Mutex::new(Vec::new()));
+        let asr = RecordingAsr::build(Arc::new(Mutex::new(Vec::new())), false);
+        let out = run_vad_core(
+            CapRecordingCapture {
+                samples: vec![0.1; MAX_MANUAL_SAMPLES + 10_000],
+                published_caps: Arc::clone(&published),
+            },
+            SevenFrameConfirmVad {
+                positive_streak: 0,
+                frame: 0,
+                confirmed_at: None,
+                last_pos: false,
+                probs,
+            },
+            Option::<ScriptedVad>::None,
+            asr,
+            EndpointStrategy::Serial,
+            90,
+            tap_rx,
+            sig_rx,
+            &EndpointTargetSlot::new(),
+            &AtomicBool::new(false),
+            PhaseTimer::start(PhaseTimerMode::Bench, "t-h-cap".into()),
+            || false,
+            || None,
+        );
+        assert!(matches!(out, Outcome::Speech { .. }));
+        assert_eq!(
+            *published.lock(),
+            vec![MAX_MANUAL_SAMPLES],
+            "Tap must publish exact onset+30s sample cap (480_000, not 483_072 or omitted)"
+        );
+    }
+
+    #[test]
+    fn q_cancel_interrupts_speculative_asr_and_finalize_onset_scan_immediately() {
+        // Part 1 (kills `cancel_spec` mutation at Session::cancel):
+        // Session::cancel() MUST set speculative_cancel = true so blocked speculative ASR aborts.
+        let (sig_tx, _sig_rx) = channel();
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+        let spec_cancel = Arc::new(AtomicBool::new(false));
+        let session = Session {
+            signal_tx: sig_tx,
+            cutoff: None,
+            endpoint_target: None,
+            cancel_flag: Arc::clone(&cancel_flag),
+            speculative_cancel: Arc::clone(&spec_cancel),
+            join: None,
+        };
+        session.cancel();
+        assert!(cancel_flag.load(Ordering::Acquire));
+        assert!(
+            spec_cancel.load(Ordering::Acquire),
+            "Session::cancel() MUST publish speculative_cancel so in-flight speculative ASR aborts"
+        );
+
+        // Part 2 (Finding Q): cancellation during the 1st frame of finish_vad_finalize's
+        // onset scan must abort immediately without running the remaining frames.
+        struct CancellingOnsetVad {
+            calls: Arc<Mutex<usize>>,
+            cancel: Arc<AtomicBool>,
+        }
+        impl VadFeed for CancellingOnsetVad {
+            fn accept_waveform(&mut self, _samples: &[f32]) -> Result<()> {
+                let mut n = self.calls.lock();
+                *n += 1;
+                // Cancel arrives during the very first onset-scan frame!
+                self.cancel.store(true, Ordering::Release);
+                Ok(())
+            }
+            fn detected(&self) -> bool {
+                false
+            }
+            fn last_frame_positive(&self) -> bool {
+                false
+            }
+        }
+        struct StaticCapture(Vec<f32>);
+        impl CaptureStop for StaticCapture {
+            fn freeze_capture(&self) {}
+            fn stop_capture(self) -> Result<Recording> {
+                Ok(Recording {
+                    samples: self.0,
+                    sample_rate: SAMPLE_RATE,
+                })
+            }
+        }
+
+        let calls = Arc::new(Mutex::new(0usize));
+        let scan_cancel = Arc::new(AtomicBool::new(false));
+        let (_stx, srx) = channel();
+        let mut vad = CancellingOnsetVad {
+            calls: Arc::clone(&calls),
+            cancel: Arc::clone(&scan_cancel),
+        };
+        let out = finish_vad_finalize(
+            StaticCapture(vec![0.0; MAX_MANUAL_SAMPLES + 512 * 100]),
+            &mut vad,
+            0,
+            None,
+            None,
+            PhaseTimer::start(PhaseTimerMode::Bench, "t-q-onset".into()),
+            &EndpointTargetSlot::new(),
+            &srx,
+            &scan_cancel,
+            &mut || false,
+            &mut || None,
+        );
+        assert!(matches!(out, Outcome::Cancelled));
+        assert_eq!(
+            *calls.lock(),
+            1,
+            "cancel during frame 1 of onset scan must stop immediately rather than scanning all frames"
+        );
+    }
+
+    #[test]
+    fn t_finish_manual_discards_errored_and_disputed_hold_windows_and_keeps_active() {
+        use crate::windows::{CutReason, HoldWindowConfig};
+
+        struct DummyVad;
+        impl VadFeed for DummyVad {
+            fn accept_waveform(&mut self, _samples: &[f32]) -> Result<()> {
+                Ok(())
+            }
+            fn detected(&self) -> bool {
+                false
+            }
+            fn last_frame_positive(&self) -> bool {
+                false
+            }
+        }
+        struct StaticHoldCapture(Vec<f32>);
+        impl CaptureStop for StaticHoldCapture {
+            fn freeze_capture(&self) {}
+            fn stop_capture(self) -> Result<Recording> {
+                Ok(Recording {
+                    samples: self.0,
+                    sample_rate: SAMPLE_RATE,
+                })
+            }
+        }
+
+        let cfg = HoldWindowConfig {
+            enabled: true,
+            min_seconds: 6.0,
+            max_seconds: 6.0,
+        };
+        let total_samples = 8 * SAMPLE_RATE as usize;
+
+        struct ScriptedHoldBackend {
+            meta: AsrBackendMetadata,
+            replies: Mutex<VecDeque<Result<Vec<TokenSpan>>>>,
+        }
+        impl ScriptedHoldBackend {
+            fn build(replies: Vec<Result<Vec<TokenSpan>>>) -> Arc<Asr> {
+                Arc::new(Asr::from_backend(Arc::new(Self {
+                    meta: AsrBackendMetadata {
+                        backend: "test".into(),
+                        model: "test".into(),
+                        quantization: "none".into(),
+                        execution_provider: "cpu".into(),
+                    },
+                    replies: Mutex::new(VecDeque::from(replies)),
+                })))
+            }
+        }
+        impl AsrBackend for ScriptedHoldBackend {
+            fn metadata(&self) -> &AsrBackendMetadata {
+                &self.meta
+            }
+            fn transcribe(&self, _samples: &[f32], _sr: u32) -> Result<Decoded> {
+                Ok(Decoded {
+                    text: "full".into(),
+                    audio_seconds: 1.0,
+                    decode_seconds: 0.01,
+                })
+            }
+            fn reports_token_spans(&self) -> bool {
+                true
+            }
+            fn transcribe_with_token_spans(
+                &self,
+                _samples: &[f32],
+                _sr: u32,
+            ) -> Result<(Decoded, Vec<TokenSpan>)> {
+                let spans = self
+                    .replies
+                    .lock()
+                    .pop_front()
+                    .unwrap_or_else(|| Ok(Vec::new()))?;
+                Ok((
+                    Decoded {
+                        text: String::new(),
+                        audio_seconds: 1.0,
+                        decode_seconds: 0.01,
+                    },
+                    spans,
+                ))
+            }
+        }
+
+        // 1. Kills `windowerror` mutation: DecoderStatus::Errored MUST return early_transcript = None!
+        let asr_err = ScriptedHoldBackend::build(vec![
+            Ok(vec![
+                TokenSpan {
+                    text: " do".into(),
+                    start_s: 1.0,
+                    end_s: 1.2,
+                },
+                TokenSpan {
+                    text: " not".into(),
+                    start_s: 1.3,
+                    end_s: 1.5,
+                },
+            ]),
+            Err(anyhow!("tail window decode error")),
+        ]);
+        let dec_err = WindowDecoder::spawn(asr_err, Arc::new(AtomicBool::new(false))).unwrap();
+        dec_err.submit(
+            vec![0.1; 6 * SAMPLE_RATE as usize],
+            0.0,
+            Some(SeamCut {
+                reason: CutReason::Forced,
+                left_end_s: 6.0,
+            }),
+            false,
+        );
+        let frames_for_cut = (6 * SAMPLE_RATE as usize).div_ceil(WINDOW_SAMPLES as usize);
+        let mut planner_err = WindowPlanner::new(cfg, u64::from(WINDOW_SAMPLES));
+        for _ in 0..frames_for_cut {
+            let _ = planner_err.observe_frame(true);
+        }
+        let out_err = finish_manual_generic(
+            StaticHoldCapture(vec![0.1; total_samples]),
+            PhaseTimer::start(PhaseTimerMode::Bench, "t-hold-err".into()),
+            Some(HoldWindowing {
+                vad: DummyVad,
+                planner: planner_err,
+                decoder: dec_err,
+            }),
+            &EndpointTargetSlot::new(),
+            || false,
+            || None,
+        );
+        match out_err {
+            Outcome::Speech {
+                early_transcript, ..
+            } => assert_eq!(
+                early_transcript, None,
+                "Errored Hold window decoder MUST force full redecode (early_transcript == None)"
+            ),
+            _ => panic!("expected Outcome::Speech"),
+        }
+
+        // 2. Kills `dispute` mutation: DecoderStatus::AbandonedOnSeam MUST return early_transcript = None!
+        let asr_disp = ScriptedHoldBackend::build(vec![
+            Ok(vec![
+                TokenSpan {
+                    text: " do".into(),
+                    start_s: 5.1,
+                    end_s: 5.2,
+                },
+                TokenSpan {
+                    text: " not".into(),
+                    start_s: 5.3,
+                    end_s: 5.4,
+                },
+                TokenSpan {
+                    text: " go".into(),
+                    start_s: 5.5,
+                    end_s: 5.6,
+                },
+            ]),
+            // Disputed seam: right starts at 4.5s (overlap [4.5, 6.0]) and omits `not`!
+            Ok(vec![
+                TokenSpan {
+                    text: " do".into(),
+                    start_s: 0.6,
+                    end_s: 0.7,
+                },
+                TokenSpan {
+                    text: " go".into(),
+                    start_s: 1.0,
+                    end_s: 1.1,
+                },
+                TokenSpan {
+                    text: " now".into(),
+                    start_s: 1.7,
+                    end_s: 1.8,
+                },
+            ]),
+        ]);
+        let dec_disp = WindowDecoder::spawn(asr_disp, Arc::new(AtomicBool::new(false))).unwrap();
+        dec_disp.submit(
+            vec![0.1; 6 * SAMPLE_RATE as usize],
+            0.0,
+            Some(SeamCut {
+                reason: CutReason::Forced,
+                left_end_s: 6.0,
+            }),
+            false,
+        );
+        let mut planner_disp = WindowPlanner::new(cfg, u64::from(WINDOW_SAMPLES));
+        for _ in 0..frames_for_cut {
+            let _ = planner_disp.observe_frame(true);
+        }
+        let out_disp = finish_manual_generic(
+            StaticHoldCapture(vec![0.1; total_samples]),
+            PhaseTimer::start(PhaseTimerMode::Bench, "t-hold-disp".into()),
+            Some(HoldWindowing {
+                vad: DummyVad,
+                planner: planner_disp,
+                decoder: dec_disp,
+            }),
+            &EndpointTargetSlot::new(),
+            || false,
+            || None,
+        );
+        match out_disp {
+            Outcome::Speech {
+                early_transcript, ..
+            } => assert_eq!(
+                early_transcript, None,
+                "Disputed Hold seam MUST force full redecode (early_transcript == None)"
+            ),
+            _ => panic!("expected Outcome::Speech"),
+        }
+
+        // 3. Control: clean agreement returns Some("do not go now")!
+        let asr_ok = ScriptedHoldBackend::build(vec![
+            Ok(vec![
+                TokenSpan {
+                    text: " do".into(),
+                    start_s: 5.1,
+                    end_s: 5.2,
+                },
+                TokenSpan {
+                    text: " not".into(),
+                    start_s: 5.3,
+                    end_s: 5.4,
+                },
+                TokenSpan {
+                    text: " go".into(),
+                    start_s: 5.5,
+                    end_s: 5.6,
+                },
+            ]),
+            Ok(vec![
+                TokenSpan {
+                    text: " do".into(),
+                    start_s: 0.6,
+                    end_s: 0.7,
+                },
+                TokenSpan {
+                    text: " not".into(),
+                    start_s: 0.8,
+                    end_s: 0.9,
+                },
+                TokenSpan {
+                    text: " go".into(),
+                    start_s: 1.0,
+                    end_s: 1.1,
+                },
+                TokenSpan {
+                    text: " now".into(),
+                    start_s: 1.7,
+                    end_s: 1.8,
+                },
+            ]),
+        ]);
+        let dec_ok = WindowDecoder::spawn(asr_ok, Arc::new(AtomicBool::new(false))).unwrap();
+        dec_ok.submit(
+            vec![0.1; 6 * SAMPLE_RATE as usize],
+            0.0,
+            Some(SeamCut {
+                reason: CutReason::Forced,
+                left_end_s: 6.0,
+            }),
+            false,
+        );
+        let mut planner_ok = WindowPlanner::new(cfg, u64::from(WINDOW_SAMPLES));
+        for _ in 0..frames_for_cut {
+            let _ = planner_ok.observe_frame(true);
+        }
+        assert!(planner_ok.open_window_start() > 0, "forced cut must advance open_window_start");
+        let out_ok = finish_manual_generic(
+            StaticHoldCapture(vec![0.1; total_samples]),
+            PhaseTimer::start(PhaseTimerMode::Bench, "t-hold-ok".into()),
+            Some(HoldWindowing {
+                vad: DummyVad,
+                planner: planner_ok,
+                decoder: dec_ok,
+            }),
+            &EndpointTargetSlot::new(),
+            || false,
+            || None,
+        );
+        match out_ok {
+            Outcome::Speech {
+                early_transcript, ..
+            } => assert_eq!(early_transcript.as_deref(), Some("do not go now")),
+            _ => panic!("expected Outcome::Speech"),
+        }
     }
 }

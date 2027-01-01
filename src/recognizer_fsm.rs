@@ -61,6 +61,7 @@ enum Phase<A, I> {
         active: LoadedRecognizer<A, I>,
         attempt_inputs: I,
         attempt_gen: u64,
+        reload_id: u64,
     },
 }
 
@@ -87,6 +88,7 @@ struct Inner<A, I> {
     approved_buckets: Vec<u32>,
     save_generation: u64,
     failed_attempt: Option<(I, u64)>,
+    next_reload_id: u64,
 }
 
 pub struct RecognizerFsm<A, I> {
@@ -101,6 +103,7 @@ impl<A: Clone, I: Clone + PartialEq> RecognizerFsm<A, I> {
                 approved_buckets: Vec::new(),
                 save_generation: 0,
                 failed_attempt: None,
+                next_reload_id: 1,
             }),
         }
     }
@@ -236,22 +239,26 @@ impl<A: Clone, I: Clone + PartialEq> RecognizerFsm<A, I> {
     }
 
     /// Transition `Ready -> Reloading` for `(attempt_inputs, attempt_gen)`.
-    /// Returns `false` if not currently `Ready` (preserving single-flight).
-    pub fn begin_reload(&self, attempt_inputs: I, attempt_gen: u64) -> bool {
+    /// Returns `Some(reload_id)` identifying this reload attempt, or `None` if
+    /// not currently `Ready` (preserving single-flight).
+    pub fn begin_reload(&self, attempt_inputs: I, attempt_gen: u64) -> Option<u64> {
         let mut inner = self.inner.lock();
         let prev = std::mem::replace(&mut inner.phase, Phase::Booting);
         match prev {
             Phase::Ready(active) => {
+                let reload_id = inner.next_reload_id;
+                inner.next_reload_id = inner.next_reload_id.wrapping_add(1).max(1);
                 inner.phase = Phase::Reloading {
                     active,
                     attempt_inputs,
                     attempt_gen,
+                    reload_id,
                 };
-                true
+                Some(reload_id)
             }
             other => {
                 inner.phase = other;
-                false
+                None
             }
         }
     }
@@ -270,9 +277,10 @@ impl<A: Clone, I: Clone + PartialEq> RecognizerFsm<A, I> {
     }
 
     /// Complete a failed reload (`Reloading -> Ready(active)`), keeping the
-    /// previous recogniser active and recording the failed `(inputs, gen)` so
-    /// identical unedited inputs do not spin.
-    pub fn finish_reload_err(&self) {
+    /// previous recogniser active and recording the *actual* failed revision
+    /// (falling back to `attempt_inputs` if none was observed) so concurrent
+    /// disk edits never blame an unfailed revision (Finding V).
+    pub fn finish_reload_err_with(&self, actual_failed_inputs: Option<I>) {
         let mut inner = self.inner.lock();
         let prev = std::mem::replace(&mut inner.phase, Phase::Booting);
         match prev {
@@ -280,11 +288,13 @@ impl<A: Clone, I: Clone + PartialEq> RecognizerFsm<A, I> {
                 active,
                 attempt_inputs,
                 attempt_gen,
+                ..
             } => {
-                // Only record cooldown if the failed attempt wasn't already
+                let blamed = actual_failed_inputs.unwrap_or(attempt_inputs);
+                // Only record cooldown if the failed revision wasn't already
                 // identical to the active loaded inputs.
-                if active.inputs != attempt_inputs {
-                    inner.failed_attempt = Some((attempt_inputs, attempt_gen));
+                if active.inputs != blamed {
+                    inner.failed_attempt = Some((blamed, attempt_gen));
                 }
                 inner.phase = Phase::Ready(active);
             }
@@ -294,17 +304,30 @@ impl<A: Clone, I: Clone + PartialEq> RecognizerFsm<A, I> {
         }
     }
 
-    /// Recover from a panicked reload worker (`Reloading -> Ready(active)`)
-    /// without marking cooldown so a subsequent attempt can proceed.
-    pub fn abort_reload_panic(&self) {
+    /// Complete a failed reload blaming the planned `attempt_inputs`.
+    #[cfg(test)]
+    pub fn finish_reload_err(&self) {
+        self.finish_reload_err_with(None);
+    }
+
+    /// Attempt-fenced recovery from a panicked reload worker (`Reloading -> Ready(active)`):
+    /// only clears `Reloading` if `reload_id` still matches the active reload,
+    /// so an older reload panic can never abort a newer reload (Finding R).
+    pub fn abort_reload_panic_for(&self, reload_id: u64) -> bool {
         let mut inner = self.inner.lock();
         let prev = std::mem::replace(&mut inner.phase, Phase::Booting);
         match prev {
-            Phase::Reloading { active, .. } => {
+            Phase::Reloading {
+                active,
+                reload_id: active_id,
+                ..
+            } if active_id == reload_id => {
                 inner.phase = Phase::Ready(active);
+                true
             }
             other => {
                 inner.phase = other;
+                false
             }
         }
     }

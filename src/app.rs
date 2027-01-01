@@ -115,9 +115,10 @@ enum WorkerPanicPolicy {
     /// FSM ONLY if `session_gen` still owns the pipeline so a stale session-1
     /// panic can never retire session 2 (Finding R).
     ResetSession(u64),
-    /// Recogniser reload worker: panicking aborts reload state and resets the
-    /// FSM ONLY if still in `ModelLoading`.
-    ResetModelReload,
+    /// Recogniser reload worker for attempt `reload_id`: panicking aborts
+    /// reload state and resets `ModelLoading` ONLY if `reload_id` still matches
+    /// the active reload (Finding R).
+    ResetModelReload(u64),
     /// Auxiliary background worker (e.g. encoder bucket prewarm, protection
     /// monitor): log the panic without disturbing an active dictation session.
     BackgroundOnly,
@@ -540,15 +541,18 @@ impl App {
         // mic/VAD setup or blocking ASR executes — latching SecureInterrupted
         // for `session_gen` immediately and recording the verified pre-release
         // AX element so async endpoint enrichment rejects same-PID field swaps.
-        let endpoint_slot_for_monitor = self
-            .fsm
-            .active_session_handles(session_gen)
-            .map(|(_, slot)| slot);
+        let monitor_handles = self.fsm.active_session_handles(session_gen);
         self.spawn_supervised(
             "protection-monitor",
             WorkerPanicPolicy::BackgroundOnly,
             move |app| {
                 while app.fsm.active_session_gen() == Some(session_gen) {
+                    if monitor_handles
+                        .as_ref()
+                        .is_some_and(|(cutoff, _)| cutoff.is_frozen())
+                    {
+                        break;
+                    }
                     let (status, observed) = crate::ax_paste::probe_protection_and_element(0.02);
                     match status {
                         ProtectionStatus::Protected => {
@@ -560,7 +564,7 @@ impl App {
                             break;
                         }
                         ProtectionStatus::VerifiedOrdinary => {
-                            if let Some(slot) = endpoint_slot_for_monitor.as_ref() {
+                            if let Some((_, slot)) = monitor_handles.as_ref() {
                                 if let Some(obs) = observed {
                                     slot.record_observed_field(session_gen, obs);
                                 } else {
@@ -569,7 +573,7 @@ impl App {
                             }
                         }
                         ProtectionStatus::Unknown => {
-                            if let Some(slot) = endpoint_slot_for_monitor.as_ref() {
+                            if let Some((_, slot)) = monitor_handles.as_ref() {
                                 slot.clear_observed_field(session_gen);
                             }
                         }
@@ -761,145 +765,188 @@ impl App {
         sample_rate: u32,
         early_transcript: Option<String>,
         focus_target: Option<FocusTarget>,
-        mut timer: PhaseTimer,
+        timer: PhaseTimer,
     ) {
         self.spawn_supervised(
             "transcribe",
             WorkerPanicPolicy::ResetSession(session_gen),
             move |app| {
-                if app.fsm.current_pipeline_gen() != Some(session_gen) {
-                    log::warn!(
-                        "transcribe: session {session_gen} lost ownership before ASR; aborting"
-                    );
-                    return;
-                }
-                let capture_protection = focus_target
-                    .as_ref()
-                    .map_or(ProtectionStatus::Unknown, |t| t.protection);
-                if capture_protection == ProtectionStatus::Protected {
-                    log::warn!("transcribe: protected capture target; discarding");
-                    menubar::set_notice("Secure input active — dictation withheld");
-                    app.on_session_finished(session_gen);
-                    return;
-                }
-
-                // Capture itself was already verified non-protected at endpoint.
-                // Recognize locally so ordinary dictation is never silently
-                // lost if the user switches into a password field during ASR;
-                // external rewrite and paste are gated below.
-                let raw = match early_transcript {
-                    Some(text) => text,
-                    None => {
-                        let Some(asr) = app.recognizer.active_asr() else {
-                            log::error!("transcribe: model gone");
-                            menubar::set_notice("Recognition unavailable — model not loaded");
-                            app.on_session_finished(session_gen);
-                            return;
-                        };
-                        timer.mark_asr_start();
-                        let text = match asr.recognize(&samples, sample_rate) {
-                            Ok(text) => text,
-                            Err(e) => {
-                                log::error!("recognise failed: {e:#}");
-                                menubar::set_notice("Recognition failed — try again");
-                                app.on_session_finished(session_gen);
-                                return;
-                            }
-                        };
-                        timer.mark_asr_done();
-                        text
-                    }
-                };
-
-                if app.fsm.current_pipeline_gen() != Some(session_gen) {
-                    log::warn!(
-                        "transcribe: session {session_gen} lost ownership after ASR; aborting"
-                    );
-                    return;
-                }
-
-                if raw.trim().is_empty() {
-                    log::info!("transcribe: recognizer returned empty text");
-                    menubar::set_notice("No text recognized");
-                    app.on_session_finished(session_gen);
-                    return;
-                }
-
-                // Re-check 3-state protection before sending text to OpenCode
-                // rewrite or attempting delivery. If a protected field appeared
-                // AFTER ordinary capture finished, skip OpenCode and retain the
-                // ordinary transcript privately in RAM (never auto-copying to
-                // the clipboard) for explicit Retry Copy once safe.
-                let pre_delivery_status = crate::ax_paste::current_protection_status();
-                if pre_delivery_status == ProtectionStatus::Protected {
-                    log::warn!(
-                        "transcribe: protected input active before rewrite/delivery; retaining privately"
-                    );
-                    app.handle_delivery_error_for_capture(
-                        capture_protection,
-                        DeliveryError::SecureInput { unsent: raw },
-                    );
-                    app.on_session_finished(session_gen);
-                    return;
-                }
-
-                let settings = app.settings.load();
-                let (text, rewrite_fell_back) = if settings.rewrite_enabled {
-                    // Only send to external rewrite when BOTH capture target
-                    // AND live destination are verified `VerifiedOrdinary` (Finding G).
-                    if !should_run_external_rewrite(
-                        capture_protection,
-                        pre_delivery_status,
-                        settings.rewrite_enabled,
-                    ) {
-                        log::warn!(
-                            "transcribe: capture={capture_protection:?} live={pre_delivery_status:?}; skipping external rewrite"
-                        );
-                        (raw, false)
-                    } else {
-                        // Ownership check MUST gate rewrite and delivery (Finding R).
-                        let Some(seq) = app.fsm.enter_rewriting_for(session_gen) else {
-                            log::warn!(
-                                "transcribe: session {session_gen} lost ownership before rewrite; aborting"
-                            );
-                            return;
-                        };
-                        app.announce_state_seq(DictationState::Rewriting, seq, None);
-                        let vocab = app.recognizer.loaded_terms();
-                        rewrite_transcript(&raw, &settings, &vocab)
-                    }
-                } else {
-                    (raw, false)
-                };
-
-                if app.fsm.current_pipeline_gen() != Some(session_gen) {
-                    log::warn!(
-                        "transcribe: session {session_gen} lost ownership before delivery; aborting"
-                    );
-                    return;
-                }
-                let result = paste::deliver_to_target(&text, focus_target.as_ref());
-                timer.mark_paste_done();
-                timer.emit();
-                match result {
-                    Ok(()) => {
-                        // Do NOT clear an older retained private rescue slot:
-                        // an independent successful dictation must preserve any
-                        // previous unsent transcript until explicitly retried,
-                        // discarded, superseded by a new failure, or quit.
-                        if rewrite_fell_back {
-                            menubar::set_notice("Rewrite unavailable — pasted local transcript");
-                        } else if app.rescue.lock().pending.is_none() {
-                            menubar::clear_notice();
-                        }
-                    }
-                    Err(err) => {
-                        app.handle_delivery_error_for_capture(capture_protection, err);
-                    }
-                }
-                app.on_session_finished(session_gen);
+                app.run_post_capture_pipeline(
+                    session_gen,
+                    &samples,
+                    sample_rate,
+                    early_transcript,
+                    focus_target,
+                    timer,
+                    crate::ax_paste::current_protection_status,
+                    || {},
+                    rewrite_transcript,
+                    paste::deliver_to_target,
+                );
             },
         );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_post_capture_pipeline<P, H, R, D>(
+        self: &Arc<Self>,
+        session_gen: u64,
+        samples: &[f32],
+        sample_rate: u32,
+        early_transcript: Option<String>,
+        focus_target: Option<FocusTarget>,
+        mut timer: PhaseTimer,
+        mut query_protection: P,
+        mut before_rewrite_dispatch: H,
+        mut run_rewrite: R,
+        mut deliver: D,
+    ) where
+        P: FnMut() -> ProtectionStatus,
+        H: FnMut(),
+        R: FnMut(&str, &Settings, &[String]) -> (String, bool),
+        D: FnMut(&str, Option<&FocusTarget>) -> std::result::Result<(), DeliveryError>,
+    {
+        if self.fsm.current_pipeline_gen() != Some(session_gen) {
+            log::warn!("transcribe: session {session_gen} lost ownership before ASR; aborting");
+            return;
+        }
+        let capture_protection = focus_target
+            .as_ref()
+            .map_or(ProtectionStatus::Unknown, |t| t.protection);
+        if capture_protection == ProtectionStatus::Protected {
+            log::warn!("transcribe: protected capture target; discarding");
+            menubar::set_notice("Secure input active — dictation withheld");
+            self.on_session_finished(session_gen);
+            return;
+        }
+
+        // Capture itself was already verified non-protected at endpoint.
+        // Recognize locally so ordinary dictation is never silently
+        // lost if the user switches into a password field during ASR;
+        // external rewrite and paste are gated below.
+        let raw = match early_transcript {
+            Some(text) => text,
+            None => {
+                let Some(asr) = self.recognizer.active_asr() else {
+                    log::error!("transcribe: model gone");
+                    menubar::set_notice("Recognition unavailable — model not loaded");
+                    self.on_session_finished(session_gen);
+                    return;
+                };
+                timer.mark_asr_start();
+                let text = match asr.recognize(samples, sample_rate) {
+                    Ok(text) => text,
+                    Err(e) => {
+                        log::error!("recognise failed: {e:#}");
+                        menubar::set_notice("Recognition failed — try again");
+                        self.on_session_finished(session_gen);
+                        return;
+                    }
+                };
+                timer.mark_asr_done();
+                text
+            }
+        };
+
+        if self.fsm.current_pipeline_gen() != Some(session_gen) {
+            log::warn!("transcribe: session {session_gen} lost ownership after ASR; aborting");
+            return;
+        }
+
+        if raw.trim().is_empty() {
+            log::info!("transcribe: recognizer returned empty text");
+            menubar::set_notice("No text recognized");
+            self.on_session_finished(session_gen);
+            return;
+        }
+
+        // Re-check 3-state protection before sending text to OpenCode
+        // rewrite or attempting delivery. If a protected field appeared
+        // AFTER ordinary capture finished, skip OpenCode and retain the
+        // ordinary transcript privately in RAM (never auto-copying to
+        // the clipboard) for explicit Retry Copy once safe.
+        let pre_delivery_status = query_protection();
+        if pre_delivery_status == ProtectionStatus::Protected {
+            log::warn!(
+                "transcribe: protected input active before rewrite/delivery; retaining privately"
+            );
+            self.handle_delivery_error_for_capture(
+                capture_protection,
+                DeliveryError::SecureInput { unsent: raw },
+            );
+            self.on_session_finished(session_gen);
+            return;
+        }
+
+        let settings = self.settings.load();
+        let (text, rewrite_fell_back) = if settings.rewrite_enabled {
+            // Only send to external rewrite when BOTH capture target
+            // AND live destination are verified `VerifiedOrdinary` (Finding G).
+            if !should_run_external_rewrite(
+                capture_protection,
+                pre_delivery_status,
+                settings.rewrite_enabled,
+            ) {
+                log::warn!(
+                    "transcribe: capture={capture_protection:?} live={pre_delivery_status:?}; skipping external rewrite"
+                );
+                (raw, false)
+            } else {
+                // Ownership check MUST gate rewrite and delivery (Finding R).
+                let Some(seq) = self.fsm.enter_rewriting_for(session_gen) else {
+                    log::warn!(
+                        "transcribe: session {session_gen} lost ownership before rewrite; aborting"
+                    );
+                    return;
+                };
+                self.announce_state_seq(DictationState::Rewriting, seq, None);
+                before_rewrite_dispatch();
+                // Re-verify ownership and shutdown immediately before external
+                // rewrite dispatch so termination between `enter_rewriting_for`
+                // and `rewrite_transcript` never fires a rewrite request (Finding R).
+                if self.fsm.current_pipeline_gen() != Some(session_gen)
+                    || crate::ax_paste::is_app_terminating()
+                {
+                    log::warn!(
+                        "transcribe: session {session_gen} lost ownership or app terminating before rewrite dispatch; aborting"
+                    );
+                    return;
+                }
+                let vocab = self.recognizer.loaded_terms();
+                run_rewrite(&raw, &settings, &vocab)
+            }
+        } else {
+            (raw, false)
+        };
+
+        if self.fsm.current_pipeline_gen() != Some(session_gen)
+            || crate::ax_paste::is_app_terminating()
+        {
+            log::warn!(
+                "transcribe: session {session_gen} lost ownership before delivery; aborting"
+            );
+            return;
+        }
+        let result = deliver(&text, focus_target.as_ref());
+        timer.mark_paste_done();
+        timer.emit();
+        match result {
+            Ok(()) => {
+                // Do NOT clear an older retained private rescue slot:
+                // an independent successful dictation must preserve any
+                // previous unsent transcript until explicitly retried,
+                // discarded, superseded by a new failure, or quit.
+                if rewrite_fell_back {
+                    menubar::set_notice("Rewrite unavailable — pasted local transcript");
+                } else if self.rescue.lock().pending.is_none() {
+                    menubar::clear_notice();
+                }
+            }
+            Err(err) => {
+                self.handle_delivery_error_for_capture(capture_protection, err);
+            }
+        }
+        self.on_session_finished(session_gen);
     }
 
     fn on_session_finished(self: &Arc<Self>, session_gen: u64) {
@@ -935,9 +982,14 @@ impl App {
         }
     }
 
-    fn recover_from_reload_panic(self: &Arc<Self>, source: &str, msg: &str) {
-        log::warn!("recovering recogniser reload after {source} panic: {msg}");
-        self.recognizer.abort_reload_panic();
+    fn recover_from_reload_panic(self: &Arc<Self>, reload_id: u64, source: &str, msg: &str) {
+        if !self.recognizer.abort_reload_panic_for(reload_id) {
+            log::info!(
+                "ignoring stale {source} reload panic for superseded reload {reload_id}: {msg}"
+            );
+            return;
+        }
+        log::warn!("recovering recogniser reload {reload_id} after {source} panic: {msg}");
         let next_state = self.resting_state();
         if let Some(seq) = self.fsm.recover_model_loading_with_seq(next_state) {
             self.announce_state_seq(next_state, seq, None);
@@ -1006,8 +1058,8 @@ impl App {
                         WorkerPanicPolicy::ResetSession(session_gen) => {
                             app_for_panic.recover_from_session_panic(session_gen, name, &msg);
                         }
-                        WorkerPanicPolicy::ResetModelReload => {
-                            app_for_panic.recover_from_reload_panic(name, &msg);
+                        WorkerPanicPolicy::ResetModelReload(reload_id) => {
+                            app_for_panic.recover_from_reload_panic(reload_id, name, &msg);
                         }
                         WorkerPanicPolicy::BackgroundOnly => {
                             log::error!(
@@ -1202,51 +1254,62 @@ impl App {
             }
             return;
         };
-        if !self.recognizer.begin_reload(inputs.clone(), attempt_gen) {
+        let Some(reload_id) = self.recognizer.begin_reload(inputs.clone(), attempt_gen) else {
             let resting = self.resting_state();
             if let Some(seq) = self.fsm.set_state_with_seq(resting) {
                 self.announce_state_seq(resting, seq, None);
             }
             return;
-        }
+        };
         self.announce_state_seq(DictationState::ModelLoading, loading_seq, None);
         self.spawn_supervised(
             "asr-reload",
-            WorkerPanicPolicy::ResetModelReload,
+            WorkerPanicPolicy::ResetModelReload(reload_id),
             move |app| {
-                match load_asr_blocking(&app.settings, &app.tuning, inputs, true) {
-                    Ok(loaded) => {
-                        let previous = app.recognizer.finish_reload_ok(LoadedRecognizer {
-                            asr: loaded.asr,
-                            inputs: loaded.inputs,
-                            buckets: loaded.buckets,
-                            terms: loaded.terms,
-                        });
-                        // Drop the replaced recognizer outside the lock.
-                        drop(previous);
-                        log::info!("recogniser reloaded: {}", reason.applied());
-                        menubar::set_maintenance_notice(reason.applied());
-                    }
-                    Err(e) => {
-                        // Record `(inputs, attempt_gen)` inside RecognizerFsm so
-                        // an explicit Save that bumped `save_generation` mid-reload
-                        // still retries once, while unedited revisions don't spin.
-                        log::error!("recogniser reload failed, keeping the previous one: {e:#}");
-                        app.recognizer.finish_reload_err();
-                        menubar::set_maintenance_notice(reason.failed());
-                    }
-                }
-                let resting = app.resting_state();
-                let seq = app.fsm.set_state_with_seq(resting);
-                // Clear any deferred flag before announce_state so we do one
-                // single staleness check right below instead of double-triggering.
-                let _ = app.fsm.take_deferred_reload();
-                if let Some(seq) = seq {
-                    app.announce_state_seq(resting, seq, None);
-                }
-                app.reload_asr_if_stale();
+                let res = load_asr_blocking(&app.settings, &app.tuning, inputs, true);
+                app.apply_reload_result(reason, res);
             },
         );
+    }
+
+    fn apply_reload_result(
+        self: &Arc<Self>,
+        reason: ReloadReason,
+        res: std::result::Result<LoadedAsr, ReloadLoadError>,
+    ) {
+        match res {
+            Ok(loaded) => {
+                let previous = self.recognizer.finish_reload_ok(LoadedRecognizer {
+                    asr: loaded.asr,
+                    inputs: loaded.inputs,
+                    buckets: loaded.buckets,
+                    terms: loaded.terms,
+                });
+                // Drop the replaced recognizer outside the lock.
+                drop(previous);
+                log::info!("recogniser reloaded: {}", reason.applied());
+                menubar::set_maintenance_notice(reason.applied());
+            }
+            Err(err) => {
+                // Blame the actual failed revision read from disk (`err.failed_inputs`),
+                // not the planned revision sampled before disk I/O (Finding V).
+                log::error!(
+                    "recogniser reload failed, keeping the previous one: {:#}",
+                    err.error
+                );
+                self.recognizer.finish_reload_err_with(err.failed_inputs);
+                menubar::set_maintenance_notice(reason.failed());
+            }
+        }
+        let resting = self.resting_state();
+        let seq = self.fsm.set_state_with_seq(resting);
+        // Clear any deferred flag before announce_state so we do one
+        // single staleness check right below instead of double-triggering.
+        let _ = self.fsm.take_deferred_reload();
+        if let Some(seq) = seq {
+            self.announce_state_seq(resting, seq, None);
+        }
+        self.reload_asr_if_stale();
     }
 
     /// After every boot: verify the encoder buckets and fetch missing ones,
@@ -1340,23 +1403,7 @@ impl App {
 
         match result {
             Ok(Ok(loaded)) => {
-                // Record cooldown ONLY when boot actually fell back to unbiased
-                // decoding for a specific failed revision — never infer failure
-                // from fingerprint drift during concurrent A -> B -> A edits (Finding V).
-                let failed_fallback = loaded
-                    .failed_fallback
-                    .map(|failed_inputs| (failed_inputs, boot_gen));
-                // Drop any prior recognizer outside the lock.
-                let previous = self.recognizer.finish_boot_ok(
-                    LoadedRecognizer {
-                        asr: loaded.asr,
-                        inputs: loaded.inputs,
-                        buckets: loaded.buckets,
-                        terms: loaded.terms,
-                    },
-                    failed_fallback,
-                );
-                drop(previous);
+                self.apply_boot_loaded(loaded, boot_gen);
                 self.set_state(DictationState::Idle);
                 // Pick up any vocabulary edit saved while the first load ran.
                 self.reload_asr_if_stale();
@@ -1364,8 +1411,8 @@ impl App {
             }
             Ok(Err(e)) => {
                 self.recognizer.finish_boot_failed();
-                log::error!("model setup failed: {e:#}");
-                menubar::set_status_text(&format!("Setup failed: {e}"));
+                log::error!("model setup failed: {:#}", e.error);
+                menubar::set_status_text(&format!("Setup failed: {}", e.error));
             }
             Err(e) => {
                 self.recognizer.finish_boot_failed();
@@ -1374,6 +1421,34 @@ impl App {
             }
         }
     }
+
+    fn apply_boot_loaded(&self, loaded: LoadedAsr, boot_gen: u64) {
+        // Record cooldown ONLY when boot actually fell back to unbiased
+        // decoding for a specific failed revision — never infer failure
+        // from fingerprint drift during concurrent A -> B -> A edits (Finding V).
+        let failed_fallback = loaded
+            .failed_fallback
+            .map(|failed_inputs| (failed_inputs, boot_gen));
+        // Drop any prior recognizer outside the lock.
+        let previous = self.recognizer.finish_boot_ok(
+            LoadedRecognizer {
+                asr: loaded.asr,
+                inputs: loaded.inputs,
+                buckets: loaded.buckets,
+                terms: loaded.terms,
+            },
+            failed_fallback,
+        );
+        drop(previous);
+    }
+}
+
+/// Reload/boot failure carrying the actual `BuildInputs` revision read from
+/// disk when failure occurred so reload cooldown blames the failed revision
+/// rather than an earlier planned revision (Finding V).
+struct ReloadLoadError {
+    failed_inputs: Option<BuildInputs>,
+    error: anyhow::Error,
 }
 
 /// Build + warm the recogniser, applying the user's vocabulary as
@@ -1401,12 +1476,13 @@ fn load_asr_blocking(
     tuning: &RuntimeTuning,
     mut inputs: BuildInputs,
     is_reload: bool,
-) -> anyhow::Result<LoadedAsr> {
+) -> std::result::Result<LoadedAsr, ReloadLoadError> {
     // Read vocabulary ONCE into an immutable byte buffer so `inputs.vocab` and
     // `terms` always describe the exact same revision (never racing two reads).
     // During a reload (`is_reload == true`), an unreadable or oversized
     // vocabulary fails before spawning a worker so the previous working
-    // recogniser keeps its working custom terms.
+    // recogniser keeps its working custom terms, and carries the *actual*
+    // failed revision in `ReloadLoadError::failed_inputs` (Finding V).
     // At startup (`is_reload == false`), fall back to unbiased decoding and
     // record the exact failed revision in `failed_fallback` so the rejected
     // revision is marked failed without falsely blaming a concurrent edit.
@@ -1418,7 +1494,11 @@ fn load_asr_blocking(
             terms
         }
         Err(error) if is_reload => {
-            return Err(error.context("vocabulary unreadable during reload"));
+            inputs.vocab = VocabFingerprint::Unreadable;
+            return Err(ReloadLoadError {
+                failed_inputs: Some(inputs),
+                error: error.context("vocabulary unreadable during reload"),
+            });
         }
         Err(error) => {
             log::error!("vocabulary unreadable at boot, decoding without biasing: {error:#}");
@@ -1436,7 +1516,10 @@ fn load_asr_blocking(
     if let Err(error) = crate::coreml_worker::validate_vocabulary_payload_size(&terms, inputs.score)
     {
         if is_reload {
-            return Err(error.context("vocabulary invalid during reload"));
+            return Err(ReloadLoadError {
+                failed_inputs: Some(inputs),
+                error: error.context("vocabulary invalid during reload"),
+            });
         }
         log::error!("vocabulary invalid at boot, decoding without biasing: {error:#}");
         menubar::set_maintenance_notice("Vocabulary invalid or over limit — biasing off");
@@ -1474,9 +1557,17 @@ fn load_asr_blocking(
                 inputs.score,
                 &inputs.encoder_buckets,
             )
-            .map_err(|retry_err| anyhow::anyhow!("Core ML setup failed: {retry_err:#}"))?
+            .map_err(|retry_err| ReloadLoadError {
+                failed_inputs: Some(inputs.clone()),
+                error: anyhow::anyhow!("Core ML setup failed: {retry_err:#}"),
+            })?
         }
-        Err(error) => return Err(anyhow::anyhow!("Core ML setup failed: {error:#}")),
+        Err(error) => {
+            return Err(ReloadLoadError {
+                failed_inputs: Some(inputs),
+                error: anyhow::anyhow!("Core ML setup failed: {error:#}"),
+            });
+        }
     };
     Ok(LoadedAsr {
         asr: Arc::new(asr),
@@ -2903,5 +2994,317 @@ mod tests {
             original.hotkey,
             "failed hotkey registration must roll back saved settings"
         );
+    }
+
+    #[test]
+    fn t_r_post_capture_pipeline_enforces_capture_protection_and_rewrite_ownership() {
+        use crate::asr::{AsrBackend, AsrBackendMetadata, Decoded};
+        use crate::performance::PhaseTimerMode;
+
+        struct NoopAsr {
+            meta: AsrBackendMetadata,
+        }
+        impl AsrBackend for NoopAsr {
+            fn metadata(&self) -> &AsrBackendMetadata {
+                &self.meta
+            }
+            fn transcribe(&self, _samples: &[f32], _sr: u32) -> anyhow::Result<Decoded> {
+                Ok(Decoded {
+                    text: "ok".into(),
+                    audio_seconds: 0.1,
+                    decode_seconds: 0.01,
+                })
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = SettingsStore::with_data_root(dir.path()).unwrap();
+        let mut s = store.load();
+        s.rewrite_enabled = true;
+        store.save(&s).unwrap();
+        let app = Arc::new(App::new(store));
+        let _ = app.recognizer.finish_boot_ok(
+            LoadedRecognizer {
+                asr: Arc::new(Asr::from_backend(Arc::new(NoopAsr {
+                    meta: AsrBackendMetadata {
+                        backend: "test".into(),
+                        model: "test".into(),
+                        quantization: "none".into(),
+                        execution_provider: "cpu".into(),
+                    },
+                }))),
+                inputs: app.current_build_inputs(),
+                buckets: Some(vec![]),
+                terms: vec![],
+            },
+            None,
+        );
+        app.fsm.set_state(DictationState::Idle);
+
+        // Helper to move `app.fsm` cleanly into `Transcribing(session_gen)`.
+        let start_transcribing = |app: &Arc<App>| -> u64 {
+            let PressOutcome::ClaimedListening { session_gen, .. } =
+                app.fsm.on_press_for_mode(ActiveSessionMode::Tap)
+            else {
+                panic!("expected ClaimedListening");
+            };
+            let (session, _signals) = crate::streamer::Session::test_stub();
+            assert_eq!(
+                app.fsm.install_session_for(Some(session_gen), session),
+                crate::dictation_fsm::InstallOutcome::Installed(None)
+            );
+            let res = app.fsm.finish_session_checked_for(
+                session_gen,
+                DictationState::Transcribing,
+                DictationState::Idle,
+            );
+            assert!(res.is_some());
+            session_gen
+        };
+
+        // 1. Kills `bypasscapture` mutation: Unknown capture + VerifiedOrdinary live
+        //    MUST skip external rewrite even when rewrite_enabled == true!
+        let gen1 = start_transcribing(&app);
+        let mut rewrites = 0usize;
+        let mut delivered = Vec::new();
+        app.run_post_capture_pipeline(
+            gen1,
+            &[],
+            16_000,
+            Some("secret local text".into()),
+            Some(FocusTarget {
+                pid: 100,
+                bundle_id: Some("com.apple.Notes".into()),
+                ax_element: None,
+                ax_owner_pid: None,
+                selection: None,
+                protection: ProtectionStatus::Unknown,
+            }),
+            PhaseTimer::start(PhaseTimerMode::Bench, "t-bypasscapture".into()),
+            || ProtectionStatus::VerifiedOrdinary,
+            || {},
+            |raw, _, _| {
+                rewrites += 1;
+                (raw.to_string(), false)
+            },
+            |text, _| {
+                delivered.push(text.to_string());
+                Ok(())
+            },
+        );
+        assert_eq!(rewrites, 0, "Unknown capture must never invoke external rewrite");
+        assert_eq!(delivered.len(), 1);
+        assert_eq!(app.fsm.state(), DictationState::Idle);
+
+        // 2. Kills `bypassowner` mutation: losing ownership BEFORE enter_rewriting_for
+        //    (e.g. shutdown right inside query_protection) MUST abort before announcing
+        //    Rewriting, before rewrite dispatch, and before delivery!
+        let gen2 = start_transcribing(&app);
+        let mut entered_rewriting_ui2 = 0usize;
+        let mut rewrites2 = 0usize;
+        let mut deliveries2 = 0usize;
+        let app_for_drop = Arc::clone(&app);
+        app.run_post_capture_pipeline(
+            gen2,
+            &[],
+            16_000,
+            Some("hello world".into()),
+            Some(FocusTarget {
+                pid: 100,
+                bundle_id: Some("com.apple.Notes".into()),
+                ax_element: None,
+                ax_owner_pid: Some(100),
+                selection: None,
+                protection: ProtectionStatus::VerifiedOrdinary,
+            }),
+            PhaseTimer::start(PhaseTimerMode::Bench, "t-bypassowner".into()),
+            move || {
+                let _ = app_for_drop.fsm.take_for_shutdown(DictationState::Idle);
+                ProtectionStatus::VerifiedOrdinary
+            },
+            || {
+                entered_rewriting_ui2 += 1;
+            },
+            |raw, _, _| {
+                rewrites2 += 1;
+                (raw.to_string(), false)
+            },
+            |_, _| {
+                deliveries2 += 1;
+                Ok(())
+            },
+        );
+        assert_eq!(
+            entered_rewriting_ui2, 0,
+            "lost ownership before enter_rewriting_for must never announce Rewriting or reach dispatch"
+        );
+        assert_eq!(rewrites2, 0, "lost ownership before enter_rewriting_for must abort rewrite");
+        assert_eq!(deliveries2, 0, "lost ownership must abort delivery");
+
+        // 3. Finding R: shutdown AFTER enter_rewriting_for and BEFORE rewrite_transcript
+        //    dispatch MUST still block rewrite and delivery!
+        let gen3 = start_transcribing(&app);
+        let mut rewrites3 = 0usize;
+        let mut deliveries3 = 0usize;
+        let app_for_mid = Arc::clone(&app);
+        app.run_post_capture_pipeline(
+            gen3,
+            &[],
+            16_000,
+            Some("hello again".into()),
+            Some(FocusTarget {
+                pid: 100,
+                bundle_id: Some("com.apple.Notes".into()),
+                ax_element: None,
+                ax_owner_pid: Some(100),
+                selection: None,
+                protection: ProtectionStatus::VerifiedOrdinary,
+            }),
+            PhaseTimer::start(PhaseTimerMode::Bench, "t-shutdown-pre-rewrite".into()),
+            || ProtectionStatus::VerifiedOrdinary,
+            move || {
+                assert_eq!(app_for_mid.fsm.state(), DictationState::Rewriting);
+                let _ = app_for_mid.fsm.take_for_shutdown(DictationState::Idle);
+            },
+            |raw, _, _| {
+                rewrites3 += 1;
+                (raw.to_string(), false)
+            },
+            |_, _| {
+                deliveries3 += 1;
+                Ok(())
+            },
+        );
+        assert_eq!(
+            rewrites3, 0,
+            "shutdown between enter_rewriting_for and dispatch must block rewrite_transcript"
+        );
+        assert_eq!(deliveries3, 0);
+    }
+
+    #[test]
+    fn r_stale_reload_panic_cannot_abort_newer_reload_and_v_blames_actual_failed_revision() {
+        use crate::asr::{AsrBackend, AsrBackendMetadata, Decoded};
+
+        struct StubAsrBackend {
+            meta: AsrBackendMetadata,
+        }
+        impl AsrBackend for StubAsrBackend {
+            fn metadata(&self) -> &AsrBackendMetadata {
+                &self.meta
+            }
+            fn transcribe(&self, _samples: &[f32], _sr: u32) -> anyhow::Result<Decoded> {
+                Ok(Decoded {
+                    text: "ok".into(),
+                    audio_seconds: 0.1,
+                    decode_seconds: 0.01,
+                })
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = SettingsStore::with_data_root(dir.path()).unwrap();
+        let app = Arc::new(App::new(store));
+        let stub_asr = || {
+            Arc::new(Asr::from_backend(Arc::new(StubAsrBackend {
+                meta: AsrBackendMetadata {
+                    backend: "test".into(),
+                    model: "test".into(),
+                    quantization: "none".into(),
+                    execution_provider: "cpu".into(),
+                },
+            })))
+        };
+
+        let rev_a = BuildInputs {
+            vocab: VocabFingerprint::Content([1; 32]),
+            score: 2.0,
+            encoder_buckets: vec![],
+        };
+        let rev_b = BuildInputs {
+            vocab: VocabFingerprint::Content([2; 32]),
+            score: 2.0,
+            encoder_buckets: vec![],
+        };
+        let rev_c = BuildInputs {
+            vocab: VocabFingerprint::Content([3; 32]),
+            score: 2.0,
+            encoder_buckets: vec![],
+        };
+
+        // 1. Kills `bootdrift` mutation (src/app.rs): during boot, disk edited A -> B
+        //    while boot loaded A cleanly (`failed_fallback == None`), then disk edited
+        //    back B -> A: `apply_boot_loaded` MUST NOT mark B as CooldownBlocked!
+        std::fs::write(app.settings.vocabulary_path(), "Bravo\n").unwrap();
+        let disk_b = app.current_build_inputs();
+        app.apply_boot_loaded(
+            LoadedAsr {
+                asr: stub_asr(),
+                inputs: rev_a.clone(),
+                buckets: Some(vec![]),
+                terms: vec!["Alpha".into()],
+                failed_fallback: None,
+            },
+            0,
+        );
+        assert!(
+            matches!(
+                app.recognizer.check_reload(&disk_b),
+                ReloadCheck::Needed { .. }
+            ),
+            "clean boot with concurrent disk edit to B must NOT mark B CooldownBlocked"
+        );
+
+        // 2. Finding V: active = Charlie; reload planned for Alpha; disk changed to Bravo
+        //    which failed -> Bravo is CooldownBlocked while restored Alpha is STILL Needed!
+        let _ = app.recognizer.finish_boot_ok(
+            LoadedRecognizer {
+                asr: stub_asr(),
+                inputs: rev_c.clone(),
+                buckets: Some(vec![]),
+                terms: vec!["Charlie".into()],
+            },
+            None,
+        );
+        app.fsm.set_state(DictationState::Idle);
+        let reload1 = app
+            .recognizer
+            .begin_reload(rev_a.clone(), 0)
+            .expect("begin reload 1");
+        app.recognizer.finish_reload_err_with(Some(rev_b.clone()));
+        assert_eq!(
+            app.recognizer.check_reload(&rev_b),
+            ReloadCheck::CooldownBlocked,
+            "actual failed revision Bravo must be CooldownBlocked"
+        );
+        assert!(
+            matches!(
+                app.recognizer.check_reload(&rev_a),
+                ReloadCheck::Needed { .. }
+            ),
+            "planned-but-unfailed revision Alpha must NOT be blamed or CooldownBlocked"
+        );
+
+        // 3. Finding R: reload 2 starts; stale reload 1 panic recovery MUST NOT abort reload 2!
+        let reload2 = app
+            .recognizer
+            .begin_reload(rev_a.clone(), 0)
+            .expect("begin reload 2");
+        assert_ne!(reload1, reload2);
+        app.fsm.set_state(DictationState::ModelLoading);
+        app.recover_from_reload_panic(reload1, "asr-reload", "stale panic");
+        assert_eq!(
+            app.recognizer.phase(),
+            crate::recognizer_fsm::RecognizerPhaseName::Reloading,
+            "stale reload 1 panic MUST NOT abort active reload 2"
+        );
+        assert_eq!(app.fsm.state(), DictationState::ModelLoading);
+        // Active reload 2 panic DOES recover cleanly!
+        app.recover_from_reload_panic(reload2, "asr-reload", "live panic");
+        assert_eq!(
+            app.recognizer.phase(),
+            crate::recognizer_fsm::RecognizerPhaseName::Ready
+        );
+        assert_eq!(app.fsm.state(), DictationState::Idle);
     }
 }

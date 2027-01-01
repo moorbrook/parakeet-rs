@@ -131,12 +131,14 @@ TriggerFinalizeTargetTimedOut ==
   /\ UNCHANGED <<sawSpeech, candidateDegraded, decoderStatus, targetSlot>>
 
 \* Automatic VAD endpoint (or 30s max-speech cap): waits on EndpointTargetSlot
-\* or captures directly when Unstarted.
+\* or captures directly when Unstarted. When the 30s ceiling or candidate VAD
+\* disqualifies an available provisional transcript, production commits with
+\* committedWithEarly = FALSE even when hasEarly = TRUE.
 CommitVadEndpoint ==
   /\ phase \in {"Speaking", "SpeculativeReady"}
   /\ sawSpeech
   /\ phase' = "DoneSpeech"
-  /\ committedWithEarly' = hasEarly
+  /\ committedWithEarly' \in (IF hasEarly THEN {FALSE, TRUE} ELSE {FALSE})
   /\ targetSlot' = "Ready"
   /\ speechTargetOutcome' =
        IF targetSlot = "Unstarted" THEN "DirectCaptured" ELSE "SlotReady"
@@ -147,7 +149,7 @@ CommitVadEndpointTargetTimedOut ==
   /\ sawSpeech
   /\ targetSlot = "Capturing"
   /\ phase' = "DoneSpeech"
-  /\ committedWithEarly' = hasEarly
+  /\ committedWithEarly' \in (IF hasEarly THEN {FALSE, TRUE} ELSE {FALSE})
   /\ speechTargetOutcome' = "SlotTimedOut"
   /\ UNCHANGED <<sawSpeech, hasEarly, candidateDegraded, decoderStatus, targetSlot>>
 

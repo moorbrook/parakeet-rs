@@ -44,8 +44,9 @@ PipeSetupErr ==
 ReadyOk ==
   /\ phase = "AwaitingReady"
   /\ phase' = "Ready"
+  /\ childAlive' \in (IF childAlive THEN BOOLEAN ELSE {FALSE})
   /\ lastIoPhase' = "AwaitingReady"
-  /\ UNCHANGED <<childAlive, pipesOpen, reaped, desynced, respawns>>
+  /\ UNCHANGED <<pipesOpen, reaped, desynced, respawns>>
 
 ReadyErr ==
   /\ phase = "AwaitingReady"
@@ -92,9 +93,16 @@ TransactionTimeoutOrIoErr ==
 RequestShutdown ==
   /\ phase \in {"AwaitingReady", "Ready"}
   /\ phase' = "ShuttingDown"
-  /\ childAlive' = FALSE
+  /\ childAlive' \in (IF childAlive THEN BOOLEAN ELSE {FALSE})
   /\ pipesOpen' = FALSE
   /\ UNCHANGED <<reaped, desynced, respawns, lastIoPhase>>
+
+\* Kernel child exit observed asynchronously before DropReap (waitid WNOWAIT).
+ChildExitAsync ==
+  /\ phase \in {"AwaitingReady", "Ready", "ShuttingDown"}
+  /\ childAlive
+  /\ childAlive' = FALSE
+  /\ UNCHANGED <<phase, pipesOpen, reaped, desynced, respawns, lastIoPhase>>
 
 DropReap ==
   /\ phase \in {"AwaitingReady", "Ready", "ShuttingDown"}
@@ -131,6 +139,7 @@ Next ==
   \/ TransactionProtocolErr
   \/ TransactionTimeoutOrIoErr
   \/ RequestShutdown
+  \/ ChildExitAsync
   \/ DropReap
   \/ Respawn
   \/ Done
@@ -147,10 +156,10 @@ TypeOK ==
   /\ lastIoPhase \in {"none", "AwaitingReady", "Ready", "ShuttingDown", "Terminated"}
 
 LiveMeansOpenPipes ==
-  (phase \in {"AwaitingReady", "Ready"}) <=> (childAlive /\ pipesOpen /\ ~reaped)
+  (phase \in {"AwaitingReady", "Ready"}) <=> (pipesOpen /\ ~reaped)
 
 ShuttingDownClosesPipes ==
-  phase = "ShuttingDown" => (~childAlive /\ ~pipesOpen /\ ~reaped)
+  phase = "ShuttingDown" => (~pipesOpen /\ ~reaped)
 
 TerminatedIsReaped ==
   phase = "Terminated" => (~childAlive /\ ~pipesOpen /\ reaped)

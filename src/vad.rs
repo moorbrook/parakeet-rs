@@ -2,6 +2,7 @@
 
 use std::path::Path;
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use anyhow::{anyhow, Context, Result};
@@ -34,6 +35,10 @@ struct SpeechState {
     sample: u64,
     phase: SpeechPhase,
     last_positive: bool,
+    /// Exact first positive sample of the first confirmed speech segment
+    /// (frame 0 of a 7-frame confirmation streak, not confirming frame 6),
+    /// ensuring Tap's 30 s speech cap starts at true acoustic onset (Finding H).
+    first_speech_onset: Option<u64>,
     min_speech: u64,
     min_silence: u64,
 }
@@ -44,6 +49,7 @@ impl SpeechState {
             sample: 0,
             phase: SpeechPhase::Silence,
             last_positive: false,
+            first_speech_onset: None,
             min_speech,
             min_silence,
         }
@@ -54,6 +60,10 @@ impl SpeechState {
             self.phase,
             SpeechPhase::Speaking | SpeechPhase::PendingSilence { .. }
         )
+    }
+
+    fn first_speech_onset_sample(&self) -> Option<u64> {
+        self.first_speech_onset
     }
 
     fn observe(&mut self, probability: f32) {
@@ -68,6 +78,7 @@ impl SpeechState {
             match self.phase {
                 SpeechPhase::Silence => {
                     if self.sample - frame_start >= self.min_speech {
+                        self.first_speech_onset.get_or_insert(frame_start);
                         SpeechPhase::Speaking
                     } else {
                         SpeechPhase::PendingSpeech { start: frame_start }
@@ -75,6 +86,7 @@ impl SpeechState {
                 }
                 SpeechPhase::PendingSpeech { start } => {
                     if self.sample - start >= self.min_speech {
+                        self.first_speech_onset.get_or_insert(start);
                         SpeechPhase::Speaking
                     } else {
                         SpeechPhase::PendingSpeech { start }
@@ -114,14 +126,31 @@ impl SpeechState {
 
 impl Vad {
     pub fn load_candidate(model: &Path) -> Result<Self> {
-        Self::load_with_durations(model, SPECULATIVE_MIN_SILENCE_S, CANDIDATE_MIN_SPEECH_S)
+        Self::load_candidate_cancellable(model, None)
+    }
+
+    pub fn load_candidate_cancellable(model: &Path, cancel: Option<&AtomicBool>) -> Result<Self> {
+        Self::load_with_durations(
+            model,
+            SPECULATIVE_MIN_SILENCE_S,
+            CANDIDATE_MIN_SPEECH_S,
+            cancel,
+        )
     }
 
     pub fn load_confirming(model: &Path, confirmation_ms: u32) -> Result<Self> {
-        Self::load_with_durations(model, confirmation_ms as f32 / 1_000.0, MIN_SPEECH_S)
+        Self::load_with_durations(model, confirmation_ms as f32 / 1_000.0, MIN_SPEECH_S, None)
     }
 
-    fn load_with_durations(model: &Path, min_silence: f32, min_speech: f32) -> Result<Self> {
+    fn load_with_durations(
+        model: &Path,
+        min_silence: f32,
+        min_speech: f32,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<Self> {
+        if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+            return Err(anyhow!("Core ML VAD startup cancelled"));
+        }
         if !model.is_dir() {
             return Err(anyhow!(
                 "Core ML Silero VAD model missing: {}",
@@ -147,7 +176,7 @@ impl Vad {
             .ok_or_else(|| anyhow!("VAD worker stdout missing"))?;
         let mut process = WorkerProcess::new(child, stdin, stdout)?;
         process.transaction(Duration::from_secs(60), |p, deadline| {
-            p.read_ready(deadline)
+            p.read_ready_cancellable(deadline, cancel)
         })?;
         Ok(Self {
             process,
@@ -159,13 +188,24 @@ impl Vad {
     }
 
     pub fn accept_waveform(&mut self, samples: &[f32]) -> Result<()> {
+        self.accept_waveform_cancellable(samples, None)
+    }
+
+    pub fn accept_waveform_cancellable(
+        &mut self,
+        samples: &[f32],
+        cancel: Option<&AtomicBool>,
+    ) -> Result<()> {
+        if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+            return Err(anyhow!("Core ML VAD frame cancelled"));
+        }
         if samples.len() != WINDOW_SIZE as usize {
             return Err(anyhow!("VAD expects a 512-sample capture frame"));
         }
         let probability = self
             .process
             .transaction(Duration::from_secs(2), |p, deadline| {
-                p.vad_probability(samples, deadline)
+                p.vad_probability_cancellable(samples, deadline, cancel)
             })?;
         self.state.observe(probability);
         Ok(())
@@ -179,6 +219,13 @@ impl Vad {
     /// (`probability > 0.5`), even if a single frame did not yet flip `detected`.
     pub fn last_frame_positive(&self) -> bool {
         self.state.last_positive
+    }
+
+    /// Exact sample offset where the first confirmed speech segment began
+    /// (frame 0 of a multi-frame speech confirmation streak, not the final
+    /// confirming frame).
+    pub fn speech_onset_sample(&self) -> Option<u64> {
+        self.state.first_speech_onset_sample()
     }
 
     /// Stop inference now; Drop reaps the process after the tail ASR completes.
@@ -210,6 +257,9 @@ mod tests {
         // 7th frame = 3584 samples (224 ms >= 200 ms): speech confirmed.
         state.observe(0.9);
         assert!(state.detected());
+        // Exact onset was frame 2 (after 1 click + 1 deadband = 1024 samples),
+        // NOT confirming frame 8 (4096 samples)!
+        assert_eq!(state.first_speech_onset_sample(), Some(2 * WINDOW_SIZE as u64));
         state.observe(0.0);
         state.observe(0.0);
         assert!(state.detected());
