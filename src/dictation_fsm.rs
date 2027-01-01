@@ -262,6 +262,14 @@ impl DictationFsm {
         self.inner.lock().phase.as_state()
     }
 
+    /// Atomically read the current state and allocate a monotonic UI sequence
+    /// number under `DictationFsm`'s lock so menu refreshes linearized against
+    /// concurrent FSM transitions can never overwrite a newer state (Finding R).
+    pub fn state_with_seq(&self) -> (DictationState, u64) {
+        let inner = self.inner.lock();
+        (inner.phase.as_state(), crate::hud::next_state_seq())
+    }
+
     pub fn has_live_session(&self) -> bool {
         matches!(
             self.inner.lock().phase,
@@ -458,7 +466,7 @@ impl DictationFsm {
                         session_gen,
                         mode: desired_start_mode,
                         cutoff: CaptureCutoffHandle::new(),
-                        endpoint_target: Arc::new(EndpointTargetSlot::new()),
+                        endpoint_target: Arc::new(EndpointTargetSlot::for_session(session_gen)),
                         slot: ListeningSlot::Starting {
                             pending_terminate: None,
                         },
@@ -551,7 +559,7 @@ impl DictationFsm {
                     session_gen,
                     mode: ActiveSessionMode::Hold,
                     cutoff: CaptureCutoffHandle::new(),
-                    endpoint_target: Arc::new(EndpointTargetSlot::new()),
+                    endpoint_target: Arc::new(EndpointTargetSlot::for_session(session_gen)),
                     slot: ListeningSlot::Starting {
                         pending_terminate: None,
                     },
@@ -907,8 +915,51 @@ impl DictationFsm {
         self.take_for_shutdown_with_seq(next_state).0
     }
 
-    /// Worker-thread panic recovery. Clears all pieces of state under one lock
-    /// and drops any displaced `Session` AFTER releasing the lock.
+    /// Generation-fenced worker-thread panic recovery: resets the FSM ONLY if
+    /// `expected_gen` still owns `Listening`, `Transcribing`, or `Rewriting`,
+    /// guaranteeing a stale session-1 panic can never retire session 2 (Finding R).
+    /// Drops any displaced `Session` AFTER releasing the FSM lock.
+    pub fn recover_for_with_seq(
+        &self,
+        expected_gen: u64,
+        next_state: DictationState,
+    ) -> Option<u64> {
+        let (displaced, seq) = {
+            let mut inner = self.inner.lock();
+            let owns = match inner.phase {
+                DictationPhase::Listening { session_gen, .. } => session_gen == expected_gen,
+                DictationPhase::Transcribing { session_gen }
+                | DictationPhase::Rewriting { session_gen } => session_gen == Some(expected_gen),
+                DictationPhase::ModelLoading | DictationPhase::Idle => false,
+            };
+            if !owns {
+                return None;
+            }
+            let displaced = std::mem::replace(
+                &mut inner.phase,
+                DictationPhase::from_non_listening(next_state),
+            )
+            .into_live_session();
+            (displaced, crate::hud::next_state_seq())
+        };
+        drop(displaced);
+        Some(seq)
+    }
+
+    /// Panic recovery scoped strictly to `ModelLoading` (for `asr-reload`),
+    /// so a reload panic can never retire an unrelated active dictation session.
+    pub fn recover_model_loading_with_seq(&self, next_state: DictationState) -> Option<u64> {
+        let mut inner = self.inner.lock();
+        if !matches!(inner.phase, DictationPhase::ModelLoading) {
+            return None;
+        }
+        inner.phase = DictationPhase::from_non_listening(next_state);
+        Some(crate::hud::next_state_seq())
+    }
+
+    /// Unconditional panic recovery (for tests / non-scoped shutdown). Clears
+    /// all pieces of state under one lock and drops any displaced `Session`
+    /// AFTER releasing the lock.
     pub fn recover_with_seq(&self, next_state: DictationState) -> u64 {
         let (displaced, seq) = self.take_for_shutdown_with_seq(next_state);
         drop(displaced);

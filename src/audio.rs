@@ -53,13 +53,35 @@ const CUTOFF_COUNT_MASK: u64 = !(CUTOFF_FROZEN_BIT | CUTOFF_IN_CALLBACK_BIT);
 #[derive(Clone)]
 pub struct CaptureCutoffHandle {
     state: Arc<AtomicU64>,
+    /// Shared maximum accepted 16 kHz sample count (`u64::MAX` while unbounded).
+    /// Set immediately for Hold (`MAX_MANUAL_SAMPLES`) and at speech onset for
+    /// Tap (`speech_start_sample + MAX_MANUAL_SAMPLES`) so CoreAudio acceptance
+    /// and `drain_stopped_sinks` enforce the exact same deadline as the watcher.
+    max_samples: Arc<AtomicU64>,
 }
 
 impl CaptureCutoffHandle {
     pub(crate) fn new() -> Self {
         Self {
             state: Arc::new(AtomicU64::new(0)),
+            max_samples: Arc::new(AtomicU64::new(u64::MAX)),
         }
+    }
+
+    /// Publish or tighten the maximum accepted 16 kHz sample deadline. If the
+    /// handle has already accepted at least `max_samples`, freezes immediately.
+    pub(crate) fn set_max_samples(&self, max_samples: usize) {
+        let cap = max_samples as u64;
+        self.max_samples.fetch_min(cap, Ordering::AcqRel);
+        let cur = self.state.load(Ordering::Acquire);
+        if (cur & CUTOFF_COUNT_MASK) >= cap {
+            let _ = self.freeze_now();
+        }
+    }
+
+    pub(crate) fn max_samples(&self) -> Option<usize> {
+        let cap = self.max_samples.load(Ordering::Acquire);
+        (cap != u64::MAX).then_some(cap as usize)
     }
 
     /// Freeze capture so no future callback may enter the resampler or append
@@ -374,6 +396,9 @@ pub(crate) fn drain_stopped_sinks(sinks: &CaptureSinks) -> Vec<f32> {
     }
     let tail = sinks.resampler.lock().flush();
     buffer.extend_from_slice(&tail);
+    if let Some(max) = sinks.cutoff.max_samples() {
+        buffer.truncate(max);
+    }
     std::mem::take(&mut *buffer)
 }
 
@@ -401,6 +426,19 @@ fn to_mono(data: &[f32], channels: u16) -> Vec<f32> {
 /// The level meter reads the pre-resample mono chunk so the HUD keeps showing
 /// the device's own peak, independent of the filter.
 pub(crate) fn forward_samples(sinks: &CaptureSinks, floats: &[f32]) {
+    forward_samples_inner(sinks, floats, || {});
+}
+
+#[cfg(test)]
+pub(crate) fn forward_samples_with_mid_hook(
+    sinks: &CaptureSinks,
+    floats: &[f32],
+    mid_hook: impl FnOnce(),
+) {
+    forward_samples_inner(sinks, floats, mid_hook);
+}
+
+fn forward_samples_inner(sinks: &CaptureSinks, floats: &[f32], mid_hook: impl FnOnce()) {
     if sinks.cutoff.is_frozen() {
         return;
     }
@@ -415,8 +453,9 @@ pub(crate) fn forward_samples(sinks: &CaptureSinks, floats: &[f32]) {
     if !sinks.cutoff.try_enter_callback() {
         return;
     }
+    mid_hook();
     let is_pass_through = resampler.is_pass_through();
-    let converted = if is_pass_through {
+    let mut converted = if is_pass_through {
         mono
     } else {
         resampler.push(&mono).into_owned()
@@ -428,8 +467,27 @@ pub(crate) fn forward_samples(sinks: &CaptureSinks, floats: &[f32]) {
         return;
     }
     let mut buffer = sinks.buffer.lock();
+    let mut hit_deadline = false;
+    if let Some(max) = sinks.cutoff.max_samples() {
+        let remaining = max.saturating_sub(buffer.len());
+        if remaining == 0 {
+            sinks.cutoff.finish_callback(0);
+            let _ = sinks.cutoff.freeze_now();
+            drop(buffer);
+            drop(resampler);
+            sinks.callback.record(started.elapsed().as_micros() as u64);
+            return;
+        }
+        if converted.len() >= remaining {
+            converted.truncate(remaining);
+            hit_deadline = true;
+        }
+    }
     buffer.extend_from_slice(&converted);
     sinks.cutoff.finish_callback(converted.len());
+    if hit_deadline {
+        let _ = sinks.cutoff.freeze_now();
+    }
     drop(buffer);
     drop(resampler);
     let _ = sinks.tap.send(converted);

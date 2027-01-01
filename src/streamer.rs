@@ -18,7 +18,7 @@ use parking_lot::{Condvar, Mutex};
 
 use crate::asr::Asr;
 use crate::audio::{AudioCapture, CaptureCutoffHandle, Recording};
-use crate::ax_paste::FocusTarget;
+use crate::ax_paste::{FocusTarget, ObservedFieldSnapshot, ProtectionStatus};
 use crate::endpointing::{
     confirmation_windows, EndpointEvent, EndpointPolicy, EndpointTracker, SAMPLE_RATE,
     WINDOW_SAMPLES,
@@ -141,7 +141,7 @@ struct VadRun {
     tap_rx: Receiver<Vec<f32>>,
     signal_rx: Receiver<Signal>,
     endpoint_target: Arc<EndpointTargetSlot>,
-    cancel_flag: Arc<AtomicBool>,
+    speculative_cancel: Arc<AtomicBool>,
     timer: PhaseTimer,
 }
 
@@ -173,18 +173,58 @@ enum EndpointTargetState {
 
 struct EndpointTargetInner {
     phase: EndpointTargetState,
-    /// Latest verified `(owner_pid, AxElementHandle)` observed during
-    /// `Listening` before release/Stop so async AX enrichment rejects any
-    /// same-PID field switch that occurs while the snapshot thread schedules.
-    pre_release_element: Option<(i32, crate::ax_paste::AxElementHandle)>,
+    /// Owning `DictationFsm` session generation when bound to a live session.
+    /// Generation-bound slots fail closed as `ProtectionStatus::Unknown` if no
+    /// pre-release field+selection snapshot was verified for this session.
+    session_gen: Option<u64>,
+    /// Latest verified `(owner_pid, AxElementHandle, SelectionRange)` observed
+    /// during `Listening` before release/Stop so both automatic VAD endpoints
+    /// and async pinned AX enrichment reject any field or selection switch.
+    pre_release_field: Option<ObservedFieldSnapshot>,
+}
+
+/// Pure reconciliation between an endpoint capture snapshot and a pre-release
+/// field+selection observation (Finding F).
+fn reconcile_observed_target(
+    raw: Option<FocusTarget>,
+    expected: Option<&ObservedFieldSnapshot>,
+    require_expected: bool,
+) -> Option<FocusTarget> {
+    let target = raw?;
+    if target.protection == ProtectionStatus::Protected {
+        return Some(target);
+    }
+    let matches = crate::ax_paste::matches_expected_field(
+        target.pid,
+        Some(target.pid),
+        target.protection == ProtectionStatus::VerifiedOrdinary,
+        target.ax_element.as_ref(),
+        target.ax_owner_pid,
+        target.selection,
+        expected.map(|obs| (obs.owner_pid, &obs.element, obs.selection)),
+        require_expected,
+    );
+    if matches {
+        Some(target)
+    } else {
+        Some(FocusTarget {
+            pid: target.pid,
+            bundle_id: target.bundle_id,
+            ax_element: None,
+            ax_owner_pid: None,
+            selection: None,
+            protection: ProtectionStatus::Unknown,
+        })
+    }
 }
 
 /// Release/Stop-edge target snapshot slot. `pin_edge_synchronously()` pins the
 /// frontmost app PID synchronously under `DictationFsm`'s lock at the exact
 /// release/Stop edge, and `trigger_async_capture()` enriches AX details on a
-/// short-lived background thread (verifying against any pre-release element
-/// observed during `Listening`) so `Session::finalize()` never blocks the
-/// CGEventTap callback or holds `DictationFsm`'s lock across AX IPC.
+/// short-lived background thread (verifying against the generation-bound
+/// pre-release field+selection snapshot observed during `Listening`) so
+/// `Session::finalize()` never blocks the CGEventTap callback or holds
+/// `DictationFsm`'s lock across AX IPC.
 pub(crate) struct EndpointTargetSlot {
     inner: Mutex<EndpointTargetInner>,
     ready_cv: Condvar,
@@ -193,14 +233,24 @@ pub(crate) struct EndpointTargetSlot {
 
 impl EndpointTargetSlot {
     pub(crate) fn new() -> Self {
-        Self::with_wait_timeout(Duration::from_millis(250))
+        Self::with_options(None, Duration::from_millis(250))
     }
 
+    pub(crate) fn for_session(session_gen: u64) -> Self {
+        Self::with_options(Some(session_gen), Duration::from_millis(250))
+    }
+
+    #[cfg(test)]
     pub(crate) fn with_wait_timeout(wait_timeout: Duration) -> Self {
+        Self::with_options(None, wait_timeout)
+    }
+
+    fn with_options(session_gen: Option<u64>, wait_timeout: Duration) -> Self {
         Self {
             inner: Mutex::new(EndpointTargetInner {
                 phase: EndpointTargetState::Unstarted,
-                pre_release_element: None,
+                session_gen,
+                pre_release_field: None,
             }),
             ready_cv: Condvar::new(),
             wait_timeout,
@@ -243,16 +293,31 @@ impl EndpointTargetSlot {
         }
     }
 
-    /// Record the latest verified `(owner_pid, AxElementHandle)` observed
-    /// while Listening (no-op once the endpoint edge has been pinned).
-    pub(crate) fn record_observed_element(
+    /// Record the latest verified field+selection snapshot observed during
+    /// `Listening` for `session_gen` (ignored if generation mismatches or once
+    /// the endpoint edge has been pinned).
+    pub(crate) fn record_observed_field(
         &self,
-        owner_pid: i32,
-        element: crate::ax_paste::AxElementHandle,
+        session_gen: u64,
+        snapshot: ObservedFieldSnapshot,
     ) {
         let mut inner = self.inner.lock();
-        if matches!(inner.phase, EndpointTargetState::Unstarted) {
-            inner.pre_release_element = Some((owner_pid, element));
+        if inner.session_gen.map_or(true, |g| g == session_gen)
+            && matches!(inner.phase, EndpointTargetState::Unstarted)
+        {
+            inner.pre_release_field = Some(snapshot);
+        }
+    }
+
+    /// Clear any cached pre-release field observation for `session_gen` when
+    /// a subsequent monitor poll observes `ProtectionStatus::Unknown` or lacks
+    /// a verified selection snapshot.
+    pub(crate) fn clear_observed_field(&self, session_gen: u64) {
+        let mut inner = self.inner.lock();
+        if inner.session_gen.map_or(true, |g| g == session_gen)
+            && matches!(inner.phase, EndpointTargetState::Unstarted)
+        {
+            inner.pre_release_field = None;
         }
     }
 
@@ -266,7 +331,7 @@ impl EndpointTargetSlot {
     }
 
     pub(crate) fn trigger_async_capture(self: &Arc<Self>) {
-        let (pinned, expected_elem) = {
+        let (pinned, expected_field) = {
             let mut inner = self.inner.lock();
             let pinned = match std::mem::replace(&mut inner.phase, EndpointTargetState::Capturing) {
                 EndpointTargetState::Unstarted => crate::ax_paste::frontmost_app(),
@@ -276,14 +341,14 @@ impl EndpointTargetSlot {
                     return;
                 }
             };
-            let expected_elem = pinned.as_ref().and_then(|(pid, _)| {
+            let expected_field = pinned.as_ref().and_then(|(pid, _)| {
                 inner
-                    .pre_release_element
+                    .pre_release_field
                     .as_ref()
-                    .filter(|(obs_pid, _)| obs_pid == pid)
-                    .map(|(_, elem)| elem.clone())
+                    .filter(|obs| obs.owner_pid == *pid)
+                    .cloned()
             });
-            (pinned, expected_elem)
+            (pinned, expected_field)
         };
 
         let slot = Arc::clone(self);
@@ -294,7 +359,7 @@ impl EndpointTargetSlot {
                     crate::ax_paste::capture_focus_target_for_pinned_with_expected(
                         pid,
                         bundle_id,
-                        expected_elem.as_ref(),
+                        expected_field.as_ref(),
                     )
                 });
                 let mut inner = slot.inner.lock();
@@ -319,9 +384,13 @@ impl EndpointTargetSlot {
         let mut inner = self.inner.lock();
         match &inner.phase {
             EndpointTargetState::Unstarted => {
+                let expected_field = inner.pre_release_field.clone();
+                let require_expected = inner.session_gen.is_some();
                 inner.phase = EndpointTargetState::Capturing;
                 drop(inner);
-                let target = fallback();
+                let raw_target = fallback();
+                let target =
+                    reconcile_observed_target(raw_target, expected_field.as_ref(), require_expected);
                 let mut inner = self.inner.lock();
                 inner.phase = EndpointTargetState::Ready(target.clone());
                 self.ready_cv.notify_all();
@@ -329,12 +398,12 @@ impl EndpointTargetSlot {
             }
             EndpointTargetState::Pinned(pinned) => {
                 let pinned = pinned.clone();
-                let expected_elem = pinned.as_ref().and_then(|(pid, _)| {
+                let expected_field = pinned.as_ref().and_then(|(pid, _)| {
                     inner
-                        .pre_release_element
+                        .pre_release_field
                         .as_ref()
-                        .filter(|(obs_pid, _)| obs_pid == pid)
-                        .map(|(_, elem)| elem.clone())
+                        .filter(|obs| obs.owner_pid == *pid)
+                        .cloned()
                 });
                 inner.phase = EndpointTargetState::Capturing;
                 drop(inner);
@@ -342,7 +411,7 @@ impl EndpointTargetSlot {
                     crate::ax_paste::capture_focus_target_for_pinned_with_expected(
                         pid,
                         bundle_id,
-                        expected_elem.as_ref(),
+                        expected_field.as_ref(),
                     )
                 });
                 let mut inner = self.inner.lock();
@@ -366,7 +435,12 @@ pub struct Session {
     signal_tx: Sender<Signal>,
     cutoff: Option<CaptureCutoffHandle>,
     endpoint_target: Option<Arc<EndpointTargetSlot>>,
+    /// Set ONLY on `cancel()` / `drop()` — interrupts Hold `WindowDecoder` and
+    /// full-session cancellation.
     cancel_flag: Arc<AtomicBool>,
+    /// Set on BOTH `cancel()` and `finalize()` — interrupts speculative Tap ASR
+    /// promptly when Stop arrives without cancelling a Hold tail decode (Finding Q).
+    speculative_cancel: Arc<AtomicBool>,
     join: Option<JoinHandle<()>>,
 }
 
@@ -380,6 +454,7 @@ impl Session {
     /// Hold window decode promptly and produces `Outcome::Cancelled`.
     pub fn cancel(&self) {
         self.cancel_flag.store(true, Ordering::Release);
+        self.speculative_cancel.store(true, Ordering::Release);
         if let Some(cutoff) = &self.cutoff {
             let _ = cutoff.freeze_now();
         }
@@ -387,9 +462,12 @@ impl Session {
     }
 
     /// Stop capture immediately at the current sample count (wait-free atomic
-    /// freeze), kick off an off-tap snapshot of the focused destination before
-    /// any tail ASR runs, and commit the audio collected up to this instant.
+    /// freeze), interrupt any in-flight speculative Tap ASR without cancelling
+    /// Hold tail decoding, kick off an off-tap snapshot of the focused
+    /// destination before any tail ASR runs, and commit the audio collected up
+    /// to this instant.
     pub fn finalize(&self) {
+        self.speculative_cancel.store(true, Ordering::Release);
         if let Some(cutoff) = &self.cutoff {
             let _ = cutoff.freeze_now();
         }
@@ -412,6 +490,7 @@ impl Session {
 impl Drop for Session {
     fn drop(&mut self) {
         self.cancel_flag.store(true, Ordering::Release);
+        self.speculative_cancel.store(true, Ordering::Release);
         let _ = self.signal_tx.send(Signal::Cancel);
         if let Some(h) = self.join.take() {
             let _ = h.join();
@@ -506,6 +585,12 @@ fn start_with_strategy_on_device_and_handles(
     let (signal_tx, signal_rx) = channel::<Signal>();
     let (outcome_tx, outcome_rx) = channel::<Outcome>();
 
+    // Enforce Hold's 30 s sample deadline directly at CoreAudio acceptance
+    // before capture starts so a stalled Hold VAD load can never over-record.
+    if matches!(mode, Mode::Manual) {
+        cutoff.set_max_samples(MAX_MANUAL_SAMPLES);
+    }
+
     let capture = AudioCapture::start_with_tap_and_cutoff(tap_tx, input_device, cutoff.clone())
         .context("starting capture")
         .map_err(|source| {
@@ -567,6 +652,8 @@ fn start_with_strategy_on_device_and_handles(
     let endpoint_target_for_watcher = Arc::clone(&endpoint_target);
     let cancel_flag = Arc::new(AtomicBool::new(false));
     let cancel_flag_for_watcher = Arc::clone(&cancel_flag);
+    let speculative_cancel = Arc::new(AtomicBool::new(false));
+    let speculative_cancel_for_watcher = Arc::clone(&speculative_cancel);
 
     let join = std::thread::Builder::new()
         .name(match mode {
@@ -585,7 +672,7 @@ fn start_with_strategy_on_device_and_handles(
                         tap_rx,
                         signal_rx,
                         endpoint_target: endpoint_target_for_watcher,
-                        cancel_flag: cancel_flag_for_watcher,
+                        speculative_cancel: speculative_cancel_for_watcher,
                         timer,
                     }),
                     None => Outcome::Error(anyhow!("VadAutoStop spawned without a VAD model")),
@@ -656,6 +743,7 @@ fn start_with_strategy_on_device_and_handles(
             cutoff: Some(cutoff),
             endpoint_target: Some(endpoint_target),
             cancel_flag,
+            speculative_cancel,
             join: Some(join),
         },
         OutcomeRx(outcome_rx),
@@ -845,12 +933,16 @@ impl VadFeed for Vad {
 
 pub(crate) trait CaptureStop {
     fn freeze_capture(&self);
+    fn set_max_samples(&self, _max_samples: usize) {}
     fn stop_capture(self) -> Result<Recording>;
 }
 
 impl CaptureStop for AudioCapture {
     fn freeze_capture(&self) {
         let _ = self.cutoff_handle().freeze_now();
+    }
+    fn set_max_samples(&self, max_samples: usize) {
+        self.cutoff_handle().set_max_samples(max_samples);
     }
     fn stop_capture(self) -> Result<Recording> {
         self.stop()
@@ -867,7 +959,7 @@ fn run_vad(run: VadRun) -> Outcome {
         tap_rx,
         signal_rx,
         endpoint_target,
-        cancel_flag,
+        speculative_cancel,
         timer,
     } = run;
     run_vad_core(
@@ -880,11 +972,93 @@ fn run_vad(run: VadRun) -> Outcome {
         tap_rx,
         signal_rx,
         &endpoint_target,
-        &cancel_flag,
+        &speculative_cancel,
         timer,
         crate::ax_paste::is_protected_input_active,
         crate::ax_paste::capture_focus_target,
     )
+}
+
+fn max_tap_endpoint_samples(speech_start_sample: Option<u64>) -> usize {
+    (speech_start_sample.unwrap_or(0) as usize).saturating_add(MAX_MANUAL_SAMPLES)
+}
+
+/// Complete an explicit `Signal::Finalize` in Tap mode:
+/// - Freeze capture and check protection first.
+/// - Stop capture BEFORE resolving `endpoint_target` so an empty recording
+///   returns `Outcome::Cancelled` while leaving `targetSlot` untouched.
+/// - If `Finalize` arrived before VAD had observed speech onset and the
+///   recording exceeds `MAX_MANUAL_SAMPLES`, scan unprocessed frames through
+///   `confirming` to locate speech onset so leading silence never truncates
+///   final speech (Finding H).
+#[allow(clippy::too_many_arguments)]
+fn finish_vad_finalize<C, Vc, P, F>(
+    capture: C,
+    confirming: &mut Vc,
+    processed_vad_samples: u64,
+    mut speech_start_sample: Option<u64>,
+    mut timer: PhaseTimer,
+    endpoint_target: &EndpointTargetSlot,
+    is_protected: &mut P,
+    capture_focus: &mut F,
+) -> Outcome
+where
+    C: CaptureStop,
+    Vc: VadFeed,
+    P: FnMut() -> bool,
+    F: FnMut() -> Option<FocusTarget>,
+{
+    capture.freeze_capture();
+    if is_protected() {
+        let _ = capture.stop_capture();
+        return Outcome::SecureInterrupted;
+    }
+    timer.mark_vad_endpoint();
+    let Recording {
+        mut samples,
+        sample_rate,
+    } = match capture.stop_capture() {
+        Ok(rec) => rec,
+        Err(e) => return Outcome::Error(e),
+    };
+    if samples.is_empty() {
+        return Outcome::Cancelled;
+    }
+    if speech_start_sample.is_none() && samples.len() > MAX_MANUAL_SAMPLES {
+        let win = WINDOW_SAMPLES as usize;
+        let mut offset = (processed_vad_samples as usize).min(samples.len());
+        while offset + win <= samples.len() {
+            if let Err(err) = confirming.accept_waveform(&samples[offset..offset + win]) {
+                log::warn!("onset scan during early Finalize failed ({err:#}); using 30s ceiling");
+                break;
+            }
+            if confirming.detected() {
+                speech_start_sample = Some(offset as u64);
+                break;
+            }
+            offset += win;
+        }
+    }
+    samples.truncate(max_tap_endpoint_samples(speech_start_sample));
+    if samples.is_empty() {
+        return Outcome::Cancelled;
+    }
+    let target = endpoint_target.wait_or_else(capture_focus);
+    if target
+        .as_ref()
+        .is_some_and(|t| t.protection == ProtectionStatus::Protected)
+    {
+        return Outcome::SecureInterrupted;
+    }
+    let audio_s = samples.len() as f32 / sample_rate as f32;
+    timer.mark_capture_end(audio_s);
+    Outcome::Speech {
+        samples,
+        sample_rate,
+        early_transcript: None,
+        focus_target: target.map(Box::new),
+        timer: Box::new(timer),
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -898,7 +1072,7 @@ pub(crate) fn run_vad_core<C, Vc, Vk, P, F>(
     tap_rx: Receiver<Vec<f32>>,
     signal_rx: Receiver<Signal>,
     endpoint_target: &EndpointTargetSlot,
-    cancel_flag: &AtomicBool,
+    speculative_cancel: &AtomicBool,
     mut timer: PhaseTimer,
     mut is_protected: P,
     mut capture_focus: F,
@@ -923,10 +1097,6 @@ where
     let mut speech_started_at: Option<Instant> = None;
     let mut speech_start_sample: Option<u64> = None;
 
-    let max_tap_endpoint_samples = |speech_start_sample: Option<u64>| -> usize {
-        (speech_start_sample.unwrap_or(0) as usize).saturating_add(MAX_MANUAL_SAMPLES)
-    };
-
     loop {
         match poll_signal(&signal_rx) {
             Some(Signal::Cancel) => {
@@ -935,18 +1105,15 @@ where
                 return Outcome::Cancelled;
             }
             Some(Signal::Finalize) => {
-                capture.freeze_capture();
-                if is_protected() {
-                    let _ = capture.stop_capture();
-                    return Outcome::SecureInterrupted;
-                }
-                let target = endpoint_target.wait_or_else(&mut capture_focus);
-                return finish_at_vad_endpoint_generic(
+                return finish_vad_finalize(
                     capture,
+                    &mut confirming,
+                    processed_vad_samples,
+                    speech_start_sample,
                     timer,
-                    None,
-                    target,
-                    Some(max_tap_endpoint_samples(speech_start_sample)),
+                    endpoint_target,
+                    &mut is_protected,
+                    &mut capture_focus,
                 );
             }
             None => {}
@@ -1009,18 +1176,15 @@ where
                     return Outcome::Cancelled;
                 }
                 Some(Signal::Finalize) => {
-                    capture.freeze_capture();
-                    if is_protected() {
-                        let _ = capture.stop_capture();
-                        return Outcome::SecureInterrupted;
-                    }
-                    let target = endpoint_target.wait_or_else(&mut capture_focus);
-                    return finish_at_vad_endpoint_generic(
+                    return finish_vad_finalize(
                         capture,
+                        &mut confirming,
+                        processed_vad_samples,
+                        speech_start_sample,
                         timer,
-                        None,
-                        target,
-                        Some(max_tap_endpoint_samples(speech_start_sample)),
+                        endpoint_target,
+                        &mut is_protected,
+                        &mut capture_focus,
                     );
                 }
                 None => {}
@@ -1060,6 +1224,7 @@ where
                 speech_started_at = Some(Instant::now());
                 speech_start_sample =
                     Some(processed_vad_samples.saturating_sub(u64::from(WINDOW_SAMPLES)));
+                capture.set_max_samples(max_tap_endpoint_samples(speech_start_sample));
             }
 
             // Invalidate any provisional speculative transcript immediately on
@@ -1073,6 +1238,7 @@ where
                 );
             }
 
+            let tap_cap = max_tap_endpoint_samples(speech_start_sample);
             let effective_strategy = if candidate.is_some() {
                 endpoint_strategy
             } else {
@@ -1087,17 +1253,15 @@ where
                         return Outcome::Cancelled;
                     }
                     Some(Signal::Finalize) => {
-                        if is_protected() {
-                            let _ = capture.stop_capture();
-                            return Outcome::SecureInterrupted;
-                        }
-                        let target = endpoint_target.wait_or_else(&mut capture_focus);
-                        return finish_at_vad_endpoint_generic(
+                        return finish_vad_finalize(
                             capture,
+                            &mut confirming,
+                            processed_vad_samples,
+                            speech_start_sample,
                             timer,
-                            None,
-                            target,
-                            Some(max_tap_endpoint_samples(speech_start_sample)),
+                            endpoint_target,
+                            &mut is_protected,
+                            &mut capture_focus,
                         );
                     }
                     None => {}
@@ -1116,7 +1280,7 @@ where
                     timer,
                     None,
                     target,
-                    Some(processed_vad_samples as usize),
+                    Some((processed_vad_samples as usize).min(tap_cap)),
                 );
             }
 
@@ -1130,16 +1294,21 @@ where
                             speech_end_sample as f32 / SAMPLE_RATE as f32
                         );
                         // Snapshot ONLY the already-evaluated VAD prefix
-                        // `[..processed_vad_samples]` so 512- vs 2048-sample
-                        // callbacks feed identical audio to speculative ASR,
-                        // and allow `Session::cancel` to interrupt promptly.
-                        if effective_strategy == EndpointStrategy::Speculative && saw_speech {
-                            let prefix_len = (processed_vad_samples as usize).min(mono_audio.len());
+                        // `[..min(processed_vad_samples, tap_cap)]` so 512- vs
+                        // 2048-sample callbacks feed identical capped audio to
+                        // speculative ASR, and allow both `Session::cancel` and
+                        // `Session::finalize` to interrupt promptly.
+                        if effective_strategy == EndpointStrategy::Speculative
+                            && saw_speech
+                            && (processed_vad_samples as usize) <= tap_cap
+                        {
+                            let prefix_len =
+                                (processed_vad_samples as usize).min(mono_audio.len()).min(tap_cap);
                             timer.mark_asr_start();
                             early_transcript = match asr.recognize_cancellable(
                                 &mono_audio[..prefix_len],
                                 SAMPLE_RATE,
-                                cancel_flag,
+                                speculative_cancel,
                             ) {
                                 Ok(text) if !text.trim().is_empty() => Some(text),
                                 Ok(_) => None,
@@ -1158,18 +1327,15 @@ where
                                     return Outcome::Cancelled;
                                 }
                                 Some(Signal::Finalize) => {
-                                    capture.freeze_capture();
-                                    if is_protected() {
-                                        let _ = capture.stop_capture();
-                                        return Outcome::SecureInterrupted;
-                                    }
-                                    let target = endpoint_target.wait_or_else(&mut capture_focus);
-                                    return finish_at_vad_endpoint_generic(
+                                    return finish_vad_finalize(
                                         capture,
+                                        &mut confirming,
+                                        processed_vad_samples,
+                                        speech_start_sample,
                                         timer,
-                                        None,
-                                        target,
-                                        Some(max_tap_endpoint_samples(speech_start_sample)),
+                                        endpoint_target,
+                                        &mut is_protected,
+                                        &mut capture_focus,
                                     );
                                 }
                                 None => {}
@@ -1199,22 +1365,23 @@ where
                         return Outcome::Cancelled;
                     }
                     Some(Signal::Finalize) => {
-                        if is_protected() {
-                            let _ = capture.stop_capture();
-                            return Outcome::SecureInterrupted;
-                        }
-                        let target = endpoint_target.wait_or_else(&mut capture_focus);
-                        return finish_at_vad_endpoint_generic(
+                        return finish_vad_finalize(
                             capture,
+                            &mut confirming,
+                            processed_vad_samples,
+                            speech_start_sample,
                             timer,
-                            None,
-                            target,
-                            Some(max_tap_endpoint_samples(speech_start_sample)),
+                            endpoint_target,
+                            &mut is_protected,
+                            &mut capture_focus,
                         );
                     }
                     None => {}
                 }
-                let committed_early = if candidate_detected == Some(true) {
+                let capped_end = (processed_vad_samples as usize).min(tap_cap);
+                let committed_early = if candidate_detected == Some(true)
+                    || (processed_vad_samples as usize) > tap_cap
+                {
                     None
                 } else {
                     early_transcript
@@ -1233,14 +1400,13 @@ where
                     timer,
                     committed_early,
                     target,
-                    Some(processed_vad_samples as usize),
+                    Some(capped_end),
                 );
             }
 
             if let Some(t) = speech_started_at {
                 if t.elapsed() > Duration::from_secs(crate::vad::MAX_SPEECH_S as u64)
-                    || processed_vad_samples as usize
-                        >= max_tap_endpoint_samples(speech_start_sample)
+                    || (processed_vad_samples as usize) >= tap_cap
                 {
                     capture.freeze_capture();
                     if matches!(poll_signal(&signal_rx), Some(Signal::Cancel)) {
@@ -1253,7 +1419,7 @@ where
                         timer,
                         None,
                         target,
-                        Some(max_tap_endpoint_samples(speech_start_sample)),
+                        Some(tap_cap),
                     );
                 }
             }
@@ -1753,6 +1919,7 @@ impl Session {
                 cutoff: None,
                 endpoint_target: None,
                 cancel_flag: Arc::new(AtomicBool::new(false)),
+                speculative_cancel: Arc::new(AtomicBool::new(false)),
                 join: None,
             },
             test_rx,
@@ -2389,5 +2556,414 @@ mod tests {
         .expect("spanless backend must fall back to single-pass ASR matching live Hold");
         assert_eq!(text, "single-pass");
         assert_eq!(*spanless_calls.lock(), vec![16_000]);
+    }
+
+    #[test]
+    fn h_tap_serial_and_speculative_never_exceed_onset_plus_30s_cap() {
+        // Reproduces Astra Finding H: 4 seconds of leading silence (131 frames = 67,072 samples)
+        // followed by speech confirming endpoint at frame 1,069 (547,328 samples).
+        // Both serial and speculative paths MUST clamp to 67,072 + 480,000 = 547,072 samples!
+        let silence_frames = 131usize; // 67,072 samples (~4.19s)
+        let speech_frames = 937usize; // frames 131..1068 detected=true -> frame 1069 (index 1068) ends
+        let total_frames = silence_frames + speech_frames + 1; // 1,069 frames = 547,328 samples
+        let expected_cap = silence_frames * WINDOW_SAMPLES as usize + MAX_MANUAL_SAMPLES; // 547,072
+
+        for strategy in [EndpointStrategy::Serial, EndpointStrategy::Speculative] {
+            let calls = Arc::new(Mutex::new(Vec::new()));
+            let asr = RecordingAsr::build(Arc::clone(&calls), false);
+            let (tap_tx, tap_rx) = channel();
+            let all_audio = vec![0.1_f32; total_frames * WINDOW_SAMPLES as usize];
+            for chunk in all_audio.chunks(WINDOW_SAMPLES as usize) {
+                tap_tx.send(chunk.to_vec()).unwrap();
+            }
+            let (_sig_tx, sig_rx) = channel();
+
+            let mut conf_flags = Vec::with_capacity(total_frames);
+            for _ in 0..silence_frames {
+                conf_flags.push(Ok((false, false)));
+            }
+            for _ in 0..speech_frames {
+                conf_flags.push(Ok((true, true)));
+            }
+            conf_flags.push(Ok((false, false))); // frame 1,069 endpoint!
+
+            let cand = (strategy == EndpointStrategy::Speculative).then(|| {
+                let mut cand_flags = Vec::with_capacity(total_frames);
+                for _ in 0..silence_frames {
+                    cand_flags.push(Ok((false, false)));
+                }
+                for _ in 0..(speech_frames - 2) {
+                    cand_flags.push(Ok((true, true)));
+                }
+                cand_flags.push(Ok((false, false)));
+                cand_flags.push(Ok((false, false)));
+                cand_flags.push(Ok((false, false)));
+                ScriptedVad::from_flags(cand_flags)
+            });
+
+            let outcome = run_vad_core(
+                MemCapture {
+                    samples: all_audio,
+                    frozen: Arc::new(AtomicBool::new(false)),
+                },
+                ScriptedVad::from_flags(conf_flags),
+                cand,
+                asr,
+                strategy,
+                90,
+                tap_rx,
+                sig_rx,
+                &EndpointTargetSlot::new(),
+                &AtomicBool::new(false),
+                PhaseTimer::start(PhaseTimerMode::Bench, "h-cap".into()),
+                || false,
+                || None,
+            );
+            match outcome {
+                Outcome::Speech { samples, .. } => {
+                    assert!(
+                        samples.len() <= expected_cap,
+                        "strategy {strategy:?} returned {} samples exceeding onset+30s cap {}",
+                        samples.len(),
+                        expected_cap
+                    );
+                    assert_eq!(samples.len(), expected_cap);
+                }
+                _ => panic!("expected Outcome::Speech for {strategy:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn h_queued_finalize_before_vad_scans_onset_and_preserves_30s_speech_after_4s_silence() {
+        // Reproduces Astra Finding H: 4 s leading silence (125 frames = 64,000 samples)
+        // + 29.984 s speech (937 frames) = 543,744 samples. Signal::Finalize arrives BEFORE
+        // VAD processes any frame -> onset scan finds sample 64,000 so all 543,744 samples survive!
+        let silence_frames = 125usize; // 64,000 samples = 4.000s
+        let total_samples = 543_744usize;
+        let all_audio = vec![0.1_f32; total_samples];
+        let (_tap_tx, tap_rx) = channel();
+        let (sig_tx, sig_rx) = channel();
+        sig_tx.send(Signal::Finalize).unwrap();
+
+        let mut conf_flags = Vec::new();
+        for _ in 0..silence_frames {
+            conf_flags.push(Ok((false, false)));
+        }
+        conf_flags.push(Ok((true, true))); // speech starts right after 4s silence!
+
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let asr = RecordingAsr::build(calls, false);
+        let outcome = run_vad_core(
+            MemCapture {
+                samples: all_audio,
+                frozen: Arc::new(AtomicBool::new(false)),
+            },
+            ScriptedVad::from_flags(conf_flags),
+            Option::<ScriptedVad>::None,
+            asr,
+            EndpointStrategy::Speculative,
+            90,
+            tap_rx,
+            sig_rx,
+            &EndpointTargetSlot::new(),
+            &AtomicBool::new(false),
+            PhaseTimer::start(PhaseTimerMode::Bench, "h-early-fin".into()),
+            || false,
+            || None,
+        );
+        match outcome {
+            Outcome::Speech { samples, .. } => {
+                assert_eq!(
+                    samples.len(),
+                    total_samples,
+                    "early Finalize must scan onset and retain all 543,744 samples (not truncate to 480,000)"
+                );
+            }
+            _ => panic!("expected Outcome::Speech"),
+        }
+    }
+
+    #[test]
+    fn q_and_t_session_cancel_and_finalize_interrupt_blocked_asr_via_live_session() {
+        struct BlockingCancellableAsr {
+            meta: AsrBackendMetadata,
+            entered_tx: Mutex<Option<Sender<()>>>,
+            saw_cancel: Arc<AtomicBool>,
+        }
+        impl AsrBackend for BlockingCancellableAsr {
+            fn metadata(&self) -> &AsrBackendMetadata {
+                &self.meta
+            }
+            fn transcribe(&self, _samples: &[f32], _sr: u32) -> Result<Decoded> {
+                bail!("non-cancellable path should not be called")
+            }
+            fn transcribe_cancellable(
+                &self,
+                _samples: &[f32],
+                _sr: u32,
+                cancel: Option<&AtomicBool>,
+            ) -> Result<Decoded> {
+                if let Some(tx) = self.entered_tx.lock().take() {
+                    let _ = tx.send(());
+                }
+                let flag = cancel.expect("cancellable flag required");
+                let deadline = Instant::now() + Duration::from_secs(5);
+                while Instant::now() < deadline {
+                    if flag.load(Ordering::Acquire) {
+                        self.saw_cancel.store(true, Ordering::Release);
+                        bail!("cancelled");
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                bail!("timed out waiting for cancellation")
+            }
+            fn reports_token_spans(&self) -> bool {
+                true
+            }
+            fn transcribe_with_token_spans_cancellable(
+                &self,
+                samples: &[f32],
+                sr: u32,
+                cancel: Option<&AtomicBool>,
+            ) -> Result<(Decoded, Vec<TokenSpan>)> {
+                self.transcribe_cancellable(samples, sr, cancel)
+                    .map(|d| (d, vec![]))
+            }
+        }
+
+        let make_meta = || AsrBackendMetadata {
+            backend: "blocking-test".into(),
+            model: "test".into(),
+            quantization: "none".into(),
+            execution_provider: "cpu".into(),
+        };
+
+        // 1. Session::cancel() MUST set cancel_flag to interrupt a blocked Hold WindowDecoder
+        //    (kills Surviving Mutation 1 removing `self.cancel_flag.store(true)` in Session::cancel).
+        {
+            let (entered_tx, entered_rx) = channel();
+            let saw_cancel = Arc::new(AtomicBool::new(false));
+            let asr = Arc::new(Asr::from_backend(Arc::new(BlockingCancellableAsr {
+                meta: make_meta(),
+                entered_tx: Mutex::new(Some(entered_tx)),
+                saw_cancel: Arc::clone(&saw_cancel),
+            })));
+            let cancel_flag = Arc::new(AtomicBool::new(false));
+            let speculative_cancel = Arc::new(AtomicBool::new(false));
+            let (sig_tx, _sig_rx) = channel();
+            let decoder = WindowDecoder::spawn(asr, Arc::clone(&cancel_flag)).unwrap();
+            decoder.submit(vec![0.1; 512], 0.0, None, false);
+            entered_rx
+                .recv_timeout(Duration::from_secs(1))
+                .expect("window decoder must enter transcribe_with_token_spans_cancellable");
+
+            let session = Session {
+                signal_tx: sig_tx,
+                cutoff: None,
+                endpoint_target: None,
+                cancel_flag,
+                speculative_cancel,
+                join: None,
+            };
+            let started = Instant::now();
+            session.cancel();
+            let summary = decoder.finish();
+            assert!(
+                started.elapsed() < Duration::from_millis(500),
+                "Session::cancel() must interrupt blocked WindowDecoder promptly, took {:?}",
+                started.elapsed()
+            );
+            assert!(
+                saw_cancel.load(Ordering::Acquire),
+                "Session::cancel() must publish cancel_flag=true to in-flight decode"
+            );
+            assert!(matches!(
+                summary.status,
+                DecoderStatus::Errored(_) | DecoderStatus::Cancelled
+            ));
+        }
+
+        // 2. Session::finalize() MUST interrupt blocked speculative ASR via speculative_cancel
+        //    WITHOUT setting cancel_flag, committing Outcome::Speech promptly (Finding Q).
+        {
+            let (entered_tx, entered_rx) = channel();
+            let saw_cancel = Arc::new(AtomicBool::new(false));
+            let asr = Arc::new(Asr::from_backend(Arc::new(BlockingCancellableAsr {
+                meta: make_meta(),
+                entered_tx: Mutex::new(Some(entered_tx)),
+                saw_cancel: Arc::clone(&saw_cancel),
+            })));
+            let cancel_flag = Arc::new(AtomicBool::new(false));
+            let speculative_cancel = Arc::new(AtomicBool::new(false));
+            let (sig_tx, sig_rx) = channel();
+            let (tap_tx, tap_rx) = channel();
+            for _ in 0..3 {
+                tap_tx.send(vec![0.1; 512]).unwrap();
+            }
+            let spec_for_thread = Arc::clone(&speculative_cancel);
+            let (out_tx, out_rx) = channel();
+            let join = std::thread::spawn(move || {
+                let confirming = ScriptedVad::from_flags([
+                    Ok((true, true)),
+                    Ok((true, false)),
+                    Ok((true, false)),
+                ]);
+                let candidate = ScriptedVad::from_flags([
+                    Ok((true, true)),
+                    Ok((false, false)),
+                    Ok((false, false)),
+                ]);
+                let out = run_vad_core(
+                    MemCapture {
+                        samples: vec![0.1; 3 * 512],
+                        frozen: Arc::new(AtomicBool::new(false)),
+                    },
+                    confirming,
+                    Some(candidate),
+                    asr,
+                    EndpointStrategy::Speculative,
+                    90,
+                    tap_rx,
+                    sig_rx,
+                    &EndpointTargetSlot::new(),
+                    &spec_for_thread,
+                    PhaseTimer::start(PhaseTimerMode::Bench, "q-fin".into()),
+                    || false,
+                    || None,
+                );
+                let _ = out_tx.send(out);
+            });
+            entered_rx
+                .recv_timeout(Duration::from_secs(1))
+                .expect("speculative ASR must start before finalize");
+            let session = Session {
+                signal_tx: sig_tx,
+                cutoff: None,
+                endpoint_target: None,
+                cancel_flag: Arc::clone(&cancel_flag),
+                speculative_cancel: Arc::clone(&speculative_cancel),
+                join: Some(join),
+            };
+            let started = Instant::now();
+            session.finalize();
+            let out = out_rx
+                .recv_timeout(Duration::from_millis(500))
+                .expect("Session::finalize() must interrupt blocked speculative ASR promptly");
+            assert!(started.elapsed() < Duration::from_millis(500));
+            assert!(saw_cancel.load(Ordering::Acquire));
+            assert!(
+                !cancel_flag.load(Ordering::Acquire),
+                "Session::finalize() must NOT set Hold's cancel_flag"
+            );
+            assert!(matches!(
+                out,
+                Outcome::Speech {
+                    early_transcript: None,
+                    ..
+                }
+            ));
+        }
+    }
+
+    #[test]
+    fn t_positive_frame_alone_invalidates_speculative_transcript_when_candidate_stays_false() {
+        // Kills Surviving Mutation 2 (disabling positive-frame invalidation in run_vad_core):
+        // Frame 1: confirming=(true,true), candidate=(true,true) -> speech confirmed.
+        // Frame 2: confirming=(true,false), candidate=(false,false) -> speculative ASR produces early_transcript.
+        // Frame 3: confirming=(true,true), candidate=(false,false) -> ONLY last_frame_positive is true!
+        //          candidate.detected() stays false (no SpeechResumed, no candidate_detected==true).
+        // Frame 4: confirming=(false,false), candidate=(false,false) -> commit!
+        // Positive-frame invalidation is the SOLE path clearing early_transcript here.
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let asr = RecordingAsr::build(Arc::clone(&calls), false);
+        let (tap_tx, tap_rx) = channel();
+        for _ in 0..4 {
+            tap_tx.send(vec![0.1; 512]).unwrap();
+        }
+        let (_sig_tx, sig_rx) = channel();
+        let confirming = ScriptedVad::from_flags([
+            Ok((true, true)),
+            Ok((true, false)),
+            Ok((true, true)),
+            Ok((false, false)),
+        ]);
+        let candidate = ScriptedVad::from_flags([
+            Ok((true, true)),
+            Ok((false, false)),
+            Ok((false, false)),
+            Ok((false, false)),
+        ]);
+        let out = run_vad_core(
+            MemCapture {
+                samples: vec![0.1; 4 * 512],
+                frozen: Arc::new(AtomicBool::new(false)),
+            },
+            confirming,
+            Some(candidate),
+            asr,
+            EndpointStrategy::Speculative,
+            90,
+            tap_rx,
+            sig_rx,
+            &EndpointTargetSlot::new(),
+            &AtomicBool::new(false),
+            PhaseTimer::start(PhaseTimerMode::Bench, "t-pos-only".into()),
+            || false,
+            || None,
+        );
+        assert_eq!(*calls.lock(), vec![2 * 512]);
+        match out {
+            Outcome::Speech {
+                early_transcript, ..
+            } => {
+                assert_eq!(
+                    early_transcript, None,
+                    "single positive confirming frame with candidate.detected()==false MUST invalidate early_transcript"
+                );
+            }
+            _ => panic!("expected Outcome::Speech"),
+        }
+    }
+
+    #[test]
+    fn f_generation_bound_slot_fails_closed_on_unstarted_without_pre_release_snapshot() {
+        let slot = EndpointTargetSlot::for_session(42);
+        let simulated_ordinary = FocusTarget {
+            pid: 100,
+            bundle_id: Some("com.apple.Notes".into()),
+            ax_element: None,
+            ax_owner_pid: Some(100),
+            selection: Some(crate::ax_paste::SelectionRange {
+                location: 5,
+                length: 0,
+            }),
+            protection: ProtectionStatus::VerifiedOrdinary,
+        };
+        let resolved = slot
+            .wait_or_else(|| Some(simulated_ordinary))
+            .expect("returns target");
+        assert_eq!(
+            resolved.protection,
+            ProtectionStatus::Unknown,
+            "generation-bound automatic endpoint without pre-release field+selection snapshot MUST fail closed as Unknown"
+        );
+        assert!(resolved.ax_element.is_none());
+        assert!(resolved.selection.is_none());
+
+        // Protected status is still preserved so protected captures are discarded!
+        let slot2 = EndpointTargetSlot::for_session(43);
+        let simulated_protected = FocusTarget {
+            pid: 100,
+            bundle_id: Some("com.apple.Notes".into()),
+            ax_element: None,
+            ax_owner_pid: None,
+            selection: None,
+            protection: ProtectionStatus::Protected,
+        };
+        let resolved2 = slot2
+            .wait_or_else(|| Some(simulated_protected))
+            .expect("returns protected target");
+        assert_eq!(resolved2.protection, ProtectionStatus::Protected);
     }
 }

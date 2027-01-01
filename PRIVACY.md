@@ -137,7 +137,7 @@ scoped, read-only Accessibility checks on the focused UI element:
   (`AXSecureTextField`), verifies multiline `AXTextArea` eligibility,
   and halts immediately if focus moves to another app or field.
 - Caret range (`AXSelectedTextRange`) to confirm the selection did not
-  move unexpectedly before or during multi-chunk posting.
+  move unexpectedly before or during posting.
 - At most the **1–2 characters immediately before the caret** via
   `AXStringForRange` (only when no text is selected, `length == 0`, and
   the field is verified non-secure) so Parakeet can decide whether to

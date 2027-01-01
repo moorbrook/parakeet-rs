@@ -364,3 +364,131 @@ fn ipc_cancel_flag_interrupts_stalled_decode_and_reaps_worker() {
     );
     assert_reaped(&mut backend.process.lock());
 }
+
+#[test]
+fn ipc_cancel_flag_interrupts_stalled_restart_readiness_vocabulary_and_mutex_wait() {
+    // 1. Stalled restart readiness wait (reproduces Astra Finding Q):
+    // First worker fails protocol -> decode triggers restart -> replacement
+    // stalls before sending `ready` for 30s -> cancel aborts within <500ms!
+    {
+        let directory = tempfile::tempdir().unwrap();
+        let marker = directory.path().join("restarted");
+        let script = format!(
+            r#"
+$|=1;
+sub frame {{ my $s = shift; print pack('V', length($s)), $s; }}
+if (!-e '{}') {{
+    open my $fh, '>', '{}' or die $!;
+    close $fh;
+    frame('{{"kind":"ready","ok":true,"load_seconds":0.01}}');
+    read(STDIN, my $h, 16);
+    frame('{{"kind":"result","ok":false,"error":"forced protocol failure"}}');
+    sleep 10;
+}} else {{
+    sleep 30;
+}}
+"#,
+            marker.display(),
+            marker.display()
+        );
+        let mut config = config_for(&directory, &script);
+        config.vocabulary.clear();
+        config.startup_timeout = Duration::from_secs(30);
+        config.request_timeout = Duration::from_secs(30);
+        let backend = CoreMlWorkerBackend::spawn(&config).unwrap();
+        assert!(backend.transcribe(&[0.25, -0.5], 16_000).is_err());
+        assert_eq!(backend.process.lock().phase(), WorkerPhase::Terminated);
+
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_bg = Arc::clone(&cancel);
+        let killer = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(60));
+            cancel_bg.store(true, Ordering::Release);
+        });
+        let started = Instant::now();
+        let err = backend
+            .decode_cancellable(&[0.25, -0.5], 16_000, false, Some(&cancel))
+            .unwrap_err();
+        killer.join().unwrap();
+        assert!(
+            started.elapsed() < Duration::from_millis(500),
+            "cancel must interrupt stalled restart readiness promptly, took {:?}",
+            started.elapsed()
+        );
+        assert!(
+            format!("{err:#}").contains("cancelled"),
+            "expected cancellation error on stalled restart, got: {err:#}"
+        );
+    }
+
+    // 2. Stalled vocabulary load during restart is also cancellable and does
+    // NOT misclassify cancellation as VocabularyLoadError.
+    {
+        let directory = tempfile::tempdir().unwrap();
+        let script = r#"
+$|=1;
+sub frame { my $s = shift; print pack('V', length($s)), $s; }
+frame('{"kind":"ready","ok":true,"load_seconds":0.01}');
+sleep 30;
+"#;
+        let mut config = config_for(&directory, script);
+        config.vocabulary = vec!["Parakeet".into()];
+        config.startup_timeout = Duration::from_secs(30);
+        config.request_timeout = Duration::from_secs(30);
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_bg = Arc::clone(&cancel);
+        let killer = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(60));
+            cancel_bg.store(true, Ordering::Release);
+        });
+        let started = Instant::now();
+        let Err(err) = CoreMlWorkerBackend::spawn_cancellable(&config, Some(&cancel)) else {
+            panic!("expected cancelled vocabulary load");
+        };
+        killer.join().unwrap();
+        assert!(
+            started.elapsed() < Duration::from_millis(500),
+            "cancel must interrupt stalled vocabulary load promptly, took {:?}",
+            started.elapsed()
+        );
+        assert!(
+            format!("{err:#}").contains("cancelled"),
+            "expected cancellation error on stalled vocabulary load, got: {err:#}"
+        );
+        assert!(
+            !err.chain()
+                .any(<dyn std::error::Error + 'static>::is::<VocabularyLoadError>),
+            "cancelled vocabulary load must not be misclassified as VocabularyLoadError"
+        );
+    }
+
+    // 3. Blocked mutex acquisition aborts promptly when `cancel` is set.
+    {
+        let directory = tempfile::tempdir().unwrap();
+        let mut config = config_for(&directory, SERVER);
+        config.startup_timeout = Duration::from_secs(5);
+        let backend = Arc::new(CoreMlWorkerBackend::spawn(&config).unwrap());
+        let _held = backend.process.lock();
+
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_bg = Arc::clone(&cancel);
+        let killer = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(40));
+            cancel_bg.store(true, Ordering::Release);
+        });
+        let started = Instant::now();
+        let err = backend
+            .decode_cancellable(&[0.25, -0.5], 16_000, false, Some(&cancel))
+            .unwrap_err();
+        killer.join().unwrap();
+        assert!(
+            started.elapsed() < Duration::from_millis(500),
+            "cancel must interrupt blocked mutex wait promptly, took {:?}",
+            started.elapsed()
+        );
+        assert!(
+            format!("{err:#}").contains("cancelled"),
+            "expected cancellation error while waiting for worker lock, got: {err:#}"
+        );
+    }
+}

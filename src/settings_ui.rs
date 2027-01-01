@@ -68,6 +68,11 @@ struct CapturedEdge {
 struct RecordingInterval {
     start_ts: f64,
     end_ts: f64,
+    /// `true` for idle/close disarms (`[start_ts, end_ts]`), `false` for the
+    /// preceding interval of a completed capture (`[start_ts, event_ts)`) so
+    /// unrelated keys at `event_ts` are never falsely suppressed while delayed
+    /// pre-capture keys inside `[start_ts, event_ts)` remain suppressed.
+    closed_end: bool,
 }
 
 /// Tolerance (seconds) between `NSEvent::timestamp()` and
@@ -118,17 +123,26 @@ impl RecorderSuppressor {
         if let Some(start_ts) = self.recording_started_ts.take() {
             let end_ts = now_ts.max(start_ts);
             self.prune_older_than(end_ts - CAPTURE_RETENTION_S);
-            self.recent_intervals.push(RecordingInterval { start_ts, end_ts });
-            if self.recent_intervals.len() > MAX_RECENT_INTERVALS {
-                let excess = self.recent_intervals.len() - MAX_RECENT_INTERVALS;
-                self.recent_intervals.drain(..excess);
-            }
+            self.push_interval(RecordingInterval {
+                start_ts,
+                end_ts,
+                closed_end: true,
+            });
         }
     }
 
     pub(crate) fn record_capture(&mut self, keycode: Option<u16>, eject: bool, event_ts: f64) {
-        self.recording_started_ts = None;
+        let started_ts = self.recording_started_ts.take();
         self.prune_older_than(event_ts - CAPTURE_RETENTION_S);
+        if let Some(start_ts) = started_ts {
+            if event_ts > start_ts {
+                self.push_interval(RecordingInterval {
+                    start_ts,
+                    end_ts: event_ts,
+                    closed_end: false,
+                });
+            }
+        }
         self.recent_captures.push(CapturedEdge {
             keycode,
             eject,
@@ -137,6 +151,14 @@ impl RecorderSuppressor {
         if self.recent_captures.len() > MAX_RECENT_CAPTURES {
             let excess = self.recent_captures.len() - MAX_RECENT_CAPTURES;
             self.recent_captures.drain(..excess);
+        }
+    }
+
+    fn push_interval(&mut self, interval: RecordingInterval) {
+        self.recent_intervals.push(interval);
+        if self.recent_intervals.len() > MAX_RECENT_INTERVALS {
+            let excess = self.recent_intervals.len() - MAX_RECENT_INTERVALS;
+            self.recent_intervals.drain(..excess);
         }
     }
 
@@ -152,8 +174,13 @@ impl RecorderSuppressor {
             }
         }
         self.recent_intervals.iter().any(|iv| {
-            event_ts + EVENT_TS_MATCH_TOLERANCE_S >= iv.start_ts
-                && event_ts <= iv.end_ts + EVENT_TS_MATCH_TOLERANCE_S
+            let after_start = event_ts + EVENT_TS_MATCH_TOLERANCE_S >= iv.start_ts;
+            let before_end = if iv.closed_end {
+                event_ts <= iv.end_ts + EVENT_TS_MATCH_TOLERANCE_S
+            } else {
+                event_ts < iv.end_ts
+            };
+            after_start && before_end
         })
     }
 
@@ -1293,5 +1320,18 @@ mod tests {
         sup.disarm_idle(200.300);
         assert!(sup.should_suppress_hid(KeyCode::SPACE, 200.200));
         assert!(!sup.should_suppress_hid(KeyCode::SPACE, 200.400));
+
+        // Finding N: a completed capture preserves its preceding armed interval
+        // `[start_ts, event_ts)` without suppressing unrelated keys at `event_ts`.
+        sup.arm(300.000);
+        sup.record_capture(Some(KeyCode::F5), false, 300.500);
+        // Delayed press of another key during `[300.000, 300.500)` IS suppressed.
+        assert!(sup.should_suppress_hid(KeyCode::SPACE, 300.250));
+        assert!(sup.should_suppress_eject(300.100));
+        // Mismatched key at exact capture timestamp 300.500 is NOT falsely suppressed.
+        assert!(!sup.should_suppress_hid(KeyCode::SPACE, 300.500));
+        // Captured F5 at 300.500 IS suppressed once and consumed.
+        assert!(sup.should_suppress_hid(KeyCode::F5, 300.500));
+        assert!(!sup.should_suppress_hid(KeyCode::F5, 300.500));
     }
 }

@@ -111,12 +111,29 @@ impl BuildInputs {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum WorkerPanicPolicy {
-    /// Pipeline worker owning an active dictation or model reload transition:
-    /// resetting the FSM to a resting state unblocks future hotkeys.
-    ResetDictationFsm,
-    /// Auxiliary background worker (e.g. encoder bucket prewarm): log the
-    /// panic without disturbing an active dictation session or FSM state.
+    /// Dictation pipeline worker owning `session_gen`: panicking resets the
+    /// FSM ONLY if `session_gen` still owns the pipeline so a stale session-1
+    /// panic can never retire session 2 (Finding R).
+    ResetSession(u64),
+    /// Recogniser reload worker: panicking aborts reload state and resets the
+    /// FSM ONLY if still in `ModelLoading`.
+    ResetModelReload,
+    /// Auxiliary background worker (e.g. encoder bucket prewarm, protection
+    /// monitor): log the panic without disturbing an active dictation session.
     BackgroundOnly,
+}
+
+/// External OpenCode rewrite is permitted ONLY when BOTH the capture-time
+/// focus target AND the live pre-delivery destination are positively verified
+/// as `ProtectionStatus::VerifiedOrdinary` (Finding G).
+fn should_run_external_rewrite(
+    capture_protection: ProtectionStatus,
+    pre_delivery_status: ProtectionStatus,
+    rewrite_enabled: bool,
+) -> bool {
+    rewrite_enabled
+        && capture_protection == ProtectionStatus::VerifiedOrdinary
+        && pre_delivery_status == ProtectionStatus::VerifiedOrdinary
 }
 
 impl App {
@@ -307,34 +324,52 @@ impl App {
 
     /// Retry writing the last unsent transcript to the clipboard using its
     /// versioned rescue ID so completing an older Retry Copy can never erase a
-    /// newer failed transcript.
+    /// newer failed transcript. Rechecks protection INSIDE `self.clipboard_io`
+    /// right before writing (Finding G).
     pub fn retry_copy_pending_transcript(&self) {
-        self.retry_copy_pending_transcript_with(crate::clipboard::put);
+        self.retry_copy_pending_transcript_with(
+            crate::ax_paste::is_protected_input_active,
+            crate::clipboard::put,
+        );
     }
 
-    fn retry_copy_pending_transcript_with<F>(&self, write_clipboard: F)
+    fn retry_copy_pending_transcript_with<P, F>(&self, is_protected: P, write_clipboard: F)
     where
+        P: FnOnce() -> bool,
         F: FnOnce(&str) -> anyhow::Result<()>,
     {
         let Some(snapshot) = self.rescue.lock().pending.clone() else {
             menubar::set_retry_copy_available(false);
             return;
         };
-        if crate::ax_paste::is_protected_input_active() {
-            menubar::set_notice("Secure input active — retry copy after leaving password field");
-            return;
+        enum RetryOutcome {
+            Protected,
+            Copied,
+            Failed(anyhow::Error),
         }
-        let copy_result = {
+        let outcome = {
             let _io_guard = self.clipboard_io.lock();
-            write_clipboard(&snapshot.text)
+            if is_protected() {
+                RetryOutcome::Protected
+            } else {
+                match write_clipboard(&snapshot.text) {
+                    Ok(()) => RetryOutcome::Copied,
+                    Err(e) => RetryOutcome::Failed(e),
+                }
+            }
         };
-        match copy_result {
-            Ok(()) => {
+        match outcome {
+            RetryOutcome::Protected => {
+                menubar::set_notice(
+                    "Secure input active — retry copy after leaving password field",
+                );
+            }
+            RetryOutcome::Copied => {
                 if self.clear_pending_rescue_if(Some(snapshot.id)) {
                     menubar::set_notice("Transcript copied to clipboard (⌘V)");
                 }
             }
-            Err(e) => {
+            RetryOutcome::Failed(e) => {
                 log::error!("retry clipboard copy failed: {e:#}");
                 menubar::set_notice("Clipboard still unavailable — try Retry Copy again");
             }
@@ -373,8 +408,13 @@ impl App {
         }
     }
 
-    fn handle_delivery_error(&self, err: DeliveryError) {
+    fn handle_delivery_error_for_capture(
+        &self,
+        capture_protection: ProtectionStatus,
+        err: DeliveryError,
+    ) {
         self.handle_delivery_error_with(
+            capture_protection,
             err,
             crate::ax_paste::current_protection_status,
             crate::clipboard::put,
@@ -383,6 +423,7 @@ impl App {
 
     fn handle_delivery_error_with<P, C>(
         &self,
+        capture_protection: ProtectionStatus,
         err: DeliveryError,
         check_protection: P,
         write_clipboard: C,
@@ -396,14 +437,15 @@ impl App {
             return;
         };
 
-        // Automatic clipboard copy is permitted ONLY for clipboard-eligible
-        // errors when current destination protection is positively re-verified
-        // as `ProtectionStatus::VerifiedOrdinary`. On `Protected` or `Unknown`
-        // status, keep the exact unposted suffix privately in volatile memory
-        // for explicit user Retry Copy / Discard once safe.
-        let can_auto_copy = err.unsent_for_clipboard().is_some()
-            && check_protection() == ProtectionStatus::VerifiedOrdinary;
-        if !can_auto_copy {
+        // Automatic clipboard copy is permitted ONLY when:
+        // 1. Capture itself was verified `VerifiedOrdinary`,
+        // 2. The delivery error is clipboard-eligible, AND
+        // 3. Live destination protection is positively re-verified as
+        //    `ProtectionStatus::VerifiedOrdinary` INSIDE `self.clipboard_io`
+        //    right before writing to the pasteboard (Finding G).
+        if capture_protection != ProtectionStatus::VerifiedOrdinary
+            || err.unsent_for_clipboard().is_none()
+        {
             self.set_pending_rescue(private_suffix.to_string());
             let notice = match err {
                 DeliveryError::SecureInput { .. } | DeliveryError::UnverifiedTarget { .. } => {
@@ -415,18 +457,41 @@ impl App {
             return;
         }
 
-        let copy_result = {
+        enum ClipboardCommitOutcome {
+            BlockedByProtection(ProtectionStatus),
+            Copied,
+            Failed(anyhow::Error),
+        }
+        let commit_outcome = {
             let _io_guard = self.clipboard_io.lock();
-            write_clipboard(private_suffix)
+            let live_status = check_protection();
+            if live_status != ProtectionStatus::VerifiedOrdinary {
+                ClipboardCommitOutcome::BlockedByProtection(live_status)
+            } else {
+                match write_clipboard(private_suffix) {
+                    Ok(()) => ClipboardCommitOutcome::Copied,
+                    Err(e) => ClipboardCommitOutcome::Failed(e),
+                }
+            }
         };
-        match copy_result {
-            Ok(()) => {
+
+        match commit_outcome {
+            ClipboardCommitOutcome::BlockedByProtection(status) => {
+                self.set_pending_rescue(private_suffix.to_string());
+                let notice = if status == ProtectionStatus::Protected {
+                    "Secure input active — use Retry Copy after leaving password field"
+                } else {
+                    "Destination unverified — use Retry Copy in menu"
+                };
+                menubar::set_notice(notice);
+            }
+            ClipboardCommitOutcome::Copied => {
                 // Leave any older retained private transcript untouched — an
                 // independent auto-clipboard rescue must not destroy an older
                 // uncopied transcript.
                 menubar::set_notice(err.user_notice());
             }
-            Err(e) => {
+            ClipboardCommitOutcome::Failed(e) => {
                 log::error!("clipboard rescue also failed: {e:#}");
                 self.set_pending_rescue(private_suffix.to_string());
                 menubar::set_notice("Paste & clipboard failed — use Retry Copy in menu");
@@ -495,13 +560,19 @@ impl App {
                             break;
                         }
                         ProtectionStatus::VerifiedOrdinary => {
-                            if let (Some(slot), Some((pid, elem))) =
-                                (endpoint_slot_for_monitor.as_ref(), observed)
-                            {
-                                slot.record_observed_element(pid, elem);
+                            if let Some(slot) = endpoint_slot_for_monitor.as_ref() {
+                                if let Some(obs) = observed {
+                                    slot.record_observed_field(session_gen, obs);
+                                } else {
+                                    slot.clear_observed_field(session_gen);
+                                }
                             }
                         }
-                        ProtectionStatus::Unknown => {}
+                        ProtectionStatus::Unknown => {
+                            if let Some(slot) = endpoint_slot_for_monitor.as_ref() {
+                                slot.clear_observed_field(session_gen);
+                            }
+                        }
                     }
                     std::thread::sleep(Duration::from_millis(50));
                 }
@@ -509,7 +580,7 @@ impl App {
         );
         self.spawn_supervised(
             "session-starter",
-            WorkerPanicPolicy::ResetDictationFsm,
+            WorkerPanicPolicy::ResetSession(session_gen),
             move |app| {
                 app.start_session_blocking(
                     session_gen,
@@ -538,19 +609,28 @@ impl App {
             }
             return;
         };
-        if crate::ax_paste::is_protected_input_active() {
-            let _ = self.fsm.cancel_for_secure_input_for(Some(session_gen));
-            let next = self.resting_state();
-            if let Some(seq) = self.fsm.abort_starter_for(session_gen, next) {
-                self.announce_state_seq(next, seq, Some(session_gen));
-            }
-            menubar::set_notice("Secure input active — dictation withheld");
-            return;
-        }
         let Some((cutoff, endpoint_target)) = self.fsm.active_session_handles(session_gen) else {
             log::warn!("dropping stale session start: FSM left Listening({session_gen})");
             return;
         };
+        let (initial_status, initial_field) = crate::ax_paste::probe_protection_and_element(0.02);
+        match initial_status {
+            ProtectionStatus::Protected => {
+                let _ = self.fsm.cancel_for_secure_input_for(Some(session_gen));
+                let next = self.resting_state();
+                if let Some(seq) = self.fsm.abort_starter_for(session_gen, next) {
+                    self.announce_state_seq(next, seq, Some(session_gen));
+                }
+                menubar::set_notice("Secure input active — dictation withheld");
+                return;
+            }
+            ProtectionStatus::VerifiedOrdinary => {
+                if let Some(obs) = initial_field {
+                    endpoint_target.record_observed_field(session_gen, obs);
+                }
+            }
+            ProtectionStatus::Unknown => {}
+        }
         let (session, outcome_rx) = match streamer::start_with_handles(
             &vad_path,
             mode,
@@ -591,7 +671,7 @@ impl App {
 
         self.spawn_supervised(
             "session-watcher",
-            WorkerPanicPolicy::ResetDictationFsm,
+            WorkerPanicPolicy::ResetSession(session_gen),
             move |app| {
                 let OutcomeRx(rx) = outcome_rx;
                 let outcome = rx.recv().ok();
@@ -685,8 +765,24 @@ impl App {
     ) {
         self.spawn_supervised(
             "transcribe",
-            WorkerPanicPolicy::ResetDictationFsm,
+            WorkerPanicPolicy::ResetSession(session_gen),
             move |app| {
+                if app.fsm.current_pipeline_gen() != Some(session_gen) {
+                    log::warn!(
+                        "transcribe: session {session_gen} lost ownership before ASR; aborting"
+                    );
+                    return;
+                }
+                let capture_protection = focus_target
+                    .as_ref()
+                    .map_or(ProtectionStatus::Unknown, |t| t.protection);
+                if capture_protection == ProtectionStatus::Protected {
+                    log::warn!("transcribe: protected capture target; discarding");
+                    menubar::set_notice("Secure input active — dictation withheld");
+                    app.on_session_finished(session_gen);
+                    return;
+                }
+
                 // Capture itself was already verified non-protected at endpoint.
                 // Recognize locally so ordinary dictation is never silently
                 // lost if the user switches into a password field during ASR;
@@ -715,6 +811,13 @@ impl App {
                     }
                 };
 
+                if app.fsm.current_pipeline_gen() != Some(session_gen) {
+                    log::warn!(
+                        "transcribe: session {session_gen} lost ownership after ASR; aborting"
+                    );
+                    return;
+                }
+
                 if raw.trim().is_empty() {
                     log::info!("transcribe: recognizer returned empty text");
                     menubar::set_notice("No text recognized");
@@ -732,30 +835,49 @@ impl App {
                     log::warn!(
                         "transcribe: protected input active before rewrite/delivery; retaining privately"
                     );
-                    app.handle_delivery_error(DeliveryError::SecureInput { unsent: raw });
+                    app.handle_delivery_error_for_capture(
+                        capture_protection,
+                        DeliveryError::SecureInput { unsent: raw },
+                    );
                     app.on_session_finished(session_gen);
                     return;
                 }
 
                 let settings = app.settings.load();
                 let (text, rewrite_fell_back) = if settings.rewrite_enabled {
-                    // Only send to external rewrite when destination is
-                    // verified non-protected (fail closed on Unknown too).
-                    if pre_delivery_status != ProtectionStatus::VerifiedOrdinary {
+                    // Only send to external rewrite when BOTH capture target
+                    // AND live destination are verified `VerifiedOrdinary` (Finding G).
+                    if !should_run_external_rewrite(
+                        capture_protection,
+                        pre_delivery_status,
+                        settings.rewrite_enabled,
+                    ) {
                         log::warn!(
-                            "transcribe: destination protection unverified before rewrite; skipping rewrite"
+                            "transcribe: capture={capture_protection:?} live={pre_delivery_status:?}; skipping external rewrite"
                         );
                         (raw, false)
                     } else {
-                        if let Some(seq) = app.fsm.enter_rewriting_for(session_gen) {
-                            app.announce_state_seq(DictationState::Rewriting, seq, None);
-                        }
+                        // Ownership check MUST gate rewrite and delivery (Finding R).
+                        let Some(seq) = app.fsm.enter_rewriting_for(session_gen) else {
+                            log::warn!(
+                                "transcribe: session {session_gen} lost ownership before rewrite; aborting"
+                            );
+                            return;
+                        };
+                        app.announce_state_seq(DictationState::Rewriting, seq, None);
                         let vocab = app.recognizer.loaded_terms();
                         rewrite_transcript(&raw, &settings, &vocab)
                     }
                 } else {
                     (raw, false)
                 };
+
+                if app.fsm.current_pipeline_gen() != Some(session_gen) {
+                    log::warn!(
+                        "transcribe: session {session_gen} lost ownership before delivery; aborting"
+                    );
+                    return;
+                }
                 let result = paste::deliver_to_target(&text, focus_target.as_ref());
                 timer.mark_paste_done();
                 timer.emit();
@@ -772,7 +894,7 @@ impl App {
                         }
                     }
                     Err(err) => {
-                        app.handle_delivery_error(err);
+                        app.handle_delivery_error_for_capture(capture_protection, err);
                     }
                 }
                 app.on_session_finished(session_gen);
@@ -797,16 +919,30 @@ impl App {
     /// quit.
     ///
     /// Called from `catch_unwind` handlers around each worker body.
-    fn recover_from_panic(self: &Arc<Self>, source: &str, msg: &str) {
-        log::warn!("recovering app state after {source} panic: {msg}");
-        if source == "asr-reload" {
-            self.recognizer.abort_reload_panic();
-        }
+    /// Generation-fenced worker-thread panic recovery: resets the FSM ONLY if
+    /// `session_gen` still owns the pipeline, preventing a stale session-1
+    /// panic from retiring session 2 (Finding R).
+    fn recover_from_session_panic(self: &Arc<Self>, session_gen: u64, source: &str, msg: &str) {
+        log::warn!("recovering app state after {source} panic (gen {session_gen}): {msg}");
         let next_state = self.resting_state();
-        let active_gen = self.fsm.current_pipeline_gen();
-        let seq = self.fsm.recover_with_seq(next_state);
-        self.announce_state_seq(next_state, seq, active_gen);
-        menubar::set_notice(&format!("{source} crashed — try again"));
+        if let Some(seq) = self.fsm.recover_for_with_seq(session_gen, next_state) {
+            self.announce_state_seq(next_state, seq, Some(session_gen));
+            menubar::set_notice(&format!("{source} crashed — try again"));
+        } else {
+            log::info!(
+                "ignoring stale {source} panic for superseded session {session_gen}"
+            );
+        }
+    }
+
+    fn recover_from_reload_panic(self: &Arc<Self>, source: &str, msg: &str) {
+        log::warn!("recovering recogniser reload after {source} panic: {msg}");
+        self.recognizer.abort_reload_panic();
+        let next_state = self.resting_state();
+        if let Some(seq) = self.fsm.recover_model_loading_with_seq(next_state) {
+            self.announce_state_seq(next_state, seq, None);
+            menubar::set_notice(&format!("{source} crashed — try again"));
+        }
     }
 
     pub fn set_state(self: &Arc<Self>, new_state: DictationState) {
@@ -829,7 +965,7 @@ impl App {
         ui_seq: u64,
         finished_gen: Option<u64>,
     ) {
-        self.refresh_menu();
+        self.refresh_menu_seq(ui_seq, state);
         hud::show_state_seq(ui_seq, state);
         if state == DictationState::Idle {
             if let Some(session_gen) = finished_gen {
@@ -845,9 +981,8 @@ impl App {
 
     /// Spawn a named worker thread whose body runs inside a
     /// `catch_unwind` boundary. Depending on `policy`, panicking either
-    /// resets the dictation FSM via `recover_from_panic(name, …)` so the
-    /// hotkey pipeline unblocks, or logs without disturbing an active
-    /// dictation session.
+    /// resets the owning generation / reload state so the hotkey pipeline
+    /// unblocks without disturbing newer sessions, or logs only.
     fn spawn_supervised<F>(
         self: &Arc<Self>,
         name: &'static str,
@@ -868,8 +1003,11 @@ impl App {
                 if let Err(payload) = result {
                     let msg = panic_message(&*payload);
                     match policy {
-                        WorkerPanicPolicy::ResetDictationFsm => {
-                            app_for_panic.recover_from_panic(name, &msg);
+                        WorkerPanicPolicy::ResetSession(session_gen) => {
+                            app_for_panic.recover_from_session_panic(session_gen, name, &msg);
+                        }
+                        WorkerPanicPolicy::ResetModelReload => {
+                            app_for_panic.recover_from_reload_panic(name, &msg);
                         }
                         WorkerPanicPolicy::BackgroundOnly => {
                             log::error!(
@@ -882,8 +1020,7 @@ impl App {
             .unwrap_or_else(|e| panic!("spawn {name} thread: {e}"))
     }
 
-    pub fn refresh_menu(&self) {
-        let current = self.fsm.state();
+    fn refresh_menu_seq(&self, ui_seq: u64, state: DictationState) {
         let asr_ready = self.recognizer.is_ready();
         let s = self.settings.load();
         let shortcut = glyphs_for_shortcut(&s.hotkey);
@@ -892,7 +1029,19 @@ impl App {
         // Lock forces Hold-mode semantics (tap-to-start, tap-to-finish)
         // because the OS doesn't surface true press/release events for it.
         let effective_mode = effective_trigger_mode(&s);
-        menubar::refresh(current, asr_ready, &shortcut, effective_mode, is_capslock);
+        menubar::refresh_seq(
+            ui_seq,
+            state,
+            asr_ready,
+            &shortcut,
+            effective_mode,
+            is_capslock,
+        );
+    }
+
+    pub fn refresh_menu(&self) {
+        let (current, ui_seq) = self.fsm.state_with_seq();
+        self.refresh_menu_seq(ui_seq, current);
     }
 
     /// Install (or retry installing) the global hotkey detector on the main
@@ -1063,7 +1212,7 @@ impl App {
         self.announce_state_seq(DictationState::ModelLoading, loading_seq, None);
         self.spawn_supervised(
             "asr-reload",
-            WorkerPanicPolicy::ResetDictationFsm,
+            WorkerPanicPolicy::ResetModelReload,
             move |app| {
                 match load_asr_blocking(&app.settings, &app.tuning, inputs, true) {
                     Ok(loaded) => {
@@ -1183,7 +1332,6 @@ impl App {
         let settings = self.settings.clone();
         let tuning = self.tuning.clone();
         let inputs = self.current_build_inputs();
-        let inputs_for_fallback = inputs.clone();
         let boot_gen = self.recognizer.save_generation();
         let result = tokio::task::spawn_blocking(move || {
             load_asr_blocking(&settings, &tuning, inputs, false)
@@ -1192,13 +1340,12 @@ impl App {
 
         match result {
             Ok(Ok(loaded)) => {
-                let failed_fallback = if loaded.inputs.vocab != inputs_for_fallback.vocab {
-                    // Vocabulary was unreadable or oversized at boot; suppress
-                    // auto-spin on that exact revision until edited or saved.
-                    Some((inputs_for_fallback, boot_gen))
-                } else {
-                    None
-                };
+                // Record cooldown ONLY when boot actually fell back to unbiased
+                // decoding for a specific failed revision — never infer failure
+                // from fingerprint drift during concurrent A -> B -> A edits (Finding V).
+                let failed_fallback = loaded
+                    .failed_fallback
+                    .map(|failed_inputs| (failed_inputs, boot_gen));
                 // Drop any prior recognizer outside the lock.
                 let previous = self.recognizer.finish_boot_ok(
                     LoadedRecognizer {
@@ -1243,6 +1390,10 @@ struct LoadedAsr {
     inputs: BuildInputs,
     buckets: Option<Vec<u32>>,
     terms: Vec<String>,
+    /// Populated ONLY when boot fell back to unbiased decoding on an actually
+    /// unreadable, invalid/oversized, or worker-rejected vocabulary revision
+    /// (Finding V).
+    failed_fallback: Option<BuildInputs>,
 }
 
 fn load_asr_blocking(
@@ -1257,8 +1408,9 @@ fn load_asr_blocking(
     // vocabulary fails before spawning a worker so the previous working
     // recogniser keeps its working custom terms.
     // At startup (`is_reload == false`), fall back to unbiased decoding and
-    // clear `inputs.vocab` so the rejected revision is marked failed and a
-    // subsequent edit/Save recovers cleanly.
+    // record the exact failed revision in `failed_fallback` so the rejected
+    // revision is marked failed without falsely blaming a concurrent edit.
+    let mut failed_fallback: Option<BuildInputs> = None;
     let mut terms = match crate::vocabulary::read_terms_with_fingerprint(&settings.vocabulary_path())
     {
         Ok((fp, terms)) => {
@@ -1271,6 +1423,11 @@ fn load_asr_blocking(
         Err(error) => {
             log::error!("vocabulary unreadable at boot, decoding without biasing: {error:#}");
             menubar::set_maintenance_notice("Vocabulary unreadable — biasing off");
+            failed_fallback = Some(BuildInputs {
+                vocab: VocabFingerprint::Unreadable,
+                score: inputs.score,
+                encoder_buckets: inputs.encoder_buckets.clone(),
+            });
             inputs.vocab = VocabFingerprint::Absent;
             Vec::new()
         }
@@ -1283,6 +1440,7 @@ fn load_asr_blocking(
         }
         log::error!("vocabulary invalid at boot, decoding without biasing: {error:#}");
         menubar::set_maintenance_notice("Vocabulary invalid or over limit — biasing off");
+        failed_fallback = Some(inputs.clone());
         inputs.vocab = VocabFingerprint::Absent;
         terms.clear();
     }
@@ -1306,6 +1464,7 @@ fn load_asr_blocking(
                 "worker rejected vocabulary at boot, retrying once without biasing: {error:#}"
             );
             menubar::set_maintenance_notice("Vocabulary rejected by worker — biasing off");
+            failed_fallback = Some(inputs.clone());
             inputs.vocab = VocabFingerprint::Absent;
             terms.clear();
             load_optimized_asr(
@@ -1324,6 +1483,7 @@ fn load_asr_blocking(
         inputs,
         buckets: Some(buckets),
         terms,
+        failed_fallback,
     })
 }
 
@@ -2115,10 +2275,11 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let app = Arc::new(App::new(SettingsStore::with_data_root(dir.path()).unwrap()));
         app.fsm.set_state(DictationState::Idle);
-        assert!(matches!(
-            app.fsm.on_press_tap(),
-            crate::dictation_fsm::TapPressOutcome::ClaimedListening
-        ));
+        let PressOutcome::ClaimedListening { session_gen, .. } =
+            app.fsm.on_press_for_mode(ActiveSessionMode::Tap)
+        else {
+            panic!("expected ClaimedListening");
+        };
         assert!(matches!(
             app.fsm.on_press_tap(),
             crate::dictation_fsm::TapPressOutcome::QueuedCancel
@@ -2126,7 +2287,7 @@ mod tests {
 
         app.spawn_supervised(
             "session-starter",
-            WorkerPanicPolicy::ResetDictationFsm,
+            WorkerPanicPolicy::ResetSession(session_gen),
             |_| {
                 panic!("synthetic session-starter panic");
             },
@@ -2139,6 +2300,51 @@ mod tests {
             DictationState::ModelLoading,
             "pipeline worker panic must recover the dictation FSM back to resting state"
         );
+    }
+
+    #[test]
+    fn stale_session_watcher_panic_cannot_retire_newer_session_gen() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = Arc::new(App::new(SettingsStore::with_data_root(dir.path()).unwrap()));
+        app.fsm.set_state(DictationState::Idle);
+        let PressOutcome::ClaimedListening {
+            session_gen: gen1, ..
+        } = app.fsm.on_press_for_mode(ActiveSessionMode::Tap)
+        else {
+            panic!("expected gen 1");
+        };
+        let _ = app
+            .fsm
+            .finish_session_checked_for(gen1, DictationState::Idle, DictationState::Idle);
+
+        // Session 2 is now live and listening!
+        let PressOutcome::ClaimedListening {
+            session_gen: gen2, ..
+        } = app.fsm.on_press_for_mode(ActiveSessionMode::Hold)
+        else {
+            panic!("expected gen 2");
+        };
+        assert_ne!(gen1, gen2);
+
+        // A stale watcher from session 1 panicking MUST NOT disturb session 2 (Finding R).
+        app.spawn_supervised(
+            "session-watcher",
+            WorkerPanicPolicy::ResetSession(gen1),
+            |_| {
+                panic!("stale gen 1 watcher panic");
+            },
+        )
+        .join()
+        .expect("caught stale panic");
+
+        assert_eq!(app.fsm.state(), DictationState::Listening);
+        assert_eq!(app.fsm.active_session_gen(), Some(gen2));
+
+        // Failed rewrite ownership check: gen1 trying to enter Rewriting while gen2 owns
+        // Listening (or after shutdown) MUST return None and never transition FSM (Finding R).
+        assert_eq!(app.fsm.enter_rewriting_for(gen1), None);
+        assert_eq!(app.fsm.state(), DictationState::Listening);
+        assert_eq!(app.fsm.active_session_gen(), Some(gen2));
     }
 
     #[test]
@@ -2231,11 +2437,14 @@ mod tests {
         // Simulate Retry Copy of "old" pausing mid-clipboard-write while a newer
         // failure "new" supersedes the pending rescue slot.
         let app_clone = Arc::clone(&app);
-        app.retry_copy_pending_transcript_with(move |copied| {
-            assert_eq!(copied, "old");
-            app_clone.set_pending_rescue("new".into());
-            Ok(())
-        });
+        app.retry_copy_pending_transcript_with(
+            || false,
+            move |copied| {
+                assert_eq!(copied, "old");
+                app_clone.set_pending_rescue("new".into());
+                Ok(())
+            },
+        );
 
         assert_eq!(
             app.rescue.lock().pending.as_ref().map(|p| p.text.as_str()),
@@ -2250,6 +2459,7 @@ mod tests {
         let mut copied = Vec::<String>::new();
 
         app.handle_delivery_error_with(
+            ProtectionStatus::VerifiedOrdinary,
             DeliveryError::UnverifiedTarget {
                 unsent: "private".into(),
             },
@@ -2265,8 +2475,27 @@ mod tests {
             Some("private")
         );
 
+        // Unknown capture protection refuses auto-copy EVEN IF live recheck is VerifiedOrdinary (Finding G).
+        app.handle_delivery_error_with(
+            ProtectionStatus::Unknown,
+            DeliveryError::FocusChanged {
+                unsent: "unknown-capture".into(),
+            },
+            || ProtectionStatus::VerifiedOrdinary,
+            |s| {
+                copied.push(s.to_string());
+                Ok(())
+            },
+        );
+        assert!(copied.is_empty());
+        assert_eq!(
+            app.rescue.lock().pending.as_ref().map(|p| p.text.as_str()),
+            Some("unknown-capture")
+        );
+
         // Even FocusChanged refuses auto-copy if live recheck returns Unknown.
         app.handle_delivery_error_with(
+            ProtectionStatus::VerifiedOrdinary,
             DeliveryError::FocusChanged {
                 unsent: "suffix".into(),
             },
@@ -2284,6 +2513,7 @@ mod tests {
 
         // SecureInput retains exact unposted suffix privately, never auto-copies.
         app.handle_delivery_error_with(
+            ProtectionStatus::VerifiedOrdinary,
             DeliveryError::SecureInput {
                 unsent: "残りの文".into(),
             },
@@ -2297,6 +2527,117 @@ mod tests {
         assert_eq!(
             app.rescue.lock().pending.as_ref().map(|p| p.text.as_str()),
             Some("残りの文")
+        );
+
+        // Finding G: Unknown capture status MUST block external rewrite even when live status is VerifiedOrdinary.
+        assert!(!should_run_external_rewrite(
+            ProtectionStatus::Unknown,
+            ProtectionStatus::VerifiedOrdinary,
+            true
+        ));
+        assert!(!should_run_external_rewrite(
+            ProtectionStatus::Protected,
+            ProtectionStatus::VerifiedOrdinary,
+            true
+        ));
+        assert!(!should_run_external_rewrite(
+            ProtectionStatus::VerifiedOrdinary,
+            ProtectionStatus::Unknown,
+            true
+        ));
+        assert!(should_run_external_rewrite(
+            ProtectionStatus::VerifiedOrdinary,
+            ProtectionStatus::VerifiedOrdinary,
+            true
+        ));
+    }
+
+    #[test]
+    fn protection_change_while_waiting_on_clipboard_lock_blocks_pasteboard_write() {
+        // Reproduces Astra Finding G controlled replay:
+        // Thread 1 holds `clipboard_io` while Thread 2 enters `handle_delivery_error_with`.
+        // Before Thread 1 releases `clipboard_io`, protection flips to `Protected`.
+        // Because `check_protection` runs INSIDE `clipboard_io.lock()`, Thread 2 MUST NOT
+        // write to the clipboard and MUST retain the transcript privately instead.
+        let dir = tempfile::tempdir().unwrap();
+        let app = Arc::new(App::new(SettingsStore::with_data_root(dir.path()).unwrap()));
+        let protection_flipped = Arc::new(AtomicBool::new(false));
+        let wrote_clipboard = Arc::new(AtomicBool::new(false));
+
+        let io_guard = app.clipboard_io.lock();
+        let app_t2 = Arc::clone(&app);
+        let flipped_t2 = Arc::clone(&protection_flipped);
+        let wrote_t2 = Arc::clone(&wrote_clipboard);
+        let t2 = std::thread::spawn(move || {
+            app_t2.handle_delivery_error_with(
+                ProtectionStatus::VerifiedOrdinary,
+                DeliveryError::FocusChanged {
+                    unsent: "secret after switch".into(),
+                },
+                || {
+                    if flipped_t2.load(Ordering::Acquire) {
+                        ProtectionStatus::Protected
+                    } else {
+                        ProtectionStatus::VerifiedOrdinary
+                    }
+                },
+                |_| {
+                    wrote_t2.store(true, Ordering::Release);
+                    Ok(())
+                },
+            );
+        });
+        std::thread::sleep(Duration::from_millis(30));
+        protection_flipped.store(true, Ordering::Release);
+        drop(io_guard);
+        t2.join().unwrap();
+
+        assert!(
+            !wrote_clipboard.load(Ordering::Acquire),
+            "clipboard write MUST be aborted when protection changed while waiting on clipboard_io lock"
+        );
+        assert_eq!(
+            app.rescue.lock().pending.as_ref().map(|p| p.text.as_str()),
+            Some("secret after switch")
+        );
+    }
+
+    #[test]
+    fn a_to_b_to_a_boot_race_does_not_mark_revision_a_cooldown_blocked() {
+        // Reproduces Astra Finding V:
+        // Boot starts when disk has A -> disk edits to B before load reads -> load succeeds
+        // on B (failed_fallback = None!) -> disk edits back to A -> check_reload(&A) MUST
+        // return Needed, NOT CooldownBlocked!
+        let rec: RecognizerFsm<u64, BuildInputs> = RecognizerFsm::new();
+        let rev_a = BuildInputs {
+            vocab: VocabFingerprint::Content([0xAA; 32]),
+            score: 2.0,
+            encoder_buckets: vec![],
+        };
+        let rev_b = BuildInputs {
+            vocab: VocabFingerprint::Content([0xBB; 32]),
+            score: 2.0,
+            encoder_buckets: vec![],
+        };
+        let boot_gen = rec.save_generation();
+        // Successful load of B has failed_fallback = None (no fallback occurred!).
+        let failed_fallback: Option<(BuildInputs, u64)> = None;
+        let _ = rec.finish_boot_ok(
+            LoadedRecognizer {
+                asr: 1,
+                inputs: rev_b.clone(),
+                buckets: Some(vec![]),
+                terms: vec!["B".into()],
+            },
+            failed_fallback,
+        );
+        assert_eq!(rec.failed_attempt(), None);
+        assert_eq!(
+            rec.check_reload(&rev_a),
+            ReloadCheck::Needed {
+                loaded_inputs: rev_b,
+                current_gen: boot_gen,
+            }
         );
     }
 
@@ -2410,6 +2751,7 @@ mod tests {
         let app = App::new(SettingsStore::with_data_root(dir.path()).unwrap());
         app.set_pending_rescue("older private A".into());
         app.handle_delivery_error_with(
+            ProtectionStatus::VerifiedOrdinary,
             DeliveryError::FocusChanged {
                 unsent: "newer ordinary B".into(),
             },

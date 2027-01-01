@@ -27,11 +27,12 @@ VARIABLES
   failedRev,
   failedGen,
   dictationPhase,
-  reloadDeferred
+  reloadDeferred,
+  reloadTicket
 
 vars == <<
   phase, loadedRev, diskRev, saveGen, attemptRev, attemptGen,
-  failedRev, failedGen, dictationPhase, reloadDeferred
+  failedRev, failedGen, dictationPhase, reloadDeferred, reloadTicket
 >>
 
 Init ==
@@ -45,15 +46,18 @@ Init ==
   /\ failedGen = 0
   /\ dictationPhase = "ModelLoading"
   /\ reloadDeferred = FALSE
+  /\ reloadTicket = "none"
 
+\* Step 1 of boot completion: publishes LoadedRecognizer under RecognizerFsm's
+\* lock while DictationFsm is still ModelLoading (reloadTicket = "finishing").
 BootOk ==
   /\ phase = "Booting"
   /\ phase' = "Ready"
   /\ loadedRev' = diskRev
   /\ failedRev' = 0
   /\ failedGen' = 0
-  /\ dictationPhase' = "Idle"
-  /\ UNCHANGED <<diskRev, saveGen, attemptRev, attemptGen, reloadDeferred>>
+  /\ reloadTicket' = "finishing"
+  /\ UNCHANGED <<diskRev, saveGen, attemptRev, attemptGen, dictationPhase, reloadDeferred>>
 
 \* Boot falls back to unbiased greedy decoding (loadedRev = 0) when the initial
 \* vocabulary is unreadable/invalid/rejected, recording the failed disk revision
@@ -64,24 +68,25 @@ BootOkUnbiasedFallback ==
   /\ loadedRev' = 0
   /\ failedRev' = diskRev
   /\ failedGen' = saveGen
-  /\ dictationPhase' = "Idle"
-  /\ UNCHANGED <<diskRev, saveGen, attemptRev, attemptGen, reloadDeferred>>
+  /\ reloadTicket' = "finishing"
+  /\ UNCHANGED <<diskRev, saveGen, attemptRev, attemptGen, dictationPhase, reloadDeferred>>
 
 BootFailed ==
   /\ phase = "Booting"
   /\ phase' = "BootFailed"
   /\ UNCHANGED <<
        loadedRev, diskRev, saveGen, attemptRev, attemptGen,
-       failedRev, failedGen, dictationPhase, reloadDeferred
+       failedRev, failedGen, dictationPhase, reloadDeferred, reloadTicket
      >>
 
 DictationStartBusy ==
   /\ phase = "Ready"
   /\ dictationPhase = "Idle"
+  /\ reloadTicket = "none"
   /\ dictationPhase' = "Busy"
   /\ UNCHANGED <<
        phase, loadedRev, diskRev, saveGen, attemptRev, attemptGen,
-       failedRev, failedGen, reloadDeferred
+       failedRev, failedGen, reloadDeferred, reloadTicket
      >>
 
 DictationFinishBusy ==
@@ -89,7 +94,7 @@ DictationFinishBusy ==
   /\ dictationPhase' = "Idle"
   /\ UNCHANGED <<
        phase, loadedRev, diskRev, saveGen, attemptRev, attemptGen,
-       failedRev, failedGen, reloadDeferred
+       failedRev, failedGen, reloadDeferred, reloadTicket
      >>
 
 EditDiskRev ==
@@ -97,7 +102,7 @@ EditDiskRev ==
   /\ diskRev' = diskRev + 1
   /\ UNCHANGED <<
        phase, loadedRev, saveGen, attemptRev, attemptGen,
-       failedRev, failedGen, dictationPhase, reloadDeferred
+       failedRev, failedGen, dictationPhase, reloadDeferred, reloadTicket
      >>
 
 NoteSettingsSaved ==
@@ -107,32 +112,44 @@ NoteSettingsSaved ==
   /\ failedGen' = 0
   /\ UNCHANGED <<
        phase, loadedRev, diskRev, attemptRev, attemptGen,
-       dictationPhase, reloadDeferred
+       dictationPhase, reloadDeferred, reloadTicket
      >>
 
-\* Reload check when Ready & Needed: claims Idle -> ModelLoading if Idle,
-\* or defers when dictation is Busy.
-BeginReload ==
+\* Step 1 of reload_asr (two-lock schedule): claims DictationFsm Idle -> ModelLoading
+\* BEFORE acquiring RecognizerFsm's lock, producing the legitimate intermediate
+\* (phase = "Ready", dictationPhase = "ModelLoading", reloadTicket = "starting") state.
+ClaimReloadStart ==
   /\ phase = "Ready"
   /\ dictationPhase = "Idle"
+  /\ reloadTicket = "none"
   /\ loadedRev /= diskRev
   /\ ~(failedRev = diskRev /\ failedGen = saveGen)
+  /\ dictationPhase' = "ModelLoading"
+  /\ reloadTicket' = "starting"
+  /\ reloadDeferred' = FALSE
+  /\ UNCHANGED <<phase, loadedRev, diskRev, saveGen, attemptRev, attemptGen, failedRev, failedGen>>
+
+\* Step 2 of reload_asr: enters RecognizerFsm Reloading after claiming DictationFsm.
+EnterReloading ==
+  /\ phase = "Ready"
+  /\ dictationPhase = "ModelLoading"
+  /\ reloadTicket = "starting"
   /\ phase' = "Reloading"
   /\ attemptRev' = diskRev
   /\ attemptGen' = saveGen
-  /\ dictationPhase' = "ModelLoading"
-  /\ reloadDeferred' = FALSE
-  /\ UNCHANGED <<loadedRev, diskRev, saveGen, failedRev, failedGen>>
+  /\ reloadTicket' = "none"
+  /\ UNCHANGED <<loadedRev, diskRev, saveGen, failedRev, failedGen, dictationPhase, reloadDeferred>>
 
 DeferReloadWhileDictationBusy ==
   /\ phase = "Ready"
   /\ dictationPhase = "Busy"
+  /\ reloadTicket = "none"
   /\ loadedRev /= diskRev
   /\ ~(failedRev = diskRev /\ failedGen = saveGen)
   /\ reloadDeferred' = TRUE
   /\ UNCHANGED <<
        phase, loadedRev, diskRev, saveGen, attemptRev, attemptGen,
-       failedRev, failedGen, dictationPhase
+       failedRev, failedGen, dictationPhase, reloadTicket
      >>
 
 \* Calling check_reload while Reloading:
@@ -147,9 +164,11 @@ CheckWhileReloading ==
             IF dictationPhase /= "Idle" THEN TRUE ELSE reloadDeferred
   /\ UNCHANGED <<
        phase, loadedRev, diskRev, saveGen, attemptRev, attemptGen,
-       failedRev, failedGen, dictationPhase
+       failedRev, failedGen, dictationPhase, reloadTicket
      >>
 
+\* Step 1 of reload completion: updates RecognizerFsm Reloading -> Ready BEFORE
+\* DictationFsm returns ModelLoading -> Idle (reloadTicket = "finishing").
 FinishReloadOk ==
   /\ phase = "Reloading"
   /\ phase' = "Ready"
@@ -158,8 +177,8 @@ FinishReloadOk ==
   /\ attemptGen' = 0
   /\ failedRev' = 0
   /\ failedGen' = 0
-  /\ dictationPhase' = "Idle"
-  /\ UNCHANGED <<diskRev, saveGen, reloadDeferred>>
+  /\ reloadTicket' = "finishing"
+  /\ UNCHANGED <<diskRev, saveGen, dictationPhase, reloadDeferred>>
 
 FinishReloadErr ==
   /\ phase = "Reloading"
@@ -168,29 +187,43 @@ FinishReloadErr ==
   /\ failedGen' = IF loadedRev /= attemptRev THEN attemptGen ELSE failedGen
   /\ attemptRev' = 0
   /\ attemptGen' = 0
-  /\ dictationPhase' = "Idle"
-  /\ UNCHANGED <<loadedRev, diskRev, saveGen, reloadDeferred>>
+  /\ reloadTicket' = "finishing"
+  /\ UNCHANGED <<loadedRev, diskRev, saveGen, dictationPhase, reloadDeferred>>
 
 AbortReloadPanic ==
   /\ phase = "Reloading"
   /\ phase' = "Ready"
   /\ attemptRev' = 0
   /\ attemptGen' = 0
+  /\ reloadTicket' = "finishing"
+  /\ UNCHANGED <<loadedRev, diskRev, saveGen, failedRev, failedGen, dictationPhase, reloadDeferred>>
+
+\* Step 2 of boot/reload completion: returns DictationFsm ModelLoading -> Idle
+\* after RecognizerFsm is Ready.
+CompleteReloadToIdle ==
+  /\ phase = "Ready"
+  /\ dictationPhase = "ModelLoading"
+  /\ reloadTicket = "finishing"
   /\ dictationPhase' = "Idle"
-  /\ UNCHANGED <<loadedRev, diskRev, saveGen, failedRev, failedGen, reloadDeferred>>
+  /\ reloadTicket' = "none"
+  /\ UNCHANGED <<
+       phase, loadedRev, diskRev, saveGen, attemptRev, attemptGen,
+       failedRev, failedGen, reloadDeferred
+     >>
 
 ClearDeferredAtIdle ==
   /\ phase = "Ready"
   /\ dictationPhase = "Idle"
+  /\ reloadTicket = "none"
   /\ reloadDeferred
   /\ reloadDeferred' = FALSE
   /\ UNCHANGED <<
        phase, loadedRev, diskRev, saveGen, attemptRev, attemptGen,
-       failedRev, failedGen, dictationPhase
+       failedRev, failedGen, dictationPhase, reloadTicket
      >>
 
 Done ==
-  /\ (phase = "BootFailed" \/ (phase = "Ready" /\ dictationPhase = "Idle" /\ ~reloadDeferred))
+  /\ (phase = "BootFailed" \/ (phase = "Ready" /\ dictationPhase = "Idle" /\ reloadTicket = "none" /\ ~reloadDeferred))
   /\ UNCHANGED vars
 
 Next ==
@@ -201,12 +234,14 @@ Next ==
   \/ DictationFinishBusy
   \/ EditDiskRev
   \/ NoteSettingsSaved
-  \/ BeginReload
+  \/ ClaimReloadStart
+  \/ EnterReloading
   \/ DeferReloadWhileDictationBusy
   \/ CheckWhileReloading
   \/ FinishReloadOk
   \/ FinishReloadErr
   \/ AbortReloadPanic
+  \/ CompleteReloadToIdle
   \/ ClearDeferredAtIdle
   \/ Done
 
@@ -223,6 +258,7 @@ TypeOK ==
   /\ failedGen \in 0..MaxGen
   /\ dictationPhase \in {"ModelLoading", "Idle", "Busy"}
   /\ reloadDeferred \in BOOLEAN
+  /\ reloadTicket \in {"none", "starting", "finishing"}
 
 LoadedMatchesPhase ==
   (loadedRev /= 99) <=> (phase \in {"Ready", "Reloading"})
@@ -234,7 +270,8 @@ CooldownNeverMatchesLoaded ==
   failedRev /= 0 => failedRev /= loadedRev
 
 LoadingNeverOrphaned ==
-  (dictationPhase = "ModelLoading") => (phase \in {"Booting", "BootFailed", "Reloading"})
+  (dictationPhase = "ModelLoading") =>
+    (phase \in {"Booting", "BootFailed", "Reloading"} \/ reloadTicket /= "none")
 
 NoSpuriousDoubleReload ==
   (phase = "Reloading" /\ attemptRev = diskRev /\ attemptGen = saveGen) => ~reloadDeferred

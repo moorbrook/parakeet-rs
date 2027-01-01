@@ -69,6 +69,17 @@ CallbackFinish ==
   /\ cbInFlight' = FALSE
   /\ UNCHANGED <<frozen, resamplerHasAudio, postReleaseMutatedResampler, streamStopped, flushed>>
 
+\* Accepted pre-release callback whose resampler push produced zero output
+\* samples (e.g. a 3-sample 48 kHz initial chunk) completes finish_callback(0)
+\* while keeping clean filter state so StopCapture still flushes its tail.
+CallbackFinishEmpty ==
+  /\ cbInFlight
+  /\ cbInFlight' = FALSE
+  /\ UNCHANGED <<
+       frozen, accepted, cutoff, bufferLen, tapLen,
+       resamplerHasAudio, postReleaseMutatedResampler, streamStopped, flushed
+     >>
+
 \* Hold release / Cancel calls wait-free `freeze_now()` at ANY interleaving
 \* (including while a pre-release callback is in-flight inside resampler.push).
 FreezeNow ==
@@ -104,6 +115,7 @@ Done ==
 Next ==
   \/ CallbackEnter
   \/ CallbackFinish
+  \/ CallbackFinishEmpty
   \/ FreezeNow
   \/ StopCapture
   \/ Done

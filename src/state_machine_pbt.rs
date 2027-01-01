@@ -15,7 +15,10 @@ use hegel::{Database, Hegel, Settings, TestCase};
 use serde_json::json;
 
 use crate::asr::{Asr, AsrBackend, AsrBackendMetadata, Decoded};
-use crate::audio::{drain_stopped_sinks, forward_samples, CaptureCutoffHandle, CaptureSinks, Recording};
+use crate::audio::{
+    drain_stopped_sinks, forward_samples, forward_samples_with_mid_hook, CaptureCutoffHandle,
+    CaptureSinks, Recording,
+};
 use crate::coreml_worker::{WorkerPhase, WorkerProcess};
 use crate::dictation_fsm::{
     ActiveSessionMode, DictationFsm, DictationState, HoldPressOutcome, HoldReleaseOutcome,
@@ -1998,10 +2001,12 @@ fn dictation_randomized_traces_conform_to_tla_spec() {
                     let k = if watcher_running[1] { 1 } else { 2 };
                     let _ = live_receivers[k].take();
                     watcher_running[k] = false;
-                    if fsm.state() == DictationState::Listening
-                        && fsm.current_pipeline_gen() == Some(k as u64)
+                    // Call production generation-fenced recovery directly (no test-side guard!).
+                    if fsm
+                        .recover_for_with_seq(k as u64, DictationState::Idle)
+                        .is_some()
+                        && active_slot == k
                     {
-                        let _ = fsm.recover_with_seq(DictationState::Idle);
                         active_slot = 0;
                     }
                     trace.push(json!({
@@ -2174,6 +2179,74 @@ fn permission_randomized_traces_conform_to_tla_spec() {
             "docs/tla/PermissionLifecycle.tla",
             "docs/tla/PermissionLifecycle.cfg",
             "deterministic Finding W consumed-refresh trace",
+            &trace,
+        );
+    }
+
+    // Deterministic trace for Finding W residual: activation while STILL NotGranted
+    // presents the ungranted dashboard WITHOUT marking refreshCompleted, so a
+    // subsequent granted recheck STILL refreshes the dashboard.
+    {
+        let mut machine = PermissionMachine::new();
+        let mut platform = FakePlatformPermissions::new();
+        let mut pending = Vec::new();
+        let mut trace = vec![json!({ "state": snapshot(false, &machine, &platform, &pending, false) })];
+
+        let st = platform.current_state();
+        run_permission_event(&mut machine, &mut platform, PermissionEvent::Install { state: st, preview_scope: None });
+        trace.push(json!({ "action": "Install", "state": snapshot(true, &machine, &platform, &pending, false) }));
+
+        let s = platform.current_state();
+        run_permission_event(&mut machine, &mut platform, PermissionEvent::DashboardDismissed { state: s });
+        for ef in run_permission_event(&mut machine, &mut platform, PermissionEvent::DashboardActionClicked {
+            permission: Permission::InputMonitoring,
+            status: s.input_monitoring,
+            scope: DashboardScope::All,
+        }) {
+            if let PermissionEffect::ScheduleInputRecheck { generation, .. } = ef {
+                pending.push(generation);
+            }
+        }
+        trace.push(json!({ "action": "ClickGrantPromptAppears", "state": snapshot(true, &machine, &platform, &pending, false) }));
+
+        platform.consent_prompt_showing = None;
+        platform.suppressed_input_prompt_by_identity.insert(1, true);
+        trace.push(json!({ "action": "PromptRespondDeny", "state": snapshot(true, &machine, &platform, &pending, false) }));
+
+        // App reactivates while still NotGranted -> shows ungranted dashboard, refreshCompleted stays false!
+        platform.app_active = true;
+        let s = platform.current_state();
+        run_permission_event(&mut machine, &mut platform, PermissionEvent::AppDidBecomeActive { state: s });
+        assert!(machine.dialog_visible() && !machine.input_request_refresh_completed());
+        trace.push(json!({ "action": "AppReactivate", "state": snapshot(true, &machine, &platform, &pending, false) }));
+
+        let s = platform.current_state();
+        run_permission_event(&mut machine, &mut platform, PermissionEvent::DashboardDismissed { state: s });
+        trace.push(json!({ "action": "DismissDashboard", "state": snapshot(true, &machine, &platform, &pending, false) }));
+
+        platform.app_active = false;
+        trace.push(json!({ "action": "AppDeactivate", "state": snapshot(true, &machine, &platform, &pending, false) }));
+
+        platform.set_permission_status(Permission::InputMonitoring, PermissionStatus::Granted);
+        platform.suppressed_input_prompt_by_identity.insert(1, false);
+        trace.push(json!({ "action": "UserGrantInSettings", "state": snapshot(true, &machine, &platform, &pending, false) }));
+
+        let gen = pending.remove(0);
+        let effects = run_permission_event(&mut machine, &mut platform, PermissionEvent::InputMonitoringRecheckFired {
+            permission: Permission::InputMonitoring,
+            scope: DashboardScope::All,
+            generation: gen,
+            granted: true,
+            app_active: false,
+        });
+        assert_eq!(effects, vec![PermissionEffect::ScheduleDashboard(DashboardScope::All)]);
+        assert!(machine.dialog_visible() && machine.input_request_refresh_completed());
+        trace.push(json!({ "action": "RecheckFireCurrent", "state": snapshot(true, &machine, &platform, &pending, false) }));
+
+        assert_conforms(
+            "docs/tla/PermissionLifecycle.tla",
+            "docs/tla/PermissionLifecycle.cfg",
+            "deterministic Finding W ungranted activation then late granted recheck trace",
             &trace,
         );
     }
@@ -2612,15 +2685,17 @@ fn planted_out_of_spec_traces_fail_everystate_conform() {
         ],
     );
 
-    // 5. Recognizer Ready with orphaned dictationPhase=ModelLoading (Finding D) must fail RecognizerLifecycle.
+    // 5. Recognizer Ready with orphaned dictationPhase=ModelLoading (Finding D, reloadTicket=none)
+    // must fail RecognizerLifecycle even though legitimate split two-lock reloadTicket transitions pass.
     assert_rejected_conform(
         "docs/tla/RecognizerLifecycle.tla",
         "docs/tla/RecognizerLifecycle.cfg",
         "orphaned ModelLoading when Ready (Finding D)",
         &[
-            json!({"state": {"phase": "Booting", "loadedRev": 99, "dictationPhase": "ModelLoading"}}),
-            json!({"action": "BootOk", "state": {"phase": "Ready", "loadedRev": 1, "dictationPhase": "Idle"}}),
-            json!({"state": {"phase": "Ready", "loadedRev": 1, "dictationPhase": "ModelLoading"}}),
+            json!({"state": {"phase": "Booting", "loadedRev": 99, "dictationPhase": "ModelLoading", "reloadTicket": "none"}}),
+            json!({"action": "BootOk", "state": {"phase": "Ready", "loadedRev": 1, "dictationPhase": "ModelLoading", "reloadTicket": "finishing"}}),
+            json!({"action": "CompleteReloadToIdle", "state": {"phase": "Ready", "loadedRev": 1, "dictationPhase": "Idle", "reloadTicket": "none"}}),
+            json!({"state": {"phase": "Ready", "loadedRev": 1, "dictationPhase": "ModelLoading", "reloadTicket": "none"}}),
         ],
     );
 
@@ -2708,7 +2783,7 @@ fn hotkey_settings_randomized_traces_conform_to_tla_spec() {
     let snapshot = |latch: &HotkeyLatchFsm,
                     suppressor: &RecorderSuppressor,
                     recording_start_tick: u64,
-                    captured_ticks: &BTreeSet<u64>,
+                    captured_edges: &BTreeSet<(&'static str, u64)>,
                     interval_ticks: &BTreeSet<u64>,
                     live_window_id: u64,
                     closing_ids: &[u64],
@@ -2720,7 +2795,10 @@ fn hotkey_settings_randomized_traces_conform_to_tla_spec() {
                 mode_str(m)
             }
         };
-        let cap_vec: Vec<u64> = captured_ticks.iter().copied().collect();
+        let cap_vec: Vec<serde_json::Value> = captured_edges
+            .iter()
+            .map(|&(k, ts)| json!([k, ts]))
+            .collect();
         let int_vec: Vec<u64> = interval_ticks.iter().copied().collect();
         json!({
             "binding": binding_str(latch.binding()),
@@ -2730,7 +2808,7 @@ fn hotkey_settings_randomized_traces_conform_to_tla_spec() {
             "tapHealth": health_str(latch.tap_health()),
             "recorderArmed": suppressor.is_recording(),
             "recordingStartTs": recording_start_tick,
-            "capturedTicks": cap_vec,
+            "capturedEdges": cap_vec,
             "intervalTicks": int_vec,
             "liveWindowId": live_window_id,
             "closingWindowIds": closing_ids,
@@ -2740,14 +2818,15 @@ fn hotkey_settings_randomized_traces_conform_to_tla_spec() {
         })
     };
 
-    // Deterministic trace 1: fresh HID press at tick 3 succeeds while tick 2
-    // remains in capturedTicks; CapsLock session survives mid-session rebind;
-    // stale clear_held_for_session(1) preserves session 2's held latch.
+    // Deterministic trace 1: nonzero preceding capture interval `[1, 3)` suppresses
+    // mismatched key at tick 2, key-identity mismatch at tick 3 is NOT suppressed,
+    // TapDisabledUserInput -> ReinstallTap restores detection, and stale cleanup
+    // preserves session 2's held latch.
     {
         let mut latch = HotkeyLatchFsm::new(chord_binding);
         let mut suppressor = RecorderSuppressor::new();
-        let mut captured_ticks = BTreeSet::new();
-        let interval_ticks = BTreeSet::new();
+        let mut captured_edges: BTreeSet<(&'static str, u64)> = BTreeSet::new();
+        let mut interval_ticks: BTreeSet<u64> = BTreeSet::new();
         let mut recording_start_tick = 0_u64;
         let mut live_window_id = 0_u64;
         let closing_ids: Vec<u64> = Vec::new();
@@ -2755,50 +2834,64 @@ fn hotkey_settings_randomized_traces_conform_to_tla_spec() {
         let mut popup_state = ModePopupState::Editable(TriggerMode::Tap);
 
         let mut trace = vec![json!({
-            "state": snapshot(&latch, &suppressor, recording_start_tick, &captured_ticks, &interval_ticks, live_window_id, &closing_ids, next_window_id, popup_state)
+            "state": snapshot(&latch, &suppressor, recording_start_tick, &captured_edges, &interval_ticks, live_window_id, &closing_ids, next_window_id, popup_state)
         })];
 
-        // Open Settings, change mode to Hold, begin recording at tick 1, capture chord at tick 2.
         live_window_id = next_window_id;
         next_window_id += 1;
-        trace.push(json!({ "action": "OpenSettings", "state": snapshot(&latch, &suppressor, recording_start_tick, &captured_ticks, &interval_ticks, live_window_id, &closing_ids, next_window_id, popup_state) }));
+        trace.push(json!({ "action": "OpenSettings", "state": snapshot(&latch, &suppressor, recording_start_tick, &captured_edges, &interval_ticks, live_window_id, &closing_ids, next_window_id, popup_state) }));
 
         popup_state = ModePopupState::Editable(TriggerMode::Hold);
         latch.rebind_with_mode(chord_binding, TriggerMode::Hold);
-        trace.push(json!({ "action": "SelectMode", "params": ["Hold"], "state": snapshot(&latch, &suppressor, recording_start_tick, &captured_ticks, &interval_ticks, live_window_id, &closing_ids, next_window_id, popup_state) }));
+        trace.push(json!({ "action": "SelectMode", "params": ["Hold"], "state": snapshot(&latch, &suppressor, recording_start_tick, &captured_edges, &interval_ticks, live_window_id, &closing_ids, next_window_id, popup_state) }));
 
+        // Begin recording at tick 1 and capture CapsLock at tick 3 -> preserves `[1, 3)` = {1, 2}
+        // in intervalTicks and records ("CapsLock", 3) in capturedEdges.
         suppressor.arm(tick_to_ts(1));
         recording_start_tick = 1;
-        trace.push(json!({ "action": "BeginRecordingAt", "params": [1], "state": snapshot(&latch, &suppressor, recording_start_tick, &captured_ticks, &interval_ticks, live_window_id, &closing_ids, next_window_id, popup_state) }));
+        trace.push(json!({ "action": "BeginRecordingAt", "params": [1], "state": snapshot(&latch, &suppressor, recording_start_tick, &captured_edges, &interval_ticks, live_window_id, &closing_ids, next_window_id, popup_state) }));
 
-        suppressor.record_capture(Some(chord_key), false, tick_to_ts(2));
+        suppressor.record_capture(Some(capslock_key), false, tick_to_ts(3));
         recording_start_tick = 0;
-        captured_ticks.insert(2);
-        popup_state = popup_state.on_hotkey_selected(false, TriggerMode::Hold);
-        trace.push(json!({ "action": "CaptureShortcutNonCapsAt", "params": [2], "state": snapshot(&latch, &suppressor, recording_start_tick, &captured_ticks, &interval_ticks, live_window_id, &closing_ids, next_window_id, popup_state) }));
+        captured_edges.insert(("CapsLock", 3));
+        interval_ticks.insert(1);
+        interval_ticks.insert(2);
+        popup_state = popup_state.on_hotkey_selected(true, TriggerMode::Hold);
+        trace.push(json!({ "action": "CaptureShortcutAt", "params": ["CapsLock", 3], "state": snapshot(&latch, &suppressor, recording_start_tick, &captured_edges, &interval_ticks, live_window_id, &closing_ids, next_window_id, popup_state) }));
 
-        // Fresh HID press at tick 3 MUST NOT be suppressed even though tick 2 is still pending!
-        let sup3 = suppressor.should_suppress_hid(chord_key, tick_to_ts(3));
-        assert!(!sup3, "fresh press at tick 3 must not be suppressed by capture at tick 2");
-        let LatchAction::FirePress(PressTrigger { latch_id: Some(lid1), .. }) =
-            latch.on_hid_key_down(chord_key, chord_flags, false, sup3)
-        else {
-            panic!("expected FirePress at tick 3");
-        };
-        trace.push(json!({ "action": "HidKeyDownAt", "params": [3], "state": snapshot(&latch, &suppressor, recording_start_tick, &captured_ticks, &interval_ticks, live_window_id, &closing_ids, next_window_id, popup_state) }));
-
-        // Bind to session 1, release key, re-press at tick 3, bind to session 2, then stale clear_held_for_session(1)!
-        latch.bind_latch_to_session(lid1, 1);
-        trace.push(json!({ "action": "BindLatchToSession", "state": snapshot(&latch, &suppressor, recording_start_tick, &captured_ticks, &interval_ticks, live_window_id, &closing_ids, next_window_id, popup_state) }));
-        assert_eq!(latch.on_hid_key_up(chord_key), LatchAction::FireRelease { session_gen: Some(1) });
-        trace.push(json!({ "action": "HidKeyUp", "state": snapshot(&latch, &suppressor, recording_start_tick, &captured_ticks, &interval_ticks, live_window_id, &closing_ids, next_window_id, popup_state) }));
-
-        // Delayed duplicate of captured tick 2 IS suppressed and consumed!
+        // Delayed Chord key at tick 2 (inside preceding interval `[1, 3)`) IS suppressed!
         let sup2 = suppressor.should_suppress_hid(chord_key, tick_to_ts(2));
-        assert!(sup2, "delayed callback at captured tick 2 must be suppressed");
+        assert!(sup2, "delayed key during preceding capture interval [1, 3) must be suppressed");
         assert_eq!(latch.on_hid_key_down(chord_key, chord_flags, false, sup2), LatchAction::None);
-        captured_ticks.remove(&2);
-        trace.push(json!({ "action": "HidKeyDownAt", "params": [2], "state": snapshot(&latch, &suppressor, recording_start_tick, &captured_ticks, &interval_ticks, live_window_id, &closing_ids, next_window_id, popup_state) }));
+        trace.push(json!({ "action": "HidKeyDownAt", "params": [2], "state": snapshot(&latch, &suppressor, recording_start_tick, &captured_edges, &interval_ticks, live_window_id, &closing_ids, next_window_id, popup_state) }));
+
+        // Mismatched Chord key at tick 3 is NOT suppressed by ("CapsLock", 3)!
+        let sup3_chord = suppressor.should_suppress_hid(chord_key, tick_to_ts(3));
+        assert!(!sup3_chord, "captured CapsLock at tick 3 must NOT suppress mismatched Chord key at tick 3");
+        let LatchAction::FirePress(PressTrigger { latch_id: Some(lid1), .. }) =
+            latch.on_hid_key_down(chord_key, chord_flags, false, sup3_chord)
+        else {
+            panic!("expected FirePress for mismatched Chord at tick 3");
+        };
+        trace.push(json!({ "action": "HidKeyDownAt", "params": [3], "state": snapshot(&latch, &suppressor, recording_start_tick, &captured_edges, &interval_ticks, live_window_id, &closing_ids, next_window_id, popup_state) }));
+
+        latch.bind_latch_to_session(lid1, 1);
+        trace.push(json!({ "action": "BindLatchToSession", "state": snapshot(&latch, &suppressor, recording_start_tick, &captured_edges, &interval_ticks, live_window_id, &closing_ids, next_window_id, popup_state) }));
+        assert_eq!(latch.on_hid_key_up(chord_key), LatchAction::FireRelease { session_gen: Some(1) });
+        trace.push(json!({ "action": "HidKeyUp", "state": snapshot(&latch, &suppressor, recording_start_tick, &captured_edges, &interval_ticks, live_window_id, &closing_ids, next_window_id, popup_state) }));
+
+        // TapDisabledUserInput -> ReinstallTap restores Active health (Finding N)!
+        let _ = latch.on_tap_disabled_user_input();
+        trace.push(json!({ "action": "TapDisabledUserInput", "state": snapshot(&latch, &suppressor, recording_start_tick, &captured_edges, &interval_ticks, live_window_id, &closing_ids, next_window_id, popup_state) }));
+        latch.mark_tap_active();
+        trace.push(json!({ "action": "ReinstallTap", "state": snapshot(&latch, &suppressor, recording_start_tick, &captured_edges, &interval_ticks, live_window_id, &closing_ids, next_window_id, popup_state) }));
+
+        // Delayed duplicate of captured ("CapsLock", 3) IS suppressed and consumed!
+        let sup3_caps = suppressor.should_suppress_hid(capslock_key, tick_to_ts(3));
+        assert!(sup3_caps, "captured CapsLock at tick 3 must be suppressed");
+        assert_eq!(latch.on_hid_capslock(sup3_caps), LatchAction::None);
+        captured_edges.remove(&("CapsLock", 3));
+        trace.push(json!({ "action": "HidCapsLockDownAt", "params": [3], "state": snapshot(&latch, &suppressor, recording_start_tick, &captured_edges, &interval_ticks, live_window_id, &closing_ids, next_window_id, popup_state) }));
 
         // Fresh press -> bind to session 2 -> stale clear_held_for_session(1) MUST preserve session 2!
         let sup3b = suppressor.should_suppress_hid(chord_key, tick_to_ts(3));
@@ -2806,19 +2899,19 @@ fn hotkey_settings_randomized_traces_conform_to_tla_spec() {
         let LatchAction::FirePress(PressTrigger { latch_id: Some(lid2), .. }) =
             latch.on_hid_key_down(chord_key, chord_flags, false, sup3b)
         else {
-            panic!("expected second FirePress");
+            panic!("expected second FirePress after ReinstallTap");
         };
-        trace.push(json!({ "action": "HidKeyDownAt", "params": [3], "state": snapshot(&latch, &suppressor, recording_start_tick, &captured_ticks, &interval_ticks, live_window_id, &closing_ids, next_window_id, popup_state) }));
+        trace.push(json!({ "action": "HidKeyDownAt", "params": [3], "state": snapshot(&latch, &suppressor, recording_start_tick, &captured_edges, &interval_ticks, live_window_id, &closing_ids, next_window_id, popup_state) }));
         latch.bind_latch_to_session(lid2, 2);
-        trace.push(json!({ "action": "BindLatchToSession", "state": snapshot(&latch, &suppressor, recording_start_tick, &captured_ticks, &interval_ticks, live_window_id, &closing_ids, next_window_id, popup_state) }));
+        trace.push(json!({ "action": "BindLatchToSession", "state": snapshot(&latch, &suppressor, recording_start_tick, &captured_edges, &interval_ticks, live_window_id, &closing_ids, next_window_id, popup_state) }));
         assert!(!latch.clear_held_for_session(1));
         assert_eq!(latch.bound_session_gen(), Some(2));
-        trace.push(json!({ "action": "ClearHeldForSession", "params": [1], "state": snapshot(&latch, &suppressor, recording_start_tick, &captured_ticks, &interval_ticks, live_window_id, &closing_ids, next_window_id, popup_state) }));
+        trace.push(json!({ "action": "ClearHeldForSession", "params": [1], "state": snapshot(&latch, &suppressor, recording_start_tick, &captured_edges, &interval_ticks, live_window_id, &closing_ids, next_window_id, popup_state) }));
 
         assert_conforms(
             "docs/tla/HotkeySettingsLifecycle.tla",
             "docs/tla/HotkeySettingsLifecycle.cfg",
-            "deterministic timestamp suppressor + generation latch trace",
+            "deterministic key-aware suppressor + nonzero interval + ReinstallTap trace",
             &trace,
         );
     }
@@ -2827,16 +2920,16 @@ fn hotkey_settings_randomized_traces_conform_to_tla_spec() {
     {
         let mut latch = HotkeyLatchFsm::new(chord_binding);
         let mut suppressor = RecorderSuppressor::new();
-        let captured_ticks = BTreeSet::new();
-        let interval_ticks = BTreeSet::new();
+        let captured_edges: BTreeSet<(&'static str, u64)> = BTreeSet::new();
+        let interval_ticks: BTreeSet<u64> = BTreeSet::new();
         let closing_ids: Vec<u64> = Vec::new();
         let popup_state = ModePopupState::Editable(TriggerMode::Tap);
 
         let mut trace = vec![json!({
-            "state": snapshot(&latch, &suppressor, 0, &captured_ticks, &interval_ticks, 0, &closing_ids, 1, popup_state)
+            "state": snapshot(&latch, &suppressor, 0, &captured_edges, &interval_ticks, 0, &closing_ids, 1, popup_state)
         })];
         latch.rebind_with_mode(Binding::CapsLockToggle, TriggerMode::Hold);
-        trace.push(json!({ "action": "RebindTo", "params": ["CapsLock"], "state": snapshot(&latch, &suppressor, 0, &captured_ticks, &interval_ticks, 0, &closing_ids, 1, popup_state) }));
+        trace.push(json!({ "action": "RebindTo", "params": ["CapsLock"], "state": snapshot(&latch, &suppressor, 0, &captured_edges, &interval_ticks, 0, &closing_ids, 1, popup_state) }));
         let sup1 = suppressor.should_suppress_hid(capslock_key, tick_to_ts(1));
         assert!(!sup1);
         assert!(matches!(
@@ -2844,16 +2937,16 @@ fn hotkey_settings_randomized_traces_conform_to_tla_spec() {
             LatchAction::FirePress(PressTrigger { mode: ActiveSessionMode::CapsLock, capslock_completion_gen: None, .. })
         ));
         latch.bind_capslock_session(1);
-        trace.push(json!({ "action": "HidCapsLockDownAt", "params": [1], "state": snapshot(&latch, &suppressor, 0, &captured_ticks, &interval_ticks, 0, &closing_ids, 1, popup_state) }));
+        trace.push(json!({ "action": "HidCapsLockDownAt", "params": [1], "state": snapshot(&latch, &suppressor, 0, &captured_edges, &interval_ticks, 0, &closing_ids, 1, popup_state) }));
         latch.rebind_with_mode(chord_binding, TriggerMode::Tap);
-        trace.push(json!({ "action": "RebindTo", "params": ["Chord"], "state": snapshot(&latch, &suppressor, 0, &captured_ticks, &interval_ticks, 0, &closing_ids, 1, popup_state) }));
+        trace.push(json!({ "action": "RebindTo", "params": ["Chord"], "state": snapshot(&latch, &suppressor, 0, &captured_edges, &interval_ticks, 0, &closing_ids, 1, popup_state) }));
         let sup2 = suppressor.should_suppress_hid(capslock_key, tick_to_ts(2));
         assert!(matches!(
             latch.on_hid_capslock(sup2),
             LatchAction::FirePress(PressTrigger { capslock_completion_gen: Some(1), .. })
         ));
         assert!(latch.clear_held_for_session(1));
-        trace.push(json!({ "action": "HidCapsLockDownAt", "params": [2], "state": snapshot(&latch, &suppressor, 0, &captured_ticks, &interval_ticks, 0, &closing_ids, 1, popup_state) }));
+        trace.push(json!({ "action": "HidCapsLockDownAt", "params": [2], "state": snapshot(&latch, &suppressor, 0, &captured_edges, &interval_ticks, 0, &closing_ids, 1, popup_state) }));
 
         assert_conforms(
             "docs/tla/HotkeySettingsLifecycle.tla",
@@ -2868,9 +2961,8 @@ fn hotkey_settings_randomized_traces_conform_to_tla_spec() {
         let mut latch = HotkeyLatchFsm::new(chord_binding);
         let mut suppressor = RecorderSuppressor::new();
         let mut recording_start_tick: u64 = 0;
-        let mut captured_ticks: BTreeSet<u64> = BTreeSet::new();
+        let mut captured_edges: BTreeSet<(&'static str, u64)> = BTreeSet::new();
         let mut interval_ticks: BTreeSet<u64> = BTreeSet::new();
-        let mut captured_kinds: HashMap<u64, (Option<u16>, bool)> = HashMap::new();
         let mut live_window_id: u64 = 0;
         let mut closing_ids: Vec<u64> = Vec::new();
         let mut next_window_id: u64 = 1;
@@ -2883,7 +2975,7 @@ fn hotkey_settings_randomized_traces_conform_to_tla_spec() {
                 &latch,
                 &suppressor,
                 recording_start_tick,
-                &captured_ticks,
+                &captured_edges,
                 &interval_ticks,
                 live_window_id,
                 &closing_ids,
@@ -2930,6 +3022,8 @@ fn hotkey_settings_randomized_traces_conform_to_tla_spec() {
             if latch.tap_health() == TapHealth::Active {
                 choices.push("TapDisabledTimeout");
                 choices.push("TapDisabledUserInput");
+            } else {
+                choices.push("ReinstallTap");
             }
             if live_window_id == 0 && next_window_id <= 2 {
                 choices.push("OpenSettings");
@@ -2941,12 +3035,13 @@ fn hotkey_settings_randomized_traces_conform_to_tla_spec() {
                 choices.push("BeginRecordingAt");
             }
             if live_window_id != 0 && suppressor.is_recording() {
-                choices.push("CaptureShortcutCapsLockAt");
-                choices.push("CaptureShortcutNonCapsAt");
-                choices.push("DisarmRecorderIdle");
+                if captured_edges.len() < 2 {
+                    choices.push("CaptureShortcutAt");
+                }
+                choices.push("DisarmRecorderIdleAt");
             }
             if live_window_id != 0 {
-                choices.push("CloseSettings");
+                choices.push("CloseSettingsAt");
             }
             if !closing_ids.is_empty() {
                 choices.push("RunDeferredDrop");
@@ -2974,31 +3069,19 @@ fn hotkey_settings_randomized_traces_conform_to_tla_spec() {
                     latch.rebind_with_mode(next_b, eff_mode);
                     params = Some(json!([binding_str(next_b)]));
                 }
+                "ReinstallTap" => {
+                    latch.mark_tap_active();
+                }
                 "HidKeyDownAt" => {
+                    // Unrestricted tick choice — directly exercises mismatched capture keys!
                     let tick = (rng.range(3) + 1) as u64;
-                    // If tick was captured for a different key kind (e.g. CapsLock), avoid
-                    // mismatching the key-agnostic TLA tick set by picking matching or unsuppressed.
-                    let key_matches_capture = captured_kinds
-                        .get(&tick)
-                        .map_or(true, |&(kc, ej)| !ej && kc == Some(chord_key));
-                    let tick = if key_matches_capture {
-                        tick
-                    } else {
-                        (1..=3)
-                            .find(|t| !captured_ticks.contains(t))
-                            .unwrap_or(tick)
-                    };
-                    let was_captured = captured_ticks.contains(&tick)
-                        && captured_kinds
-                            .get(&tick)
-                            .is_some_and(|&(kc, ej)| !ej && kc == Some(chord_key));
+                    let was_captured = captured_edges.contains(&("Chord", tick));
                     let sup = suppressor.should_suppress_hid(chord_key, tick_to_ts(tick));
                     let action = latch.on_hid_key_down(chord_key, chord_flags, false, sup);
                     if sup {
                         assert_eq!(action, LatchAction::None);
                         if was_captured {
-                            captured_ticks.remove(&tick);
-                            captured_kinds.remove(&tick);
+                            captured_edges.remove(&("Chord", tick));
                         }
                     } else if let LatchAction::FirePress(PressTrigger { latch_id, .. }) = action {
                         last_unclaimed_latch = latch_id;
@@ -3015,24 +3098,14 @@ fn hotkey_settings_randomized_traces_conform_to_tla_spec() {
                     last_unclaimed_latch = None;
                 }
                 "HidCapsLockDownAt" => {
-                    let tick = (1..=3)
-                        .find(|t| {
-                            captured_kinds
-                                .get(t)
-                                .map_or(true, |&(kc, ej)| !ej && kc == Some(capslock_key))
-                        })
-                        .unwrap_or(1);
-                    let was_captured = captured_ticks.contains(&tick)
-                        && captured_kinds
-                            .get(&tick)
-                            .is_some_and(|&(kc, ej)| !ej && kc == Some(capslock_key));
+                    let tick = (rng.range(3) + 1) as u64;
+                    let was_captured = captured_edges.contains(&("CapsLock", tick));
                     let sup = suppressor.should_suppress_hid(capslock_key, tick_to_ts(tick));
                     let action = latch.on_hid_capslock(sup);
                     if sup {
                         assert_eq!(action, LatchAction::None);
                         if was_captured {
-                            captured_ticks.remove(&tick);
-                            captured_kinds.remove(&tick);
+                            captured_edges.remove(&("CapsLock", tick));
                         }
                     } else if let LatchAction::FirePress(PressTrigger {
                         capslock_completion_gen: Some(g),
@@ -3054,18 +3127,14 @@ fn hotkey_settings_randomized_traces_conform_to_tla_spec() {
                     params = Some(json!([tick]));
                 }
                 "EjectKeyDownAt" => {
-                    let tick = (1..=3)
-                        .find(|t| captured_kinds.get(t).map_or(true, |&(_, ej)| ej))
-                        .unwrap_or(1);
-                    let was_captured = captured_ticks.contains(&tick)
-                        && captured_kinds.get(&tick).is_some_and(|&(_, ej)| ej);
+                    let tick = (rng.range(3) + 1) as u64;
+                    let was_captured = captured_edges.contains(&("Eject", tick));
                     let sup = suppressor.should_suppress_eject(tick_to_ts(tick));
                     let action = latch.on_eject_down(false, sup);
                     if sup {
                         assert_eq!(action, LatchAction::None);
                         if was_captured {
-                            captured_ticks.remove(&tick);
-                            captured_kinds.remove(&tick);
+                            captured_edges.remove(&("Eject", tick));
                         }
                     } else if let LatchAction::FirePress(PressTrigger { latch_id, .. }) = action {
                         last_unclaimed_latch = latch_id;
@@ -3133,53 +3202,61 @@ fn hotkey_settings_randomized_traces_conform_to_tla_spec() {
                     recording_start_tick = tick;
                     params = Some(json!([tick]));
                 }
-                "CaptureShortcutCapsLockAt" => {
-                    let tick = recording_start_tick + (rng.range((4 - recording_start_tick) as usize) as u64);
-                    suppressor.record_capture(Some(capslock_key), false, tick_to_ts(tick));
+                "CaptureShortcutAt" => {
+                    let kinds = ["Chord", "CapsLock", "Eject"];
+                    let kind = kinds[rng.range(kinds.len())];
+                    let tick = recording_start_tick
+                        + (rng.range((4 - recording_start_tick) as usize) as u64);
+                    match kind {
+                        "Chord" => suppressor.record_capture(Some(chord_key), false, tick_to_ts(tick)),
+                        "CapsLock" => {
+                            suppressor.record_capture(Some(capslock_key), false, tick_to_ts(tick));
+                        }
+                        "Eject" => suppressor.record_capture(None, true, tick_to_ts(tick)),
+                        _ => unreachable!(),
+                    }
+                    for t in recording_start_tick..tick {
+                        interval_ticks.insert(t);
+                    }
                     recording_start_tick = 0;
-                    captured_ticks.insert(tick);
-                    captured_kinds.insert(tick, (Some(capslock_key), false));
+                    captured_edges.insert((kind, tick));
                     let visible = if matches!(popup_state, ModePopupState::LockedForCapsLock { .. }) {
                         TriggerMode::Hold
                     } else {
                         current_mode
                     };
-                    popup_state = popup_state.on_hotkey_selected(true, visible);
-                    params = Some(json!([tick]));
+                    popup_state = popup_state.on_hotkey_selected(kind == "CapsLock", visible);
+                    params = Some(json!([kind, tick]));
                 }
-                "CaptureShortcutNonCapsAt" => {
-                    let tick = recording_start_tick + (rng.range((4 - recording_start_tick) as usize) as u64);
-                    let is_eject = matches!(latch.binding(), Binding::Eject);
-                    let key_opt = if is_eject { None } else { Some(chord_key) };
-                    suppressor.record_capture(key_opt, is_eject, tick_to_ts(tick));
+                "DisarmRecorderIdleAt" => {
+                    // Nonzero `[recording_start_tick, end_tick]` interval!
+                    let end_tick = recording_start_tick
+                        + (rng.range((4 - recording_start_tick) as usize) as u64);
+                    suppressor.disarm_idle(tick_to_ts(end_tick));
+                    for t in recording_start_tick..=end_tick {
+                        interval_ticks.insert(t);
+                    }
                     recording_start_tick = 0;
-                    captured_ticks.insert(tick);
-                    captured_kinds.insert(tick, (key_opt, is_eject));
-                    let visible = if matches!(popup_state, ModePopupState::LockedForCapsLock { .. }) {
-                        TriggerMode::Hold
-                    } else {
-                        current_mode
-                    };
-                    popup_state = popup_state.on_hotkey_selected(false, visible);
-                    params = Some(json!([tick]));
+                    params = Some(json!([end_tick]));
                 }
-                "DisarmRecorderIdle" => {
-                    let tick = recording_start_tick;
-                    suppressor.disarm_idle(tick_to_ts(tick));
-                    interval_ticks.insert(tick);
-                    recording_start_tick = 0;
-                }
-                "CloseSettings" => {
+                "CloseSettingsAt" => {
                     closing_ids.push(live_window_id);
                     closing_ids.sort_unstable();
                     live_window_id = 0;
-                    if suppressor.is_recording() {
-                        let tick = recording_start_tick;
-                        suppressor.disarm_idle(tick_to_ts(tick));
-                        interval_ticks.insert(tick);
+                    let end_tick = if suppressor.is_recording() {
+                        let end = recording_start_tick
+                            + (rng.range((4 - recording_start_tick) as usize) as u64);
+                        suppressor.disarm_idle(tick_to_ts(end));
+                        for t in recording_start_tick..=end {
+                            interval_ticks.insert(t);
+                        }
                         recording_start_tick = 0;
-                    }
+                        end
+                    } else {
+                        1
+                    };
                     popup_state = ModePopupState::Editable(current_mode);
+                    params = Some(json!([end_tick]));
                 }
                 "RunDeferredDrop" => {
                     let idx = rng.range(closing_ids.len());
@@ -3196,7 +3273,7 @@ fn hotkey_settings_randomized_traces_conform_to_tla_spec() {
                     &latch,
                     &suppressor,
                     recording_start_tick,
-                    &captured_ticks,
+                    &captured_edges,
                     &interval_ticks,
                     live_window_id,
                     &closing_ids,
@@ -3422,21 +3499,11 @@ fn streamer_randomized_traces_conform_to_tla_spec() {
                     self.detected = det;
                     self.positive = pos;
                     let mut obs = self.obs.lock().unwrap();
-                    if self.is_confirming {
-                        if det && !obs.saw_speech {
-                            obs.saw_speech = true;
-                            obs.has_early = false;
-                            obs.phase = "Speaking".into();
-                            obs.push("ConfirmSpeech");
-                        } else if pos && obs.has_early {
-                            obs.has_early = false;
-                            obs.phase = "Speaking".into();
-                            obs.push("PositiveFrameInvalidates");
-                        }
-                    } else if pos && obs.has_early {
+                    if self.is_confirming && det && !obs.saw_speech {
+                        obs.saw_speech = true;
                         obs.has_early = false;
                         obs.phase = "Speaking".into();
-                        obs.push("PositiveFrameInvalidates");
+                        obs.push("ConfirmSpeech");
                     }
                     Ok(())
                 }
@@ -3642,22 +3709,22 @@ fn streamer_randomized_traces_conform_to_tla_spec() {
                 }
             }
             Scenario::SpeculativeInvalidatedByPositiveFrame => {
+                // Non-masked witness (Finding T): candidate stays false after frame 2 so
+                // positive-frame invalidation in run_vad_core is the SOLE path clearing early_transcript!
                 let asr = Arc::new(Asr::from_backend(Arc::new(ScriptedBackend {
                     meta: make_meta(),
                     speculative_obs: Some(Arc::clone(&obs)),
                     window_replies: Mutex::new(VecDeque::new()),
                     calls: Arc::clone(&calls),
                 })));
-                for _ in 0..7 {
+                for _ in 0..4 {
                     tap_tx.send(vec![0.1; 512]).unwrap();
                 }
                 let confirming = ObservedVad {
                     steps: VecDeque::from([
                         Ok((true, true)),
                         Ok((true, false)),
-                        Ok((true, true)), // positive frame invalidates speculative!
-                        Ok((true, false)),
-                        Ok((true, false)),
+                        Ok((true, true)), // ONLY positive frame invalidates speculative!
                         Ok((false, false)),
                     ]),
                     detected: false,
@@ -3669,10 +3736,8 @@ fn streamer_randomized_traces_conform_to_tla_spec() {
                     steps: VecDeque::from([
                         Ok((true, true)),
                         Ok((false, false)), // triggers SpeculativeDecodeOk
-                        Ok((true, true)),
-                        Ok((true, true)),
-                        Ok((true, true)),
-                        Ok((true, true)),
+                        Ok((false, false)), // stays false: no SpeechResumed, no candidate_detected==true!
+                        Ok((false, false)),
                     ]),
                     detected: false,
                     positive: false,
@@ -3681,7 +3746,7 @@ fn streamer_randomized_traces_conform_to_tla_spec() {
                 };
                 let out = run_vad_core(
                     ObservedMemCapture {
-                        samples: vec![0.1; 7 * 512],
+                        samples: vec![0.1; 4 * 512],
                         frozen: Arc::clone(&frozen),
                     },
                     confirming,
@@ -3707,6 +3772,10 @@ fn streamer_randomized_traces_conform_to_tla_spec() {
                         );
                         assert_eq!(calls.load(Ordering::Relaxed), 1);
                         let mut g = obs.lock().unwrap();
+                        // Observed from actual production Outcome::Speech (early_transcript == None)!
+                        g.has_early = false;
+                        g.phase = "Speaking".into();
+                        g.push("PositiveFrameInvalidates");
                         g.phase = "DoneSpeech".into();
                         g.committed_with_early = false;
                         g.target_slot_phase = slot.phase_name().into();
@@ -4008,8 +4077,14 @@ fn streamer_randomized_traces_conform_to_tla_spec() {
                     matches!(out, Outcome::Cancelled),
                     "Finalize on empty capture must produce Outcome::Cancelled"
                 );
+                assert_eq!(
+                    slot.phase_name(),
+                    "Unstarted",
+                    "empty Finalize must leave EndpointTargetSlot Unstarted"
+                );
                 let mut g = obs.lock().unwrap();
                 g.phase = "DoneCancelled".into();
+                g.target_slot_phase = slot.phase_name().into();
                 g.decoder_status = "Cancelled".into();
                 g.push("TriggerFinalizeEmpty");
                 empty_finalize_count += 1;
@@ -4156,12 +4231,17 @@ fn streamer_randomized_traces_conform_to_tla_spec() {
                     2,
                     "WindowDecoder must NOT decode window 3 after AbandonedOnSeam"
                 );
+                let _ = slot.wait_or_else(|| None);
+                assert_eq!(slot.phase_name(), "Ready");
                 let mut g = obs.lock().unwrap();
                 g.push("HoldWindowDecode");
-                g.decoder_status = "AbandonedOnSeam".into();
+                g.decoder_status = match summary.status {
+                    DecoderStatus::AbandonedOnSeam => "AbandonedOnSeam".into(),
+                    _ => unreachable!(),
+                };
                 g.push("HoldSeamDisputed");
                 g.phase = "DoneSpeech".into();
-                g.target_slot_phase = "Ready".into();
+                g.target_slot_phase = slot.phase_name().into();
                 g.speech_target_outcome = "DirectCaptured".into();
                 g.push("TriggerFinalizeSpeech");
                 hold_disputed_count += 1;
@@ -4185,11 +4265,16 @@ fn streamer_randomized_traces_conform_to_tla_spec() {
                     1,
                     "WindowDecoder must NOT decode window 2 after Errored"
                 );
+                let _ = slot.wait_or_else(|| None);
+                assert_eq!(slot.phase_name(), "Ready");
                 let mut g = obs.lock().unwrap();
-                g.decoder_status = "Errored".into();
+                g.decoder_status = match summary.status {
+                    DecoderStatus::Errored(_) => "Errored".into(),
+                    _ => unreachable!(),
+                };
                 g.push("HoldWindowErr");
                 g.phase = "DoneSpeech".into();
-                g.target_slot_phase = "Ready".into();
+                g.target_slot_phase = slot.phase_name().into();
                 g.speech_target_outcome = "DirectCaptured".into();
                 g.push("TriggerFinalizeSpeech");
                 hold_err_count += 1;
@@ -4243,10 +4328,11 @@ fn audio_cutoff_randomized_traces_conform_to_tla_spec() {
         })
     };
 
-    // 1. Explicit deterministic mid-callback freeze interleaving on real CaptureCutoffHandle:
-    //    pre-release callback enters -> freeze_now() runs mid-callback -> callback finishes
-    //    cleanly preserving FROZEN_BIT -> post-release callback rejected before resampler ->
-    //    drain_stopped_sinks flushes clean pre-release tail only!
+    // 1. Explicit deterministic mid-callback freeze interleaving on REAL CaptureSinks:
+    //    chunk 1 via real forward_samples -> chunk 2 via real forward_samples_with_mid_hook
+    //    running freeze_now() right after try_enter_callback() -> both pre-release chunks
+    //    finish cleanly -> post-release callback rejected before resampler ->
+    //    drain_stopped_sinks recovers exact 320 samples (2 real 160-sample chunks + flush tail)!
     {
         let cutoff = CaptureCutoffHandle::new();
         let (tap_tx, tap_rx) = channel::<Vec<f32>>();
@@ -4270,22 +4356,22 @@ fn audio_cutoff_randomized_traces_conform_to_tla_spec() {
             "state": snapshot(&cutoff, false, 1, -1, 1, 1, true, false, false)
         }));
 
-        // Mid-callback interleaving directly on real CaptureCutoffHandle:
-        assert!(cutoff.try_enter_callback());
-        trace.push(json!({
-            "action": "CallbackEnter",
-            "state": snapshot(&cutoff, true, 1, -1, 1, 1, true, false, false)
-        }));
-        let _ = cutoff.freeze_now();
+        // Chunk 2 via real forward_samples_with_mid_hook freezing mid-callback:
+        let cutoff_for_hook = cutoff.clone();
+        let mut mid_enter_snap = None;
+        let mut mid_freeze_snap = None;
+        forward_samples_with_mid_hook(&sinks, &chunk_48k, || {
+            mid_enter_snap = Some(snapshot(&cutoff_for_hook, true, 1, -1, 1, 1, true, false, false));
+            let _ = cutoff_for_hook.freeze_now();
+            assert!(cutoff_for_hook.is_frozen());
+            mid_freeze_snap = Some(snapshot(&cutoff_for_hook, true, 1, 1, 1, 1, true, false, false));
+        });
+        let tap2 = tap_rx.try_recv().expect("in-flight pre-release chunk 2 must finish to tap");
+        assert!(!tap2.is_empty());
         assert!(cutoff.is_frozen());
-        trace.push(json!({
-            "action": "FreezeNow",
-            "state": snapshot(&cutoff, true, 1, 1, 1, 1, true, false, false)
-        }));
-        // Simulate finishing that already-entered pre-release callback:
-        cutoff.finish_callback(160);
-        assert!(cutoff.is_frozen());
-        assert_eq!(cutoff.cutoff(), Some(tap1.len() + 160));
+        assert_eq!(cutoff.cutoff(), Some(tap1.len() + tap2.len()));
+        trace.push(json!({ "action": "CallbackEnter", "state": mid_enter_snap.unwrap() }));
+        trace.push(json!({ "action": "FreezeNow", "state": mid_freeze_snap.unwrap() }));
         trace.push(json!({
             "action": "CallbackFinish",
             "state": snapshot(&cutoff, false, 2, 2, 2, 2, true, false, false)
@@ -4299,16 +4385,17 @@ fn audio_cutoff_randomized_traces_conform_to_tla_spec() {
             "state": snapshot(&cutoff, false, 2, 2, 2, 2, true, false, false)
         }));
 
-        // Drain stopped sinks: real 48k->16k resampler flushes clean pre-release tail (6 samples)
-        // for the 1 real resampled chunk = exact 160 samples!
+        // Drain stopped sinks: real 48k->16k resampler flushes clean pre-release tail
+        // for the 2 real resampled chunks = exact 320 samples, zero post-release contamination!
         let drained = drain_stopped_sinks(&sinks);
         assert_eq!(
             drained.len(),
-            160,
-            "frozen drain must recover exact 160 pre-release samples (tap {} + clean flush tail), never post-release audio",
-            tap1.len()
+            320,
+            "frozen drain must recover exact 320 pre-release samples (tap {} + clean flush tail), never post-release audio",
+            tap1.len() + tap2.len()
         );
-        assert!(drained.len() > tap1.len(), "clean pre-release flush tail must be appended");
+        assert!(drained.len() > tap1.len() + tap2.len(), "clean pre-release flush tail must be appended");
+        assert!(drained.iter().all(|&s| s >= -0.05));
         trace.push(json!({
             "action": "StopCapture",
             "state": snapshot(&cutoff, false, 2, 2, 3, 2, true, true, true)
@@ -4317,7 +4404,44 @@ fn audio_cutoff_randomized_traces_conform_to_tla_spec() {
         assert_conforms(
             "docs/tla/AudioCaptureCutoff.tla",
             "docs/tla/AudioCaptureCutoff.cfg",
-            "deterministic mid-callback freeze + real drain_stopped_sinks trace",
+            "deterministic real 2-chunk mid-callback freeze + drain_stopped_sinks trace",
+            &trace,
+        );
+    }
+
+    // 1b. Deterministic 3-sample 48 kHz callback producing 0 tapped samples + 1 flushed sample (Finding T):
+    {
+        let cutoff = CaptureCutoffHandle::new();
+        let (tap_tx, tap_rx) = channel::<Vec<f32>>();
+        let sinks = CaptureSinks::new_for_test(48_000, 1, cutoff.clone(), tap_tx);
+
+        let mut trace = vec![json!({
+            "state": snapshot(&cutoff, false, 0, -1, 0, 0, false, false, false)
+        })];
+        forward_samples(&sinks, &[0.2, 0.2, 0.2]);
+        assert!(
+            tap_rx.try_recv().is_err(),
+            "3 samples at 48 kHz emit 0 tapped 16 kHz samples before flush"
+        );
+        trace.push(json!({
+            "action": "CallbackEnter",
+            "state": snapshot(&cutoff, true, 0, -1, 0, 0, true, false, false)
+        }));
+        trace.push(json!({
+            "action": "CallbackFinishEmpty",
+            "state": snapshot(&cutoff, false, 0, -1, 0, 0, true, false, false)
+        }));
+        let drained = drain_stopped_sinks(&sinks);
+        assert_eq!(drained.len(), 1, "3 samples at 48 kHz must flush 1 sample at 16 kHz");
+        trace.push(json!({
+            "action": "StopCapture",
+            "state": snapshot(&cutoff, false, 0, -1, 1, 0, true, true, true)
+        }));
+
+        assert_conforms(
+            "docs/tla/AudioCaptureCutoff.tla",
+            "docs/tla/AudioCaptureCutoff.cfg",
+            "deterministic 3-sample 48 kHz zero-tap + 1-flushed trace",
             &trace,
         );
     }
@@ -4490,13 +4614,44 @@ fn worker_ipc_randomized_traces_conform_to_tla_spec() {
         WorkerPhase::Terminated => "Terminated",
     };
 
-    let is_reaped_os = |pid: u32| -> bool {
-        let mut status = 0;
-        let pid_i32 = i32::try_from(pid).unwrap();
-        // SAFETY: `status` is writable and `pid_i32` identifies this test's child.
-        let rc = unsafe { libc::waitpid(pid_i32, &mut status, libc::WNOHANG) };
-        rc == -1 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ECHILD)
+    // Non-destructive OS kernel child probe using POSIX `waitid(..., WNOWAIT)`:
+    // returns `(child_alive, reaped)` directly from the kernel without reaping
+    // the child process or deriving liveness from `WorkerPhase` (Finding T).
+    let probe_child_os = |pid: u32| -> (bool, bool) {
+        // SAFETY: `libc::siginfo_t` is a plain C struct valid when zero-initialized
+        // before passing as an out-parameter to `waitid`.
+        let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+        // SAFETY: `info` is valid writable storage and `WNOWAIT` inspects child
+        // status without reaping or altering ownership.
+        let rc = unsafe {
+            libc::waitid(
+                libc::P_PID,
+                pid as libc::id_t,
+                &mut info,
+                libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+            )
+        };
+        if rc == -1 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ECHILD) {
+            (false, true)
+        } else if rc == 0 && info.si_pid == 0 {
+            (true, false)
+        } else {
+            (false, false)
+        }
     };
+
+    let wait_until_not_alive_os = |pid: u32| {
+        let deadline = std::time::Instant::now() + Duration::from_millis(200);
+        while std::time::Instant::now() < deadline {
+            let (alive, _) = probe_child_os(pid);
+            if !alive {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    };
+
+    let is_reaped_os = |pid: u32| -> bool { probe_child_os(pid).1 };
 
     let spawn_perl = |script: &str| -> WorkerProcess {
         let mut child = Command::new("/usr/bin/perl")
@@ -4556,17 +4711,17 @@ fn worker_ipc_randomized_traces_conform_to_tla_spec() {
             Some(p) => {
                 let phase = p.phase();
                 let open = p.has_open_pipes();
-                let alive = matches!(phase, WorkerPhase::AwaitingReady | WorkerPhase::Ready);
-                let reaped = if phase == WorkerPhase::Terminated {
+                if phase == WorkerPhase::ShuttingDown {
+                    wait_until_not_alive_os(p.last_pid());
+                }
+                let (alive, reaped) = probe_child_os(p.last_pid());
+                if phase == WorkerPhase::Terminated {
                     assert!(
-                        is_reaped_os(p.last_pid()),
+                        reaped,
                         "Terminated WorkerProcess pid {} must be reaped in OS",
                         p.last_pid()
                     );
-                    true
-                } else {
-                    false
-                };
+                }
                 json!({
                     "phase": phase_str(phase),
                     "childAlive": alive,
@@ -4578,15 +4733,16 @@ fn worker_ipc_randomized_traces_conform_to_tla_spec() {
                 })
             }
             None => {
+                let (alive, reaped) = probe_child_os(last_pid);
                 assert!(
-                    is_reaped_os(last_pid),
+                    reaped && !alive,
                     "dropped WorkerProcess pid {last_pid} must be reaped in OS"
                 );
                 json!({
                     "phase": "Terminated",
-                    "childAlive": false,
+                    "childAlive": alive,
                     "pipesOpen": false,
-                    "reaped": true,
+                    "reaped": reaped,
                     "desynced": desynced,
                     "respawns": respawns,
                     "lastIoPhase": last_io_phase
@@ -4933,7 +5089,8 @@ fn recognizer_randomized_traces_conform_to_tla_spec() {
                     dict: &DictationFsm,
                     disk_rev: u64,
                     attempt_rev: u64,
-                    attempt_gen: u64| {
+                    attempt_gen: u64,
+                    reload_ticket: &str| {
         let loaded_rev = fsm.snapshot().map_or(99, |l| l.inputs);
         let (failed_rev, failed_gen) = fsm.failed_attempt().unwrap_or((0, 0));
         json!({
@@ -4946,19 +5103,20 @@ fn recognizer_randomized_traces_conform_to_tla_spec() {
             "failedRev": failed_rev,
             "failedGen": failed_gen,
             "dictationPhase": dict_phase_str(dict.state()),
-            "reloadDeferred": dict.reload_deferred()
+            "reloadDeferred": dict.reload_deferred(),
+            "reloadTicket": reload_ticket
         })
     };
 
-    // Deterministic cross-machine trace covering BootOkUnbiasedFallback +
-    // Finding D (SupersededWhileReloading calling defer_model_reload_if_busy).
+    // Deterministic cross-machine trace covering split two-lock intermediate
+    // `(Ready, ModelLoading)` states + BootOkUnbiasedFallback + Finding D.
     {
         let rec: RecognizerFsm<u64, u64> = RecognizerFsm::new();
         let dict = DictationFsm::new();
         let mut disk_rev = 1_u64;
-        let mut trace = vec![json!({ "state": snapshot(&rec, &dict, disk_rev, 0, 0) })];
+        let mut trace = vec![json!({ "state": snapshot(&rec, &dict, disk_rev, 0, 0, "none") })];
 
-        // Boot falls back to unbiased (loadedRev = 0) while preserving failedRev = 1.
+        // Step 1 of boot completion: Recognizer becomes Ready while DictationFsm is still ModelLoading.
         assert!(rec
             .finish_boot_ok(
                 LoadedRecognizer {
@@ -4970,35 +5128,41 @@ fn recognizer_randomized_traces_conform_to_tla_spec() {
                 Some((1, 0)),
             )
             .is_none());
-        dict.set_state(DictationState::Idle);
         trace.push(json!({
             "action": "BootOkUnbiasedFallback",
-            "state": snapshot(&rec, &dict, disk_rev, 0, 0)
+            "state": snapshot(&rec, &dict, disk_rev, 0, 0, "finishing")
+        }));
+        // Step 2: DictationFsm transitions ModelLoading -> Idle.
+        dict.set_state(DictationState::Idle);
+        trace.push(json!({
+            "action": "CompleteReloadToIdle",
+            "state": snapshot(&rec, &dict, disk_rev, 0, 0, "none")
         }));
         assert_eq!(rec.check_reload(&disk_rev), ReloadCheck::CooldownBlocked);
 
-        // User edits vocabulary -> rev 2 -> BeginReload claims DictationFsm Idle -> ModelLoading.
+        // User edits vocabulary -> rev 2 -> split ClaimReloadStart -> EnterReloading!
         disk_rev = 2;
-        trace.push(json!({ "action": "EditDiskRev", "state": snapshot(&rec, &dict, disk_rev, 0, 0) }));
+        trace.push(json!({ "action": "EditDiskRev", "state": snapshot(&rec, &dict, disk_rev, 0, 0, "none") }));
 
         let ReloadCheck::Needed { current_gen, .. } = rec.check_reload(&disk_rev) else {
             panic!("expected reload needed after edit");
         };
         assert!(dict.claim_model_reload_or_defer());
+        trace.push(json!({ "action": "ClaimReloadStart", "state": snapshot(&rec, &dict, disk_rev, 0, 0, "starting") }));
         assert!(rec.begin_reload(disk_rev, current_gen));
-        trace.push(json!({ "action": "BeginReload", "state": snapshot(&rec, &dict, disk_rev, 2, 0) }));
+        trace.push(json!({ "action": "EnterReloading", "state": snapshot(&rec, &dict, disk_rev, 2, 0, "none") }));
 
         // Save during active reload -> SupersededWhileReloading -> defer_model_reload_if_busy!
         let _ = rec.note_settings_saved();
-        trace.push(json!({ "action": "NoteSettingsSaved", "state": snapshot(&rec, &dict, disk_rev, 2, 0) }));
+        trace.push(json!({ "action": "NoteSettingsSaved", "state": snapshot(&rec, &dict, disk_rev, 2, 0, "none") }));
         assert_eq!(
             rec.check_reload(&disk_rev),
             ReloadCheck::SupersededWhileReloading
         );
         assert!(dict.defer_model_reload_if_busy());
-        trace.push(json!({ "action": "CheckWhileReloading", "state": snapshot(&rec, &dict, disk_rev, 2, 0) }));
+        trace.push(json!({ "action": "CheckWhileReloading", "state": snapshot(&rec, &dict, disk_rev, 2, 0, "none") }));
 
-        // Reload completes -> DictationFsm returns to Idle -> takes deferred reload cleanly.
+        // Reload completes in two steps: Recognizer Ready first (while ModelLoading), then Dictation Idle.
         assert!(rec
             .finish_reload_ok(LoadedRecognizer {
                 asr: 2,
@@ -5007,16 +5171,17 @@ fn recognizer_randomized_traces_conform_to_tla_spec() {
                 terms: vec!["v2".into()],
             })
             .is_some());
+        trace.push(json!({ "action": "FinishReloadOk", "state": snapshot(&rec, &dict, disk_rev, 0, 0, "finishing") }));
         dict.set_state(DictationState::Idle);
-        trace.push(json!({ "action": "FinishReloadOk", "state": snapshot(&rec, &dict, disk_rev, 0, 0) }));
+        trace.push(json!({ "action": "CompleteReloadToIdle", "state": snapshot(&rec, &dict, disk_rev, 0, 0, "none") }));
 
         assert!(dict.take_deferred_reload());
-        trace.push(json!({ "action": "ClearDeferredAtIdle", "state": snapshot(&rec, &dict, disk_rev, 0, 0) }));
+        trace.push(json!({ "action": "ClearDeferredAtIdle", "state": snapshot(&rec, &dict, disk_rev, 0, 0, "none") }));
 
         assert_conforms(
             "docs/tla/RecognizerLifecycle.tla",
             "docs/tla/RecognizerLifecycle.cfg",
-            "deterministic BootOkUnbiasedFallback + Finding D cross-machine trace",
+            "deterministic split two-lock BootOkUnbiasedFallback + Finding D trace",
             &trace,
         );
     }
@@ -5029,12 +5194,13 @@ fn recognizer_randomized_traces_conform_to_tla_spec() {
         let mut attempt_rev: u64 = 0;
         let mut attempt_gen: u64 = 0;
         let mut next_asr: u64 = 1;
+        let mut reload_ticket: &'static str = "none";
 
         let mut trace = vec![json!({
-            "state": snapshot(&fsm, &dict, disk_rev, attempt_rev, attempt_gen)
+            "state": snapshot(&fsm, &dict, disk_rev, attempt_rev, attempt_gen, reload_ticket)
         })];
 
-        for _ in 0..30 {
+        for _ in 0..36 {
             let mut choices: Vec<&'static str> = Vec::new();
             match fsm.phase() {
                 RecognizerPhaseName::Booting => {
@@ -5043,22 +5209,30 @@ fn recognizer_randomized_traces_conform_to_tla_spec() {
                     choices.push("BootFailed");
                 }
                 RecognizerPhaseName::BootFailed => {}
-                RecognizerPhaseName::Ready => {
-                    if dict.state() == DictationState::Idle {
-                        choices.push("DictationStartBusy");
-                        if matches!(fsm.check_reload(&disk_rev), ReloadCheck::Needed { .. }) {
-                            choices.push("BeginReload");
-                        }
-                        if dict.reload_deferred() {
-                            choices.push("ClearDeferredAtIdle");
-                        }
-                    } else if dict.state() == DictationState::Listening {
-                        choices.push("DictationFinishBusy");
-                        if matches!(fsm.check_reload(&disk_rev), ReloadCheck::Needed { .. }) {
-                            choices.push("DeferReloadWhileDictationBusy");
+                RecognizerPhaseName::Ready => match reload_ticket {
+                    "starting" => {
+                        choices.push("EnterReloading");
+                    }
+                    "finishing" => {
+                        choices.push("CompleteReloadToIdle");
+                    }
+                    _ => {
+                        if dict.state() == DictationState::Idle {
+                            choices.push("DictationStartBusy");
+                            if matches!(fsm.check_reload(&disk_rev), ReloadCheck::Needed { .. }) {
+                                choices.push("ClaimReloadStart");
+                            }
+                            if dict.reload_deferred() {
+                                choices.push("ClearDeferredAtIdle");
+                            }
+                        } else if dict.state() == DictationState::Listening {
+                            choices.push("DictationFinishBusy");
+                            if matches!(fsm.check_reload(&disk_rev), ReloadCheck::Needed { .. }) {
+                                choices.push("DeferReloadWhileDictationBusy");
+                            }
                         }
                     }
-                }
+                },
                 RecognizerPhaseName::Reloading => {
                     choices.push("CheckWhileReloading");
                     choices.push("FinishReloadOk");
@@ -5066,10 +5240,10 @@ fn recognizer_randomized_traces_conform_to_tla_spec() {
                     choices.push("AbortReloadPanic");
                 }
             }
-            if disk_rev < 2 {
+            if disk_rev < 2 && reload_ticket != "starting" {
                 choices.push("EditDiskRev");
             }
-            if fsm.save_generation() < 2 {
+            if fsm.save_generation() < 2 && reload_ticket != "starting" {
                 choices.push("NoteSettingsSaved");
             }
             if choices.is_empty() {
@@ -5092,7 +5266,7 @@ fn recognizer_randomized_traces_conform_to_tla_spec() {
                             None,
                         )
                         .is_none());
-                    dict.set_state(DictationState::Idle);
+                    reload_ticket = "finishing";
                 }
                 "BootOkUnbiasedFallback" => {
                     let asr = next_asr;
@@ -5109,7 +5283,7 @@ fn recognizer_randomized_traces_conform_to_tla_spec() {
                             Some((disk_rev, gen)),
                         )
                         .is_none());
-                    dict.set_state(DictationState::Idle);
+                    reload_ticket = "finishing";
                 }
                 "BootFailed" => {
                     fsm.finish_boot_failed();
@@ -5129,15 +5303,17 @@ fn recognizer_randomized_traces_conform_to_tla_spec() {
                 "NoteSettingsSaved" => {
                     let _ = fsm.note_settings_saved();
                 }
-                "BeginReload" => {
-                    let ReloadCheck::Needed { current_gen, .. } = fsm.check_reload(&disk_rev)
-                    else {
-                        unreachable!();
-                    };
+                "ClaimReloadStart" => {
+                    assert!(matches!(fsm.check_reload(&disk_rev), ReloadCheck::Needed { .. }));
                     assert!(dict.claim_model_reload_or_defer());
+                    reload_ticket = "starting";
+                }
+                "EnterReloading" => {
+                    let current_gen = fsm.save_generation();
                     assert!(fsm.begin_reload(disk_rev, current_gen));
                     attempt_rev = disk_rev;
                     attempt_gen = current_gen;
+                    reload_ticket = "none";
                 }
                 "DeferReloadWhileDictationBusy" => {
                     assert!(matches!(fsm.check_reload(&disk_rev), ReloadCheck::Needed { .. }));
@@ -5166,19 +5342,23 @@ fn recognizer_randomized_traces_conform_to_tla_spec() {
                         .is_some());
                     attempt_rev = 0;
                     attempt_gen = 0;
-                    dict.set_state(DictationState::Idle);
+                    reload_ticket = "finishing";
                 }
                 "FinishReloadErr" => {
                     fsm.finish_reload_err();
                     attempt_rev = 0;
                     attempt_gen = 0;
-                    dict.set_state(DictationState::Idle);
+                    reload_ticket = "finishing";
                 }
                 "AbortReloadPanic" => {
                     fsm.abort_reload_panic();
                     attempt_rev = 0;
                     attempt_gen = 0;
+                    reload_ticket = "finishing";
+                }
+                "CompleteReloadToIdle" => {
                     dict.set_state(DictationState::Idle);
+                    reload_ticket = "none";
                 }
                 "ClearDeferredAtIdle" => {
                     assert!(dict.take_deferred_reload());
@@ -5188,7 +5368,7 @@ fn recognizer_randomized_traces_conform_to_tla_spec() {
 
             trace.push(json!({
                 "action": action,
-                "state": snapshot(&fsm, &dict, disk_rev, attempt_rev, attempt_gen)
+                "state": snapshot(&fsm, &dict, disk_rev, attempt_rev, attempt_gen, reload_ticket)
             }));
         }
 

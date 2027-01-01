@@ -431,6 +431,16 @@ struct CoreMlWorkerBackend {
 
 impl CoreMlWorkerBackend {
     fn spawn(config: &CoreMlWorkerConfig) -> Result<Self> {
+        Self::spawn_cancellable(config, None)
+    }
+
+    fn spawn_cancellable(
+        config: &CoreMlWorkerConfig,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<Self> {
+        if cancel.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+            bail!("Core ML worker spawn cancelled");
+        }
         validate_file(&config.worker_path, "Core ML worker")?;
         let (model_flag, model_path) = match &config.model_source {
             CoreMlModelSource::ExistingDirectory(path) => {
@@ -503,7 +513,7 @@ impl CoreMlWorkerBackend {
         let mut process = WorkerProcess::new(child, stdin, stdout)?;
         let ready = process
             .transaction(config.startup_timeout, |process, deadline| {
-                process.read_ready_response(deadline)
+                process.read_ready_response_cancellable(deadline, cancel)
             })
             .context("waiting for Core ML worker readiness")?;
         let load_seconds = ready
@@ -513,20 +523,28 @@ impl CoreMlWorkerBackend {
         // A vocabulary the worker cannot apply is fatal here rather than
         // logged: the caller asked for biasing, and a worker that silently
         // decoded without it would look like a quality regression with no
-        // trace of its cause.
+        // trace of its cause. Keep cooperative cancellation distinct from
+        // `VocabularyLoadError`.
         let vocabulary = if config.vocabulary.is_empty() {
             None
         } else {
             Some(
                 process
                     .transaction(config.request_timeout, |process, deadline| {
-                        process.set_vocabulary(
+                        process.set_vocabulary_cancellable(
                             &config.vocabulary,
                             config.vocabulary_score,
                             deadline,
+                            cancel,
                         )
                     })
-                    .map_err(|err| anyhow::Error::new(VocabularyLoadError(format!("{err:#}"))))?,
+                    .map_err(|err| {
+                        if cancel.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+                            err.context("Core ML worker vocabulary load cancelled")
+                        } else {
+                            anyhow::Error::new(VocabularyLoadError(format!("{err:#}")))
+                        }
+                    })?,
             )
         };
         if let Some(status) = &vocabulary {
@@ -589,6 +607,24 @@ impl CoreMlWorkerBackend {
         self.decode_cancellable(samples, sample_rate, require_spans, None)
     }
 
+    fn lock_process_cancellable(
+        &self,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<parking_lot::MutexGuard<'_, WorkerProcess>> {
+        let Some(flag) = cancel else {
+            return Ok(self.process.lock());
+        };
+        loop {
+            if flag.load(Ordering::Acquire) {
+                bail!("Core ML worker decode cancelled while waiting for worker lock");
+            }
+            if let Some(guard) = self.process.try_lock() {
+                return Ok(guard);
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
     fn decode_cancellable(
         &self,
         samples: &[f32],
@@ -607,14 +643,15 @@ impl CoreMlWorkerBackend {
             .context("converting audio to the Core ML worker's 16 kHz input rate")?;
         let sample_count = validate_request(model_samples.len(), TARGET_SAMPLE_RATE)?;
 
-        let mut process = self.process.lock();
+        let mut process = self.lock_process_cancellable(cancel)?;
         if cancel.is_some_and(|flag| flag.load(Ordering::Acquire)) {
             bail!("Core ML worker decode cancelled");
         }
         if !process.is_ready() {
             // Retry on a new request only: replaying audio after an uncertain
-            // response could hide a failure. Spawn also reapplies vocabulary.
-            *process = Self::spawn(&self.config)
+            // response could hide a failure. Spawn also reapplies vocabulary
+            // and propagates `cancel` through readiness and vocabulary waits.
+            *process = Self::spawn_cancellable(&self.config, cancel)
                 .context("restarting Core ML worker after an IPC failure")?
                 .process
                 .into_inner();
@@ -971,13 +1008,18 @@ impl WorkerProcess {
     }
 
     pub(crate) fn read_ready(&mut self, deadline: Instant) -> Result<()> {
-        self.read_ready_response(deadline).map(|_| ())
+        self.read_ready_response_cancellable(deadline, None)
+            .map(|_| ())
     }
 
-    fn read_ready_response(&mut self, deadline: Instant) -> Result<WorkerResponse> {
+    fn read_ready_response_cancellable(
+        &mut self,
+        deadline: Instant,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<WorkerResponse> {
         let response = match &mut self.state {
             WorkerState::AwaitingReady(live) => {
-                Self::read_response_from(&mut live.stdout, deadline, None)?
+                Self::read_response_from(&mut live.stdout, deadline, cancel)?
             }
             other => bail!(
                 "read_ready called outside AwaitingReady (state={:?})",
@@ -1045,11 +1087,22 @@ impl WorkerProcess {
     }
 
     /// Send the `PRKV` control frame and read the worker's verdict on it.
+    #[cfg(test)]
     pub(crate) fn set_vocabulary(
         &mut self,
         terms: &[String],
         score: f32,
         deadline: Instant,
+    ) -> Result<VocabularyStatus> {
+        self.set_vocabulary_cancellable(terms, score, deadline, None)
+    }
+
+    pub(crate) fn set_vocabulary_cancellable(
+        &mut self,
+        terms: &[String],
+        score: f32,
+        deadline: Instant,
+        cancel: Option<&AtomicBool>,
     ) -> Result<VocabularyStatus> {
         let payload = serde_json::to_vec(&VocabularyRequest { terms, score })
             .context("encoding the vocabulary request")?;
@@ -1061,9 +1114,14 @@ impl WorkerProcess {
         }
         let length = u32::try_from(payload.len()).context("vocabulary payload exceeds u32")?;
         let live = self.live_ready_mut()?;
-        write_before(&mut live.stdin, &encode_vocabulary_header(length), deadline, None)?;
-        write_before(&mut live.stdin, &payload, deadline, None)?;
-        let response = Self::read_response_from(&mut live.stdout, deadline, None)?;
+        write_before(
+            &mut live.stdin,
+            &encode_vocabulary_header(length),
+            deadline,
+            cancel,
+        )?;
+        write_before(&mut live.stdin, &payload, deadline, cancel)?;
+        let response = Self::read_response_from(&mut live.stdout, deadline, cancel)?;
         response.require_success("vocabulary")?;
         Ok(VocabularyStatus {
             accepted: response
@@ -1129,7 +1187,7 @@ fn set_nonblocking(fd: RawFd) -> io::Result<()> {
     Ok(())
 }
 
-const CANCEL_POLL_SLICE_MS: i32 = 50;
+const CANCEL_POLL_SLICE_MS: i32 = 25;
 
 fn wait_before(
     fd: RawFd,

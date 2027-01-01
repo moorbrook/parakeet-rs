@@ -10,7 +10,7 @@
 
 use std::ffi::c_void;
 use std::ptr::{self, NonNull};
-use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, OnceLock};
 use std::thread;
@@ -186,6 +186,13 @@ impl HotkeyLatchFsm {
     pub(crate) fn rebind_with_mode(&mut self, binding: Binding, trigger_mode: TriggerMode) {
         self.binding = binding;
         self.trigger_mode = trigger_mode;
+    }
+
+    /// Reset detector health to `TapHealth::Active` when a new HID tap
+    /// installation is acknowledged so rebinding after `DisabledByUserInput`
+    /// restores hotkey detection (Finding N).
+    pub(crate) fn mark_tap_active(&mut self) {
+        self.tap_health = TapHealth::Active;
     }
 
     /// Record that `owner_gen` started in Caps Lock mode so pressing Caps Lock
@@ -447,7 +454,7 @@ impl HotkeyHandle {
                 }
             }
             Binding::Chord { .. } | Binding::CapsLockToggle => {
-                if !HID_TAP_READY.load(Ordering::Acquire) {
+                if !HID_TAP_FENCE.is_ready() {
                     ensure_hid_tap_started(
                         Arc::clone(&self.latch),
                         Arc::clone(&self.on_press),
@@ -502,11 +509,66 @@ impl HotkeyHandle {
     }
 }
 
+/// Generation-fenced HID tap installation state so a timed-out startup attempt
+/// can never clear readiness or corrupt health for a newer installed tap.
+struct TapInstallFence {
+    generation: AtomicU64,
+    ready: AtomicBool,
+}
+
+impl TapInstallFence {
+    const fn new() -> Self {
+        Self {
+            generation: AtomicU64::new(0),
+            ready: AtomicBool::new(false),
+        }
+    }
+
+    fn is_ready(&self) -> bool {
+        self.ready.load(Ordering::Acquire)
+    }
+
+    fn is_current(&self, gen: u64) -> bool {
+        self.generation.load(Ordering::Acquire) == gen
+    }
+
+    fn begin_attempt(&self) -> u64 {
+        self.ready.store(false, Ordering::Release);
+        self.generation.fetch_add(1, Ordering::AcqRel) + 1
+    }
+
+    fn acknowledge_install(&self, gen: u64, latch: &Mutex<HotkeyLatchFsm>) -> bool {
+        if !self.is_current(gen) {
+            return false;
+        }
+        latch.lock().mark_tap_active();
+        self.ready.store(true, Ordering::Release);
+        true
+    }
+
+    fn invalidate_attempt(&self, gen: u64) {
+        let _ = self.generation.compare_exchange(
+            gen,
+            gen.wrapping_add(1),
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        );
+    }
+
+    fn mark_inactive_if_current(&self, gen: u64) -> bool {
+        if !self.is_current(gen) {
+            return false;
+        }
+        self.ready.store(false, Ordering::Release);
+        true
+    }
+}
+
 /// Process-wide shared hotkey latch so any retry/rebind uses one single state
 /// machine instead of allocating orphaned latches.
 static SHARED_LATCH: OnceLock<Arc<Mutex<HotkeyLatchFsm>>> = OnceLock::new();
 static TAP_START_LOCK: Mutex<()> = Mutex::new(());
-static HID_TAP_READY: AtomicBool = AtomicBool::new(false);
+static HID_TAP_FENCE: TapInstallFence = TapInstallFence::new();
 static MEDIA_AVAILABILITY: Mutex<Option<MediaMonitorAvailability>> = Mutex::new(None);
 
 fn shared_latch(initial: Binding, trigger_mode: TriggerMode) -> Arc<Mutex<HotkeyLatchFsm>> {
@@ -523,25 +585,36 @@ fn ensure_hid_tap_started(
     on_release: ReleaseFn,
 ) -> std::result::Result<(), String> {
     let _guard = TAP_START_LOCK.lock();
-    if HID_TAP_READY.load(Ordering::Acquire) {
+    if HID_TAP_FENCE.is_ready() {
         return Ok(());
     }
+    let install_gen = HID_TAP_FENCE.begin_attempt();
+    let latch_for_ack = Arc::clone(&latch);
     let (ready_tx, ready_rx) = mpsc::sync_channel::<std::result::Result<(), String>>(1);
     match thread::Builder::new()
         .name("hotkey-tap".into())
         .spawn(move || {
             crate::qos::set_user_interactive();
-            run_tap(latch, on_press, on_release, ready_tx);
+            run_tap(install_gen, latch, on_press, on_release, ready_tx);
         }) {
         Ok(_) => match ready_rx.recv_timeout(Duration::from_secs(2)) {
             Ok(Ok(())) => {
-                HID_TAP_READY.store(true, Ordering::Release);
+                let _ = HID_TAP_FENCE.acknowledge_install(install_gen, &latch_for_ack);
                 Ok(())
             }
-            Ok(Err(reason)) => Err(reason),
-            Err(e) => Err(format!("hotkey-tap readiness wait failed: {e}")),
+            Ok(Err(reason)) => {
+                HID_TAP_FENCE.invalidate_attempt(install_gen);
+                Err(reason)
+            }
+            Err(e) => {
+                HID_TAP_FENCE.invalidate_attempt(install_gen);
+                Err(format!("hotkey-tap readiness wait failed: {e}"))
+            }
         },
-        Err(e) => Err(format!("spawn hotkey-tap thread: {e}")),
+        Err(e) => {
+            HID_TAP_FENCE.invalidate_attempt(install_gen);
+            Err(format!("spawn hotkey-tap thread: {e}"))
+        }
     }
 }
 
@@ -637,6 +710,7 @@ pub fn register(
 /// `ready_tx` ONLY after `CGEventTap::new` and `create_runloop_source` both
 /// succeed.
 fn run_tap(
+    install_gen: u64,
     latch: Arc<Mutex<HotkeyLatchFsm>>,
     on_press: PressFn,
     on_release: ReleaseFn,
@@ -655,6 +729,10 @@ fn run_tap(
             CGEventType::FlagsChanged,
         ],
         move |_proxy, event_type, event| {
+            if !HID_TAP_FENCE.is_current(install_gen) {
+                CFRunLoop::get_current().stop();
+                return Some(event.clone());
+            }
             let action = if matches!(event_type, CGEventType::TapDisabledByTimeout) {
                 latch.lock().on_tap_disabled_timeout()
             } else if matches!(event_type, CGEventType::TapDisabledByUserInput) {
@@ -720,7 +798,9 @@ fn run_tap(
                     fire_release,
                     release_gen,
                 } => {
-                    HID_TAP_READY.store(false, Ordering::Release);
+                    if !HID_TAP_FENCE.mark_inactive_if_current(install_gen) {
+                        return Some(event.clone());
+                    }
                     if fire_release {
                         on_release(release_gen);
                     }
@@ -760,9 +840,9 @@ fn run_tap(
     // is a framework-owned process-lifetime constant.
     unsafe { current.add_source(&loop_source, kCFRunLoopCommonModes) };
     tap.enable();
-    if ready_tx.send(Ok(())).is_err() {
+    if !HID_TAP_FENCE.is_current(install_gen) || ready_tx.send(Ok(())).is_err() {
         log::warn!("hotkey-tap readiness receiver timed out before ack; exiting cleanly");
-        HID_TAP_READY.store(false, Ordering::Release);
+        let _ = HID_TAP_FENCE.mark_inactive_if_current(install_gen);
         return;
     }
 
@@ -776,7 +856,7 @@ fn run_tap(
         );
     }
     CFRunLoop::run_current(); // blocks until run loop exits
-    HID_TAP_READY.store(false, Ordering::Release);
+    let _ = HID_TAP_FENCE.mark_inactive_if_current(install_gen);
 }
 
 fn handle_media_key_event(
@@ -1269,5 +1349,53 @@ mod tests {
         assert_eq!(t2.capslock_completion_gen, Some(7));
         assert!(fsm.clear_held_for_session(7));
         assert_eq!(fsm.on_hid_capslock(false), LatchAction::None);
+    }
+
+    #[test]
+    fn reinstalled_hid_tap_resets_disabled_health_and_fences_timed_out_attempt() {
+        let fence = TapInstallFence::new();
+        let chord = parse("CmdOrCtrl+Space").unwrap();
+        let latch = Mutex::new(HotkeyLatchFsm::with_mode(chord, TriggerMode::Tap));
+
+        // Attempt 1 installs and later gets DisabledByUserInput.
+        let gen1 = fence.begin_attempt();
+        assert!(fence.acknowledge_install(gen1, &latch));
+        assert!(fence.is_ready());
+        let _ = latch.lock().on_tap_disabled_user_input();
+        assert!(fence.mark_inactive_if_current(gen1));
+        assert_eq!(latch.lock().tap_health(), TapHealth::DisabledByUserInput);
+        assert_eq!(
+            latch.lock().on_hid_key_down(
+                KeyCode::SPACE,
+                CGEventFlags::CGEventFlagCommand,
+                false,
+                false,
+            ),
+            LatchAction::None
+        );
+
+        // Attempt 2 times out and is invalidated before Attempt 3 installs.
+        let gen2 = fence.begin_attempt();
+        fence.invalidate_attempt(gen2);
+        let gen3 = fence.begin_attempt();
+        assert!(fence.acknowledge_install(gen3, &latch));
+        assert!(fence.is_ready());
+        assert_eq!(latch.lock().tap_health(), TapHealth::Active);
+
+        // Stale attempt 2 finishing late MUST NOT clear readiness or disable gen3!
+        assert!(!fence.is_current(gen2));
+        assert!(!fence.mark_inactive_if_current(gen2));
+        assert!(fence.is_ready());
+
+        // Fresh press on the reinstalled tap MUST now fire!
+        assert!(matches!(
+            latch.lock().on_hid_key_down(
+                KeyCode::SPACE,
+                CGEventFlags::CGEventFlagCommand,
+                false,
+                false,
+            ),
+            LatchAction::FirePress(_)
+        ));
     }
 }

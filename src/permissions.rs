@@ -522,12 +522,12 @@ impl PermissionMachine {
                 self.last_state = Some(state);
                 // A pending Input Monitoring re-check treats any activation as the
                 // consent alert having appeared and been handled; see
-                // `perform_input_monitoring_recheck`. If activation refreshed
-                // the dashboard (or observed Input Monitoring already granted),
-                // supersede the delayed recheck so it cannot later reopen a
-                // dismissed dashboard.
+                // `perform_input_monitoring_recheck`. Consume the grant refresh
+                // ONLY after actually observing Input Monitoring granted so an
+                // activation that refreshed an ungranted dashboard never suppresses
+                // a subsequent granted recheck (Finding W).
                 self.input_request_activation_observed = true;
-                if should_present || state.input_monitoring.is_granted() {
+                if state.input_monitoring.is_granted() {
                     self.input_request_refresh_completed = true;
                 }
                 if should_present {
@@ -1323,5 +1323,63 @@ mod tests {
         assert!(warning.contains("Privacy & Security"));
         assert!(warning.contains("still not"));
         assert!(warning.contains("no Input Monitoring consent prompt"));
+    }
+
+    #[test]
+    fn ungranted_activation_does_not_suppress_subsequent_granted_recheck() {
+        let mut machine = PermissionMachine::new();
+        let ungranted = state(
+            PermissionStatus::NotGranted,
+            PermissionStatus::Granted,
+            PermissionStatus::Granted,
+        );
+        let _ = machine.step(PermissionEvent::Install {
+            state: ungranted,
+            preview_scope: None,
+        });
+        let _ = machine.step(PermissionEvent::DashboardOpened);
+        let _ = machine.step(PermissionEvent::DashboardDismissed { state: ungranted });
+        let _ = machine.step(PermissionEvent::DashboardActionClicked {
+            permission: Permission::InputMonitoring,
+            status: PermissionStatus::NotGranted,
+            scope: DashboardScope::Startup,
+        });
+        let effects = machine.step(PermissionEvent::InputMonitoringRequestReturned {
+            permission: Permission::InputMonitoring,
+            granted: false,
+            scope: DashboardScope::Startup,
+        });
+        let generation = match effects.as_slice() {
+            [PermissionEffect::ScheduleInputRecheck { generation, .. }] => *generation,
+            other => panic!("expected ScheduleInputRecheck, got {other:?}"),
+        };
+
+        // App reactivates while Input Monitoring is STILL NotGranted (presents
+        // ungranted dashboard), then user dismisses it.
+        let active_effects = machine.step(PermissionEvent::AppDidBecomeActive { state: ungranted });
+        assert_eq!(
+            active_effects,
+            vec![PermissionEffect::PresentDashboard(DashboardScope::Startup)]
+        );
+        assert!(
+            !machine.input_request_refresh_completed(),
+            "refresh_completed must stay false until the grant is actually observed"
+        );
+        let _ = machine.step(PermissionEvent::DashboardOpened);
+        let _ = machine.step(PermissionEvent::DashboardDismissed { state: ungranted });
+
+        // Delayed recheck fires AFTER the user grants Input Monitoring -> MUST refresh!
+        let recheck_effects = machine.step(PermissionEvent::InputMonitoringRecheckFired {
+            permission: Permission::InputMonitoring,
+            scope: DashboardScope::Startup,
+            generation,
+            granted: true,
+            app_active: true,
+        });
+        assert_eq!(
+            recheck_effects,
+            vec![PermissionEffect::ScheduleDashboard(DashboardScope::Startup)]
+        );
+        assert!(machine.input_request_refresh_completed());
     }
 }

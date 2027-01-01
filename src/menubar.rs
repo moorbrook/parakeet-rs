@@ -149,18 +149,33 @@ struct MenuBar {
     toggle_item: Retained<NSMenuItem>,
     mode_item: Retained<NSMenuItem>,
     _controller: Retained<MenuController>,
-    applied_refresh_seq: u64,
-    applied_status_seq: u64,
+    refresh_gate: SeqGate,
+    status_gate: SeqGate,
     applied_notice_seq: u64,
     applied_maintenance_seq: u64,
     applied_retry_seq: u64,
 }
 
-static REFRESH_SEQ: AtomicU64 = AtomicU64::new(0);
-static STATUS_SEQ: AtomicU64 = AtomicU64::new(0);
 static NOTICE_SEQ: AtomicU64 = AtomicU64::new(0);
 static MAINTENANCE_SEQ: AtomicU64 = AtomicU64::new(0);
 static RETRY_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Pure monotonicity gate verifying that stale menu snapshots acquired before
+/// a newer FSM state transition can never overwrite the menu bar.
+#[derive(Default)]
+struct SeqGate {
+    applied: u64,
+}
+
+impl SeqGate {
+    fn try_advance(&mut self, seq: u64) -> bool {
+        if seq < self.applied {
+            return false;
+        }
+        self.applied = seq;
+        true
+    }
+}
 
 // The `MenuBar` holds AppKit objects that aren't `Send` and must only be
 // mutated from the main thread. A `thread_local!` slot keeps the storage
@@ -287,8 +302,8 @@ pub fn install(mtm: MainThreadMarker) -> Result<(), anyhow::Error> {
             toggle_item,
             mode_item,
             _controller: controller,
-            applied_refresh_seq: 0,
-            applied_status_seq: 0,
+            refresh_gate: SeqGate::default(),
+            status_gate: SeqGate::default(),
             applied_notice_seq: 0,
             applied_maintenance_seq: 0,
             applied_retry_seq: 0,
@@ -327,24 +342,24 @@ fn make_menu_item(
     item
 }
 
-/// Refresh icon + labels for the given app state. Safe to call from any
-/// thread; stamped with monotonic sequence numbers so queued off-main updates
-/// never overwrite a newer main-thread refresh.
-pub fn refresh(
+/// Refresh icon + labels using a sequence number allocated at exact snapshot
+/// acquisition time (typically under `DictationFsm`'s lock via
+/// `crate::hud::next_state_seq()`), so a stale menu snapshot can never
+/// overwrite a newer FSM transition (Finding R).
+pub fn refresh_seq(
+    seq: u64,
     state: DictationState,
     asr_ready: bool,
     shortcut: &str,
     trigger_mode: TriggerMode,
     is_capslock: bool,
 ) {
-    let seq = REFRESH_SEQ.fetch_add(1, Ordering::AcqRel) + 1;
-    let status_seq = STATUS_SEQ.fetch_add(1, Ordering::AcqRel) + 1;
     let shortcut = shortcut.to_string();
     on_main(move |mtm| {
         refresh_on_main(
             mtm,
             seq,
-            status_seq,
+            seq,
             state,
             asr_ready,
             &shortcut,
@@ -382,10 +397,9 @@ fn refresh_on_main(
         let Some(bar) = slot.as_mut() else {
             return;
         };
-        if seq < bar.applied_refresh_seq {
+        if !bar.refresh_gate.try_advance(seq) {
             return;
         }
-        bar.applied_refresh_seq = seq;
 
         let (mode_verb, mode_label) = mode_labels(trigger_mode, is_capslock);
         let (symbol, header_label, toggle_label, toggle_enabled) = match state {
@@ -430,8 +444,7 @@ fn refresh_on_main(
                 button.setImage(Some(&img));
             }
         }
-        if status_seq >= bar.applied_status_seq {
-            bar.applied_status_seq = status_seq;
+        if bar.status_gate.try_advance(status_seq) {
             bar.status_header
                 .setTitle(&NSString::from_str(&header_label));
         }
@@ -443,15 +456,14 @@ fn refresh_on_main(
 
 /// Update the transient status header (e.g. model download/warm-up progress).
 pub fn set_status_text(text: &str) {
-    let seq = STATUS_SEQ.fetch_add(1, Ordering::AcqRel) + 1;
+    let seq = crate::hud::next_state_seq();
     let text = text.to_string();
     on_main(move |_mtm| {
         MENU_BAR.with(|slot| {
             if let Some(bar) = slot.borrow_mut().as_mut() {
-                if seq < bar.applied_status_seq {
+                if !bar.status_gate.try_advance(seq) {
                     return;
                 }
-                bar.applied_status_seq = seq;
                 bar.status_header.setTitle(&NSString::from_str(&text));
             }
         });
@@ -541,5 +553,14 @@ mod tests {
         assert_eq!(mode_labels(TriggerMode::Hold, false).0, "Hold");
         assert_eq!(mode_labels(TriggerMode::Tap, false).0, "Start");
         assert_eq!(mode_labels(TriggerMode::TapFast, false).0, "Start");
+    }
+
+    #[test]
+    fn menu_seq_gate_rejects_stale_snapshot_acquired_before_newer_transition() {
+        let mut gate = SeqGate::default();
+        assert!(gate.try_advance(10));
+        assert!(!gate.try_advance(9), "stale pre-transition menu snapshot must be dropped");
+        assert!(gate.try_advance(10));
+        assert!(gate.try_advance(11));
     }
 }

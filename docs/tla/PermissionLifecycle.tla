@@ -223,7 +223,7 @@ AppReactivate ==
         /\ refreshWhenActive' = FALSE
         /\ lastGranted' = tccGranted[activeId]
         /\ refreshCompleted' =
-             IF shouldPresent \/ tccGranted[activeId] THEN TRUE ELSE refreshCompleted
+             IF tccGranted[activeId] THEN TRUE ELSE refreshCompleted
   /\ UNCHANGED <<
        installed, activeId, tccGranted, tccSuppressed, promptLive,
        recheckGen, pendingRechecks, openSettingsWhilePrompt
