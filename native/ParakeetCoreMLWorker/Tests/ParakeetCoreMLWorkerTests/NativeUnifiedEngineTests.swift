@@ -1150,6 +1150,19 @@ struct NativeUnifiedEngineTests {
                 [("\u{2581}set", 163), ("\u{2581}", 173), ("$", 173), ("5", 174), ("\u{2581}now", 186)]
             ) == "set $5 now"
         )
+        // Astra reverify9 cut-edge spurious period at 4/6/period & 5/7/period shifts
+        #expect(
+            mergeChunkPair(
+                [("\u{2581}and", 168), ("\u{2581}set", 177), ("\u{2581}", 182), ("$", 182), ("1", 182), (",", 182), ("0", 182), ("0", 182), ("0", 182), (".", 186)],
+                [("\u{2581}and", 168), ("\u{2581}set", 181), ("\u{2581}", 188), ("$", 188), ("1", 188), (",", 188), ("0", 188), ("0", 188), ("0", 188), ("\u{2581}now", 191)]
+            ) == "and set $1,000 now"
+        )
+        #expect(
+            mergeChunkPair(
+                [("\u{2581}and", 168), ("\u{2581}set", 177), ("\u{2581}", 182), ("$", 182), ("5", 182), (".", 186)],
+                [("\u{2581}and", 168), ("\u{2581}set", 182), ("\u{2581}", 189), ("$", 189), ("5", 189), ("\u{2581}now", 192)]
+            ) == "and set $5 now"
+        )
 
         // Astra final L (M9 regression): adopted punct updates word metadata so leading `.` does not double
         let doublePunctRes = mergeAndInspect(

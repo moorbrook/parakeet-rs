@@ -935,7 +935,8 @@ final class NativeUnifiedEngine {
                                 || isCutEdgeSpuriousPeriod))
                             || (requiresShiftAgreement
                                 && ((!lostTrailingPunct && abs(shift - prevShift) <= 3)
-                                    || abs(shift - prevShift) <= 1))
+                                    || abs(shift - prevShift) <= 1
+                                    || (isCutEdgeSpuriousPeriod && shift - prevShift <= 2)))
                         {
                             hasPrecedingNeighbor = true
                         }
