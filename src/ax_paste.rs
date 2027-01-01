@@ -19,6 +19,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use core_foundation::array::CFArray;
 use core_foundation::base::{CFEqual, CFGetTypeID, CFRelease, CFRetain, CFTypeRef, TCFType};
 use core_foundation::string::{CFString, CFStringGetTypeID};
 use core_graphics::event::{CGEvent, CGEventFlags, CGEventTapLocation};
@@ -338,11 +339,18 @@ const K_AX_ERROR_SUCCESS: i32 = 0;
 const K_AX_ERROR_ATTRIBUTE_UNSUPPORTED: i32 = -25205;
 const K_AX_ERROR_NO_VALUE: i32 = -25212;
 const K_AX_VALUE_CF_RANGE_TYPE: u32 = 4;
+const K_AX_VALUE_AX_ERROR_TYPE: u32 = 5;
 
 #[link(name = "CoreFoundation", kind = "framework")]
 unsafe extern "C" {
     fn CFStringGetLength(the_string: CFTypeRef) -> isize;
     fn CFStringGetCharacters(the_string: CFTypeRef, range: CFRange, buffer: *mut u16);
+    fn CFArrayGetTypeID() -> usize;
+    fn CFArrayGetCount(the_array: CFTypeRef) -> isize;
+    fn CFArrayGetValueAtIndex(the_array: CFTypeRef, idx: isize) -> CFTypeRef;
+    fn CFBooleanGetTypeID() -> usize;
+    fn CFBooleanGetValue(boolean: CFTypeRef) -> u8;
+    fn CFNullGetTypeID() -> usize;
 }
 
 #[link(name = "ApplicationServices", kind = "framework")]
@@ -355,6 +363,12 @@ unsafe extern "C" {
         element: *mut c_void,
         attribute: *const c_void,
         value: *mut CFTypeRef,
+    ) -> i32;
+    fn AXUIElementCopyMultipleAttributeValues(
+        element: *mut c_void,
+        attributes: CFTypeRef,
+        options: u32,
+        values: *mut CFTypeRef,
     ) -> i32;
     fn AXUIElementCopyParameterizedAttributeValue(
         element: *mut c_void,
@@ -460,16 +474,34 @@ pub(crate) fn probe_protection_and_element(
 /// Classify the currently focused destination as `Protected`,
 /// `VerifiedOrdinary`, or `Unknown`. Automatic clipboard rescue and external
 /// rewrite are allowed ONLY when this returns `ProtectionStatus::VerifiedOrdinary`.
-/// Queries ONLY `AXFocusedUIElement` -> `AXSubrole` -> final `AXFocusedUIElement`
-/// stability confirmation (zero `AXRole` or `AXSelectedTextRange` IPCs), so no
-/// stale-handle IPC runs after `AXSubrole` on the `VerifiedOrdinary` path.
+/// Queries `AXFocusedUIElement` -> `frontmost_app()` -> single atomic
+/// `AXUIElementCopyMultipleAttributeValues(elem, ["AXFocused", "AXSubrole"])`
+/// (zero `AXRole` or `AXSelectedTextRange` IPCs), so same-element protection
+/// transitions and focus changes during `AXFocusedUIElement` or
+/// `frontmost_app()` all fail closed.
 pub fn current_protection_status() -> ProtectionStatus {
+    current_protection_status_for_target(None)
+}
+
+/// Classify live protection status while optionally requiring the focused
+/// element and owning PID to match a captured dictation `FocusTarget`.
+pub fn current_protection_status_for_target(expected: Option<&FocusTarget>) -> ProtectionStatus {
+    let expected_identity = expected.map(|t| (t.pid, t.ax_element.as_ref()));
     current_protection_status_with(
+        expected_identity,
         is_secure_event_input_enabled,
         || frontmost_app().map(|(pid, _)| pid),
         ax_query_focused_element,
+        ax_element_focused_and_subrole,
         ax_element_subrole,
     )
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AxFocusedCheck {
+    Focused,
+    NotFocused,
+    Unknown,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -480,17 +512,19 @@ enum AxSubroleCheck {
 }
 
 fn current_protection_status_with<E: PartialEq>(
+    expected_target: Option<(i32, Option<&E>)>,
     mut is_secure: impl FnMut() -> bool,
     mut frontmost_pid: impl FnMut() -> Option<i32>,
     mut query_focused: impl FnMut() -> Option<(Option<i32>, E)>,
+    mut query_focused_and_subrole: impl FnMut(&E) -> (AxFocusedCheck, AxSubroleCheck),
     mut query_subrole: impl FnMut(&E) -> AxSubroleCheck,
 ) -> ProtectionStatus {
     if is_secure() {
         return ProtectionStatus::Protected;
     }
-    let Some(pid1) = frontmost_pid() else {
-        return ProtectionStatus::Unknown;
-    };
+    // Query `AXFocusedUIElement` BEFORE `frontmost_app()` so a same-application
+    // field switch during `frontmost_app()` is detected by the atomic
+    // `(AXFocused, AXSubrole)` confirmation on `elem1` below.
     let Some((owner1, elem1)) = query_focused() else {
         return if is_secure() {
             ProtectionStatus::Protected
@@ -501,36 +535,19 @@ fn current_protection_status_with<E: PartialEq>(
     if is_secure() {
         return ProtectionStatus::Protected;
     }
-    if owner1 != Some(pid1) {
-        return if query_subrole(&elem1) == AxSubroleCheck::Secure {
-            ProtectionStatus::Protected
-        } else {
-            ProtectionStatus::Unknown
-        };
-    }
-    match query_subrole(&elem1) {
-        AxSubroleCheck::Secure => return ProtectionStatus::Protected,
-        AxSubroleCheck::Unknown => {
-            return if is_secure() {
+    if let Some((expected_pid, expected_elem)) = expected_target {
+        let matches_expected =
+            owner1 == Some(expected_pid) && expected_elem.is_some_and(|exp| *exp == elem1);
+        if !matches_expected {
+            return if query_subrole(&elem1) == AxSubroleCheck::Secure || is_secure() {
                 ProtectionStatus::Protected
             } else {
                 ProtectionStatus::Unknown
             };
         }
-        AxSubroleCheck::Ordinary => {}
     }
-    // Re-confirm the focused element handle did not change while `AXSubrole`
-    // was in flight. On the `VerifiedOrdinary` path, this `AXFocusedUIElement`
-    // query is the final AX IPC (no `AXRole` or `AXSelectedTextRange` IPCs).
-    let Some(pid2) = frontmost_pid() else {
-        return if is_secure() {
-            ProtectionStatus::Protected
-        } else {
-            ProtectionStatus::Unknown
-        };
-    };
-    let Some((owner2, elem2)) = query_focused() else {
-        return if is_secure() {
+    let Some(pid1) = frontmost_pid() else {
+        return if is_secure() || query_subrole(&elem1) == AxSubroleCheck::Secure {
             ProtectionStatus::Protected
         } else {
             ProtectionStatus::Unknown
@@ -539,12 +556,49 @@ fn current_protection_status_with<E: PartialEq>(
     if is_secure() {
         return ProtectionStatus::Protected;
     }
-    if pid2 == pid1 && owner2 == Some(pid2) && elem2 == elem1 {
-        ProtectionStatus::VerifiedOrdinary
-    } else if query_subrole(&elem2) == AxSubroleCheck::Secure {
-        ProtectionStatus::Protected
-    } else {
-        ProtectionStatus::Unknown
+    if owner1 != Some(pid1) {
+        return if query_subrole(&elem1) == AxSubroleCheck::Secure || is_secure() {
+            ProtectionStatus::Protected
+        } else {
+            ProtectionStatus::Unknown
+        };
+    }
+    // Single atomic final AX IPC reading BOTH `AXFocused` and `AXSubrole` on
+    // `elem1` (zero `AXRole` or `AXSelectedTextRange` IPCs, zero subsequent
+    // AX or `frontmost_app()` calls on the `VerifiedOrdinary` path).
+    match query_focused_and_subrole(&elem1) {
+        (_, AxSubroleCheck::Secure) => ProtectionStatus::Protected,
+        (AxFocusedCheck::Focused, AxSubroleCheck::Ordinary) => {
+            if is_secure() {
+                ProtectionStatus::Protected
+            } else {
+                ProtectionStatus::VerifiedOrdinary
+            }
+        }
+        (AxFocusedCheck::NotFocused, _) => {
+            if is_secure() {
+                return ProtectionStatus::Protected;
+            }
+            // Reject path only: inspect current focused element strictly to
+            // classify `Protected` vs `Unknown` (never `VerifiedOrdinary`).
+            if let Some((_, elem2)) = query_focused() {
+                if query_subrole(&elem2) == AxSubroleCheck::Secure {
+                    return ProtectionStatus::Protected;
+                }
+            }
+            if is_secure() {
+                ProtectionStatus::Protected
+            } else {
+                ProtectionStatus::Unknown
+            }
+        }
+        _ => {
+            if is_secure() {
+                ProtectionStatus::Protected
+            } else {
+                ProtectionStatus::Unknown
+            }
+        }
     }
 }
 
@@ -574,6 +628,116 @@ fn ax_query_focused_element() -> Option<(Option<i32>, AxElementHandle)> {
     let focused_handle = try_wrap_ax_element(focused_ref)?;
     let owner_pid = ax_element_pid(focused_handle.0 as *mut c_void);
     Some((owner_pid, focused_handle))
+}
+
+fn classify_borrowed_focused_value(val: CFTypeRef) -> AxFocusedCheck {
+    if val.is_null() {
+        return AxFocusedCheck::Unknown;
+    }
+    // SAFETY: `val` is a live non-null CoreFoundation object borrowed from the
+    // `CFArray` returned by `AXUIElementCopyMultipleAttributeValues`.
+    let tid = unsafe { CFGetTypeID(val) as usize };
+    // SAFETY: `CFBooleanGetTypeID` returns a process-constant CFTypeID.
+    if tid == unsafe { CFBooleanGetTypeID() as usize } {
+        // SAFETY: `val` is verified to be a `CFBooleanRef`.
+        if unsafe { CFBooleanGetValue(val) != 0 } {
+            AxFocusedCheck::Focused
+        } else {
+            AxFocusedCheck::NotFocused
+        }
+    } else {
+        AxFocusedCheck::Unknown
+    }
+}
+
+fn classify_borrowed_subrole_value(val: CFTypeRef) -> AxSubroleCheck {
+    if val.is_null() {
+        return AxSubroleCheck::Unknown;
+    }
+    // SAFETY: `val` is a live non-null CoreFoundation object borrowed from the
+    // `CFArray` returned by `AXUIElementCopyMultipleAttributeValues`.
+    let tid = unsafe { CFGetTypeID(val) as usize };
+    // SAFETY: `CFStringGetTypeID` returns a process-constant CFTypeID.
+    if tid == unsafe { CFStringGetTypeID() as usize } {
+        // SAFETY: `val` is verified to be a `CFStringRef`; Get rule does not release.
+        let subrole = unsafe { CFString::wrap_under_get_rule(val.cast()) }.to_string();
+        if subrole == "AXSecureTextField" {
+            AxSubroleCheck::Secure
+        } else {
+            AxSubroleCheck::Ordinary
+        }
+    // SAFETY: `AXValueGetTypeID` returns a process-constant CFTypeID.
+    } else if tid == unsafe { AXValueGetTypeID() } {
+        // SAFETY: `val` is verified to be an `AXValueRef`.
+        if unsafe { AXValueGetType(val) } == K_AX_VALUE_AX_ERROR_TYPE {
+            let mut ax_err: i32 = 0;
+            // SAFETY: `val` is an `AXValue` of type `kAXValueAXErrorType`, which holds `AXError` (`i32`).
+            let ok = unsafe {
+                AXValueGetValue(
+                    val,
+                    K_AX_VALUE_AX_ERROR_TYPE,
+                    (&mut ax_err as *mut i32).cast(),
+                )
+            };
+            if ok != 0
+                && matches!(
+                    ax_err,
+                    K_AX_ERROR_ATTRIBUTE_UNSUPPORTED | K_AX_ERROR_NO_VALUE
+                )
+            {
+                AxSubroleCheck::Ordinary
+            } else {
+                AxSubroleCheck::Unknown
+            }
+        } else {
+            AxSubroleCheck::Unknown
+        }
+    // SAFETY: `CFNullGetTypeID` returns a process-constant CFTypeID.
+    } else if tid == unsafe { CFNullGetTypeID() as usize } {
+        // Per AXUIElement.h, `CFNull` in `CopyMultipleAttributeValues` marks
+        // an unsupported/absent attribute (standard for ordinary controls with
+        // no `AXSubrole`).
+        AxSubroleCheck::Ordinary
+    } else {
+        AxSubroleCheck::Unknown
+    }
+}
+
+fn ax_element_focused_and_subrole(elem: &AxElementHandle) -> (AxFocusedCheck, AxSubroleCheck) {
+    let focused_elem = elem.0 as *mut c_void;
+    // SAFETY: verified `AXUIElementRef`; caps IPC wait to 50 ms.
+    unsafe { AXUIElementSetMessagingTimeout(focused_elem, 0.05) };
+    let attrs = CFArray::from_CFTypes(&[CFString::new("AXFocused"), CFString::new("AXSubrole")]);
+    let mut values_ref: CFTypeRef = ptr::null();
+    // SAFETY: verified focused element, valid CFArray of CFString attribute names,
+    // options = 0 so per-attribute errors are returned inside the array, valid out pointer.
+    let err = unsafe {
+        AXUIElementCopyMultipleAttributeValues(
+            focused_elem,
+            attrs.as_concrete_TypeRef().cast(),
+            0,
+            &mut values_ref,
+        )
+    };
+    if err != K_AX_ERROR_SUCCESS || values_ref.is_null() {
+        return (AxFocusedCheck::Unknown, AxSubroleCheck::Unknown);
+    }
+    let _values_guard = CfGuard(values_ref);
+    // SAFETY: `values_ref` is a live retained CF object owned by `_values_guard`.
+    if unsafe { CFGetTypeID(values_ref) as usize } != unsafe { CFArrayGetTypeID() as usize } {
+        return (AxFocusedCheck::Unknown, AxSubroleCheck::Unknown);
+    }
+    // SAFETY: `values_ref` is verified to be a `CFArrayRef`.
+    if unsafe { CFArrayGetCount(values_ref) } < 2 {
+        return (AxFocusedCheck::Unknown, AxSubroleCheck::Unknown);
+    }
+    // SAFETY: index 0 and 1 are in bounds; `CFArrayGetValueAtIndex` follows the Get rule.
+    let focused_val = unsafe { CFArrayGetValueAtIndex(values_ref, 0) };
+    let subrole_val = unsafe { CFArrayGetValueAtIndex(values_ref, 1) };
+    (
+        classify_borrowed_focused_value(focused_val),
+        classify_borrowed_subrole_value(subrole_val),
+    )
 }
 
 fn ax_element_subrole(elem: &AxElementHandle) -> AxSubroleCheck {
@@ -2340,17 +2504,33 @@ mod tests {
 
     #[test]
     fn current_protection_status_requires_focus_stability_across_ax_query() {
-        // Stable ordinary element across AXFocusedUIElement -> AXSubrole ->
-        // final AXFocusedUIElement confirmation -> VerifiedOrdinary (only 1 subrole IPC).
+        use std::cell::{Cell, RefCell};
+
+        // Stable ordinary element across AXFocusedUIElement -> frontmost_app() ->
+        // single atomic (AXFocused, AXSubrole) confirmation -> VerifiedOrdinary.
         let mut focus_calls = 0usize;
+        let mut front_calls = 0usize;
+        let mut multi_calls = 0usize;
         let mut subrole_calls = 0usize;
+        let order: RefCell<Vec<&'static str>> = RefCell::new(Vec::new());
         assert_eq!(
             current_protection_status_with(
+                None,
                 || false,
-                || Some(100),
+                || {
+                    front_calls += 1;
+                    order.borrow_mut().push("front");
+                    Some(100)
+                },
                 || {
                     focus_calls += 1;
+                    order.borrow_mut().push("focus");
                     Some((Some(100), "field-A"))
+                },
+                |_| {
+                    multi_calls += 1;
+                    order.borrow_mut().push("multi");
+                    (AxFocusedCheck::Focused, AxSubroleCheck::Ordinary)
                 },
                 |_| {
                     subrole_calls += 1;
@@ -2359,23 +2539,59 @@ mod tests {
             ),
             ProtectionStatus::VerifiedOrdinary
         );
-        assert_eq!(focus_calls, 2);
-        assert_eq!(subrole_calls, 1);
+        assert_eq!(focus_calls, 1);
+        assert_eq!(front_calls, 1);
+        assert_eq!(multi_calls, 1);
+        assert_eq!(subrole_calls, 0);
+        assert_eq!(*order.borrow(), vec!["focus", "front", "multi"]);
 
-        // Focus moves to a protected field while AXSubrole(field-A) is in flight -> Protected.
-        let mut focus2 = 0usize;
+        // Same-app field move during frontmost_app(): elem1 ("field-A") loses
+        // AXFocused before atomic (AXFocused, AXSubrole) -> Unknown.
+        let moved_during_front = Cell::new(false);
         assert_eq!(
             current_protection_status_with(
+                None,
+                || false,
+                || {
+                    moved_during_front.set(true);
+                    Some(100)
+                },
+                || {
+                    if moved_during_front.get() {
+                        Some((Some(100), "field-B"))
+                    } else {
+                        Some((Some(100), "field-A"))
+                    }
+                },
+                |elem| {
+                    if moved_during_front.get() && *elem == "field-A" {
+                        (AxFocusedCheck::NotFocused, AxSubroleCheck::Ordinary)
+                    } else {
+                        (AxFocusedCheck::Focused, AxSubroleCheck::Ordinary)
+                    }
+                },
+                |_| AxSubroleCheck::Ordinary,
+            ),
+            ProtectionStatus::Unknown
+        );
+
+        // Focus moves to a protected field during AXFocusedUIElement/frontmost_app():
+        // atomic (AXFocused, AXSubrole) sees NotFocused, reject branch classifies Protected.
+        let mut focus_calls2 = 0usize;
+        assert_eq!(
+            current_protection_status_with(
+                None,
                 || false,
                 || Some(100),
                 || {
-                    focus2 += 1;
-                    if focus2 == 1 {
+                    focus_calls2 += 1;
+                    if focus_calls2 == 1 {
                         Some((Some(100), "field-A"))
                     } else {
                         Some((Some(100), "password-B"))
                     }
                 },
+                |_| (AxFocusedCheck::NotFocused, AxSubroleCheck::Ordinary),
                 |elem| {
                     if *elem == "password-B" {
                         AxSubroleCheck::Secure
@@ -2387,39 +2603,39 @@ mod tests {
             ProtectionStatus::Protected
         );
 
-        // Focus moves to an unverified field while AXSubrole(field-A) is in flight -> Unknown.
-        let mut focus3 = 0usize;
+        // Same element transitions to Secure or Unknown in place -> caught by
+        // atomic (AXFocused, AXSubrole) without ever returning VerifiedOrdinary.
         assert_eq!(
             current_protection_status_with(
+                None,
                 || false,
                 || Some(100),
-                || {
-                    focus3 += 1;
-                    if focus3 == 1 {
-                        Some((Some(100), "field-A"))
-                    } else {
-                        None
-                    }
-                },
-                |_| AxSubroleCheck::Ordinary,
+                || Some((Some(100), "field-A")),
+                |_| (AxFocusedCheck::Focused, AxSubroleCheck::Secure),
+                |_| AxSubroleCheck::Secure,
+            ),
+            ProtectionStatus::Protected
+        );
+        assert_eq!(
+            current_protection_status_with(
+                None,
+                || false,
+                || Some(100),
+                || Some((Some(100), "field-A")),
+                |_| (AxFocusedCheck::Focused, AxSubroleCheck::Unknown),
+                |_| AxSubroleCheck::Unknown,
             ),
             ProtectionStatus::Unknown
         );
 
-        // Focus moves to a different ordinary field inside the same app during AXSubrole -> Unknown.
-        let mut focus4 = 0usize;
+        // Expected-target mismatch even BEFORE the first AX snapshot -> Unknown.
         assert_eq!(
             current_protection_status_with(
+                Some((100, Some(&"field-A"))),
                 || false,
                 || Some(100),
-                || {
-                    focus4 += 1;
-                    if focus4 == 1 {
-                        Some((Some(100), "field-A"))
-                    } else {
-                        Some((Some(100), "field-B"))
-                    }
-                },
+                || Some((Some(100), "field-B")),
+                |_| (AxFocusedCheck::Focused, AxSubroleCheck::Ordinary),
                 |_| AxSubroleCheck::Ordinary,
             ),
             ProtectionStatus::Unknown

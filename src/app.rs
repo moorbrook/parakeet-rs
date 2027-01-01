@@ -781,6 +781,7 @@ impl App {
             "transcribe",
             WorkerPanicPolicy::ResetSession(session_gen),
             move |app| {
+                let expected_target = focus_target.clone();
                 app.run_post_capture_pipeline(
                     session_gen,
                     &samples,
@@ -788,7 +789,11 @@ impl App {
                     early_transcript,
                     focus_target,
                     timer,
-                    crate::ax_paste::current_protection_status,
+                    move || {
+                        crate::ax_paste::current_protection_status_for_target(
+                            expected_target.as_ref(),
+                        )
+                    },
                     || {},
                     rewrite_transcript_guarded,
                     paste::deliver_to_target,

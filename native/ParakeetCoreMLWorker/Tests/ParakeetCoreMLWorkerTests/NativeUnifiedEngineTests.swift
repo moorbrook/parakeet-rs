@@ -990,6 +990,89 @@ struct NativeUnifiedEngineTests {
             [("\u{2581}set", 163), ("\u{2581}", 167), ("-", 167), ("8", 168), ("\u{2581}", 169), ("-", 169), ("\u{2581}", 170), ("2", 170), ("\u{2581}now", 185)]
         )
         #expect(negDiffExpr.replacingOccurrences(of: " ", with: "") == "set-8-2now")
+        // Astra reverify7 P1 blockers:
+        // A1: notify +28.125 / +31.1875 & notice/216 (`not notify`/`not notif`/`not not` vs `notify`)
+        #expect(
+            mergeChunkPair(
+                [("\u{2581}do", 179), ("\u{2581}not", 181), ("\u{2581}not", 183), ("if", 184), ("y", 184)],
+                [("\u{2581}do", 180), ("\u{2581}not", 181), ("if", 184), ("y", 185), ("\u{2581}the", 189)]
+            ) == "do not notify the"
+        )
+        #expect(
+            mergeChunkPair(
+                [("\u{2581}do", 182), ("\u{2581}not", 184), ("\u{2581}not", 186), ("if", 186)],
+                [("\u{2581}do", 183), ("\u{2581}not", 184), ("if", 187), ("y", 188), ("\u{2581}the", 192)]
+            ) == "do not notify the"
+        )
+        #expect(
+            mergeChunkPair(
+                [("\u{2581}do", 182), ("\u{2581}not", 184), ("\u{2581}not", 186)],
+                [("\u{2581}do", 183), ("\u{2581}not", 184), ("if", 187), ("y", 188), ("\u{2581}the", 192)]
+            ) == "do not notify the"
+        )
+        #expect(
+            mergeChunkPair(
+                [("\u{2581}do", 183), ("\u{2581}not", 185)],
+                [("\u{2581}do", 184), ("\u{2581}not", 185), ("if", 188), ("y", 189), ("\u{2581}the", 193)]
+            ) == "do not notify the"
+        )
+        // A2: twice +17.859375 (`we@186 can@186` vs `we@190 cannot@191..192`)
+        #expect(
+            mergeChunkPair(
+                [
+                    ("\u{2581}No", 180), (",", 182), ("\u{2581}no", 183), (",", 185),
+                    ("\u{2581}we", 186), ("\u{2581}can", 186),
+                ],
+                [
+                    ("\u{2581}No", 181), ("\u{2581}no", 184), (",", 187),
+                    ("\u{2581}we", 190), ("\u{2581}can", 191), ("not", 192), ("\u{2581}go", 195), ("\u{2581}now", 197),
+                ]
+            ) == "No, no, we cannot go now"
+        )
+        // B1: repeat +37.09375 (`No,@184->188` shift +4 + `no.@185->191` shift +6)
+        #expect(
+            mergeChunkPair(
+                [
+                    ("\u{2581}con", 175), ("tin", 175), ("ue", 175), (".", 182),
+                    ("\u{2581}No", 184), (",", 185), ("\u{2581}no", 185), (".", 186),
+                ],
+                [
+                    ("\u{2581}con", 176), ("tin", 176), ("ue", 176), (".", 184),
+                    ("\u{2581}No", 188), (",", 189), ("\u{2581}no", 191), (",", 192), ("\u{2581}do", 194),
+                ]
+            ) == "continue. No, no, do"
+        )
+        // B2: repeat/2327 RNNT final-frame stall loop (`no, no, no, no,` all at frame 186)
+        #expect(
+            mergeChunkPair(
+                [
+                    ("\u{2581}con", 174), ("tin", 174), ("ue", 174), (".", 182),
+                    ("\u{2581}No", 184), (",", 185), ("\u{2581}no", 186), (",", 186),
+                    ("\u{2581}no", 186), (",", 186), ("\u{2581}no", 186), (",", 186),
+                    ("\u{2581}no", 186), (",", 186), ("\u{2581}no", 186), (",", 186),
+                ],
+                [
+                    ("\u{2581}con", 175), ("tin", 175), ("ue", 175), (".", 184),
+                    ("\u{2581}No", 187), (",", 188), ("\u{2581}no", 190), (",", 192), ("\u{2581}do", 193),
+                ]
+            ) == "continue. No, no, do"
+        )
+        // C: regrouped expressions with repeated operands/operators (`$5-$5`, `1+1=2`, `-$5-$2`)
+        let priceEqExpr = mergeAndRender(
+            [("\u{2581}set", 163), ("\u{2581}", 174), ("$", 174), ("5", 174), ("\u{2581}", 176), ("-", 176), ("\u{2581}", 178), ("$", 178), ("5", 178), ("\u{2581}now", 185)],
+            [("\u{2581}set", 163), ("\u{2581}", 172), ("$", 172), ("\u{2581}", 173), ("5", 173), ("\u{2581}", 174), ("-", 174), ("\u{2581}", 175), ("$", 175), ("5", 176), ("\u{2581}now", 185)]
+        )
+        #expect(priceEqExpr.replacingOccurrences(of: " ", with: "") == "set$5-$5now")
+        let offsetExpr = mergeAndRender(
+            [("\u{2581}set", 163), ("\u{2581}", 182), ("1", 182), ("\u{2581}", 183), ("+", 183), ("\u{2581}", 184), ("1", 184), ("\u{2581}", 185), ("=", 185), ("\u{2581}", 186), ("2", 186)],
+            [("\u{2581}set", 163), ("\u{2581}", 181), ("1", 181), ("+", 182), ("\u{2581}", 183), ("1", 183), ("\u{2581}", 184), ("=", 184), ("\u{2581}", 185), ("2", 185)]
+        )
+        #expect(offsetExpr.replacingOccurrences(of: " ", with: "") == "set1+1=2")
+        let signedLossExpr = mergeAndRender(
+            [("\u{2581}set", 163), ("\u{2581}", 170), ("-", 170), ("$", 171), ("\u{2581}", 172), ("5", 172), ("\u{2581}", 173), ("-", 173), ("\u{2581}", 174), ("$", 174), ("\u{2581}", 175), ("2", 175), ("\u{2581}now", 185)],
+            [("\u{2581}set", 163), ("\u{2581}", 170), ("-", 170), ("\u{2581}", 171), ("$", 171), ("\u{2581}", 172), ("5", 172), ("\u{2581}", 173), ("-", 173), ("\u{2581}", 174), ("$", 174), ("2", 175), ("\u{2581}now", 185)]
+        )
+        #expect(signedLossExpr.replacingOccurrences(of: " ", with: "") == "set-$5-$2now")
 
         // Astra final L (M9 regression): adopted punct updates word metadata so leading `.` does not double
         let doublePunctRes = mergeAndInspect(
